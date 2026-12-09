@@ -1,0 +1,63 @@
+# OK-NTE (ok-nte / 异环) Headless Cloud Gaming Compose
+#
+#   docker compose up -d --build
+#   打开浏览器访问: http://localhost:5077
+#   首次使用请在页面中通过“手机号 + 人机验证 + 短信验证码”完成一次登录，登录态会自动持久化保存在数据卷中。
+
+services:
+  ok-nte-headless:
+    image: ghcr.io/neroliu/ok-nte:${OKNTE_IMAGE_TAG:-latest}
+    # 如需本地源码构建，取消下面两行注释并注释掉上面一行：
+    # build: .
+    # image: ok-nte-headless:local
+    container_name: ok-nte-headless
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "5077:5077"
+    environment:
+      TZ: "Asia/Shanghai"
+      OKNTE_HOST: "0.0.0.0"
+      OKNTE_PORT: "5077"
+      # 暴露到局域网/公网前务必修改为强随机令牌；留空则关闭鉴权
+      OKNTE_ACCESS_TOKEN: "change-me"
+      OKNTE_HEADLESS: "true"
+      OKNTE_MUTE_AUDIO: "true"
+      OKNTE_ACCOUNT_TAG: "default"
+      # 可选：覆盖云游戏入口地址（默认 https://yh.wanmei.com/cloud/）
+      # OKNTE_CLOUD_URL: "https://yh.wanmei.com/cloud/"
+
+      # 可选：每日定时执行时间 (HH:MM)
+      # OKNTE_DAILY_TIME: "04:30"
+
+      # 可选：服务器维护 / 登录过期通知（支持 webhook|feishu|dingtalk|wecom|bark|pushplus|serverchan|telegram）
+      # OKNTE_NOTIFY_TYPE: "feishu"
+      # OKNTE_NOTIFY_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+
+      # 可选：OpenAI 兼容多模态 LLM 增强识图
+      # OKNTE_LLM_VISION_ENABLED: "true"
+      # OKNTE_LLM_BASE_URL: "https://api.openai.com/v1"
+      # OKNTE_LLM_API_KEY: "sk-xxxx"
+      # OKNTE_LLM_MODEL: "gpt-4o-mini"
+      # OKNTE_LLM_FALLBACK_ENABLED: "false"
+    volumes:
+      - oknte-configs:/app/configs
+      - oknte-user-data:/app/user_data
+      - oknte-browser-profile:/app/cache/playwright_headless
+      - oknte-logs:/app/logs
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5077/api/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      start_period: 25s
+      retries: 3
+
+volumes:
+  oknte-configs:
+  oknte-user-data:
+  oknte-browser-profile:
+  oknte-logs:
