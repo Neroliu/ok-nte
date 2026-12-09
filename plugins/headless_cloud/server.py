@@ -70,6 +70,9 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/cloudgame/login/captcha/interact": {"post": {"summary": "Interact with captcha"}},
             "/api/cloudgame/login/code/input": {"post": {"summary": "Input SMS login code"}},
             "/api/cloudgame/login/submit": {"post": {"summary": "Submit login and require logged-in state"}},
+            "/api/cloudgame/login/wanmei/prepare": {"post": {"summary": "NTEUID-style Wanmei Passport prepare (areaCodes + capTicket)"}},
+            "/api/cloudgame/login/wanmei/sms/send": {"post": {"summary": "NTEUID-style Wanmei Passport send SMS with verified WanmeiCaptcha"}},
+            "/api/cloudgame/login/wanmei/submit": {"post": {"summary": "NTEUID-style Wanmei Passport SMS login & inject cookies into browser"}},
             "/api/cloudgame/session/inject": {"post": {"summary": "Inject external storage/cookies and reload"}},
             "/api/vision/test": {"post": {"summary": "Test OpenAI-compatible multimodal LLM connection"}},
             "/api/vision/locate": {"post": {"summary": "Locate target via LLM vision"}},
@@ -294,6 +297,36 @@ class HeadlessApiService:
                     account_tag=tag,
                     timeout=float(payload.get("timeout", 15.0)),
                     poll_interval=float(payload.get("poll_interval", 0.5)),
+                )
+                ok = bool(res.get("ok")) and bool(res.get("logged_in"))
+                return (200 if ok else 400), envelope(ok, res.get("message", ""), res)
+            if m == "POST" and p == "/api/cloudgame/login/wanmei/prepare":
+                res = self.runtime.cloud.wanmei_login_prepare(session_id=str(payload.get("session_id", "")))
+                return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
+            if m == "POST" and p == "/api/cloudgame/login/wanmei/sms/send":
+                res = self.runtime.cloud.wanmei_login_send_sms(
+                    session_id=str(payload.get("session_id", "")),
+                    phone=str(payload.get("phone", "")),
+                    cap_ticket=str(payload.get("cap_ticket") or payload.get("capTicket") or ""),
+                    sec_code=str(payload.get("sec_code") or payload.get("secCode") or ""),
+                    area_code_id=int(payload.get("area_code_id") or payload.get("areaCodeId") or 1),
+                )
+                return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
+            if m == "POST" and p == "/api/cloudgame/login/wanmei/submit":
+                tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
+                    "account_tag", "default"
+                )
+                auto_start = bool(payload.get("auto_start", True))
+                res = self.runtime.cloud.wanmei_login_submit(
+                    session_id=str(payload.get("session_id", "")),
+                    phone=str(payload.get("phone", "")),
+                    sms_code=str(payload.get("sms_code") or payload.get("smsCode") or payload.get("code") or ""),
+                    cap_ticket=str(payload.get("cap_ticket") or payload.get("capTicket") or ""),
+                    sec_code=str(payload.get("sec_code") or payload.get("secCode") or ""),
+                    area_code_id=int(payload.get("area_code_id") or payload.get("areaCodeId") or 1),
+                    account_tag=tag,
+                    browser_starter=(lambda t: self.runtime.ensure_browser_started(account_tag=t)) if auto_start else None,
+                    timeout=float(payload.get("timeout", 12.0)),
                 )
                 ok = bool(res.get("ok")) and bool(res.get("logged_in"))
                 return (200 if ok else 400), envelope(ok, res.get("message", ""), res)

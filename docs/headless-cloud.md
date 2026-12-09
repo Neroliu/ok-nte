@@ -7,7 +7,10 @@
 - **全平台无头云游戏**：支持 Linux / Docker 与 Windows 无头运行，兼容 `CloudGameManager` 共享外部 Chromium CDP（`OKNTE_CDP_URL` + `OKNTE_PROFILE_ROOT`）。
 - **1920×1080 高帧率 WebRTC 抓帧**：针对《异环云游戏》Welink 视频节点（`#gameVideo #WelinkGameVideo` / `#gameVideo video`）优先检测并过滤静默保活视频，满足 `ok-nte` 最低 `1920×1080` 分辨率要求。
 - **异环专用无头兼容层**：提供 Win32 / `comtypes` / `sounddevice` / `librosa` / PySide6 / qfluentwidgets 无头 stub、`ok-script 3.x` Linux `INPUT/MOUSEINPUT/SendInput` 补丁，以及 `NteBrowserInteraction` 与 `BaseNTETask.move_mouse_relative` Hook。
-- **完美世界通行证登录 + 节点与弹窗自动处理**：支持手机号 + 完美智能/滑块/点选人机验证（`/api/cloudgame/login/*`）+ 短信验证码分步登录，登录态按 `account_tag` 持久化；进入游戏时自动关闭每日登录时长奖励、选择最优空闲节点、确认时长消耗并监测排队进度。
+- **双模式完美世界通行证短信登录 + 节点与弹窗自动处理**：
+  - **模式一（推荐，参考 `NTEUID`）**：通过 `/api/cloudgame/login/wanmei/{prepare,sms/send,submit}` 与 Web 控制台内置官方 `WanmeiCaptcha` 组件，在用户浏览器中完成原生流畅的人机验证并直连 `https://id.wanmei.com` 完成短信登录，自动将 `.wanmei.com` 登录 Cookie 注入无头 Chromium 并持久化。
+  - **模式二（兼容 `OK-WW` / `CloudGameUID`）**：保留完整 `/api/cloudgame/login/*` 浏览器弹窗分步接口（支持 `drag` / `clicks` / `click` / `refresh` 人工人机验证转发与严格登录后校验）。
+  - 进入游戏时自动关闭每日登录时长奖励、选择最优空闲节点、确认时长消耗并监测排队进度。
 - **服务器维护监测 + 通知 + 多模态 LLM 识图**：对齐 `OK-WW` / `OK-EF` / `SRAServer` 外部 HTTP API、SSE 日志流与 `/openapi.json`。
 
 ---

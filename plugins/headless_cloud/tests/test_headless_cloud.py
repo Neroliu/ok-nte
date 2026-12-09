@@ -61,6 +61,7 @@ class _FakeCapture:
         self.drags: list[tuple[float, float, float, float]] = []
         self.keys: list[tuple[str, str]] = []
         self.focused: int = 0
+        self.injected_cookies: list[dict[str, Any]] = []
         self._last_http_error: dict[str, Any] | None = None
         self._last_dialog_message: str = ""
         self.captcha_present = False
@@ -142,6 +143,22 @@ class _FakeCapture:
 
     def export_storage_state(self) -> dict[str, Any]:
         return {"cookies": [{"name": "showLogon", "value": "demo"}], "origins": []}
+
+    def inject_storage_session(
+        self,
+        local_storage: dict[str, Any] | None = None,
+        cookies: list[dict[str, Any]] | None = None,
+        *,
+        reload: bool = True,
+    ) -> dict[str, Any]:
+        self.injected_cookies = list(cookies or [])
+        if any(c.get("name") == "showLogon" for c in self.injected_cookies):
+            self.dom["login_after_visible"] = True
+            self.dom["login_before_visible"] = False
+            self.dom["pop_login_visible"] = False
+            self.dom["has_show_logon"] = True
+            self.auth["has_token"] = True
+        return {"ok": True, "reloaded": bool(reload)}
 
     def evaluate_js(self, script: str, arg: Any = None) -> Any:
         if "login_after_visible" in script:
@@ -276,16 +293,131 @@ def test_wanmei_cloud_state_machine_and_login(tmp_path: Path):
     cap.captcha_present = True
     c_img = mgr.login_get_captcha_image()
     assert c_img and c_img.startswith(b"\x89PNG")
-    inter = mgr.login_interact_captcha("drag", {"x1": 10, "y1": 20, "x2": 180, "y2": 20, "relative_to_box": True}, wait_after=0)
-    assert inter["ok"] is True
+    inter_drag = mgr.login_interact_captcha(
+        "drag",
+        {"x1": 10, "y1": 20, "x2": 180, "y2": 20, "relative_to_box": True},
+        wait_after=0,
+    )
+    assert inter_drag["stage"] == "captcha_still_required"
     assert cap.drags == [(210.0, 170.0, 380.0, 170.0)]
 
+    # Multi-point clicks (OK-WW / CloudGameUID protocol)
     cap.captcha_present = False
+    inter_clicks = mgr.login_interact_captcha(
+        "clicks",
+        {"points": [{"x": 50, "y": 60}, {"x": 120, "y": 90}]},
+        wait_after=0,
+    )
+    assert inter_clicks["ok"] is True
+    assert cap.clicks[-2:] == [(50.0, 60.0, "left"), (120.0, 90.0, "left")]
+
+    # Invalid phone & code checks (OK-WW strict contract)
+    bad_phone = mgr.login_input_phone("123")
+    assert bad_phone["ok"] is False and bad_phone["stage"] == "invalid_phone"
+    bad_code = mgr.login_input_code("ab")
+    assert bad_code["ok"] is False and bad_code["stage"] == "invalid_code"
+
     phone_res = mgr.login_input_phone("13800138000", agree=True)
     assert phone_res["ok"] is True
+    assert phone_res["stage"] == "phone_filled"
+    assert phone_res["phone_masked"] == "138****8000"
     send_res = mgr.login_send_code(timeout=1.0, poll_interval=0.1)
     assert send_res["ok"] is True
+    assert send_res["stage"] == "code_sent"
     assert send_res["sms_countdown"] == 58
+
+
+def test_nteuid_style_wanmei_passport_login_and_cookie_injection(tmp_path: Path, monkeypatch):
+    import base64
+    from plugins.headless_cloud.wanmei_auth import WanmeiPassportClient, rsa_oaep_encrypt
+
+    # RSA-OAEP encryption matches official wmpoplogin public key
+    enc = rsa_oaep_encrypt("13800138000")
+    assert len(base64.b64decode(enc)) == 128
+
+    uid_b64 = base64.b64encode(b"20268888").decode("ascii")
+    show_logon_val = f"{uid_b64}|dXNlcg==|dG9rZW4="
+
+    def fake_get_area_codes(self):
+        return [{"areaCodeId": 1, "areaCode": "86", "areaName": "中国内地"}]
+
+    def fake_get_cap_ticket(self):
+        return "ticket-abc-123"
+
+    def fake_send_sms(self, *, phone, cap_ticket, sec_code, area_code_id=1, app_id="20047"):
+        assert phone == "13800138000"
+        assert cap_ticket == "ticket-abc-123"
+        assert sec_code == "sec-xyz"
+        return {"code": 0, "message": "ok"}
+
+    def fake_login_by_sms(self, *, phone, sms_code, cap_ticket, sec_code, area_code_id=1, app_id="20047"):
+        assert sms_code == "654321"
+        cookies = [
+            {"name": "showLogon", "value": show_logon_val, "domain": ".wanmei.com", "path": "/", "secure": True, "httpOnly": False},
+            {"name": "logon", "value": "cookie-secret", "domain": ".wanmei.com", "path": "/", "secure": True, "httpOnly": True},
+        ]
+        return {
+            "result": {},
+            "cookies": cookies,
+            "cookie_names": ["showLogon", "logon"],
+            "uid": WanmeiPassportClient._extract_uid_from_cookies(cookies),
+        }
+
+    monkeypatch.setattr(WanmeiPassportClient, "get_area_codes", fake_get_area_codes)
+    monkeypatch.setattr(WanmeiPassportClient, "get_cap_ticket", fake_get_cap_ticket)
+    monkeypatch.setattr(WanmeiPassportClient, "send_sms_code", fake_send_sms)
+    monkeypatch.setattr(WanmeiPassportClient, "login_by_sms", fake_login_by_sms)
+
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud.json",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    cap = _FakeCapture()
+    cap.dom["login_after_visible"] = False
+    cap.dom["login_before_visible"] = True
+    cap.dom["has_show_logon"] = False
+    cap.dom["uid"] = ""
+    cap.auth["has_token"] = False
+    rt._browser_capture = cap  # type: ignore[assignment]
+
+    svc = HeadlessApiService(rt, access_token="tok")
+    hdr = "Bearer tok"
+
+    code, prep = svc.handle_json("POST", "/api/cloudgame/login/wanmei/prepare", body={}, auth_header=hdr)
+    assert code == 200 and prep["success"] is True
+    sid = prep["data"]["session_id"]
+    assert prep["data"]["cap_ticket"] == "ticket-abc-123"
+    assert prep["data"]["app_id"] == "20047"
+
+    code, sent = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/wanmei/sms/send",
+        body={"session_id": sid, "area_code_id": 1, "phone": "13800138000", "cap_ticket": "ticket-abc-123", "sec_code": "sec-xyz"},
+        auth_header=hdr,
+    )
+    assert code == 200 and sent["data"]["stage"] == "code_sent"
+    assert sent["data"]["sms_countdown"] == 60
+
+    code, sub = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/wanmei/submit",
+        body={
+            "session_id": sid,
+            "area_code_id": 1,
+            "phone": "13800138000",
+            "sms_code": "654321",
+            "cap_ticket": "ticket-abc-123",
+            "sec_code": "sec-xyz",
+            "account_tag": "main",
+        },
+        auth_header=hdr,
+    )
+    assert code == 200 and sub["success"] is True
+    assert sub["data"]["logged_in"] is True
+    assert sub["data"]["uid"] == "20268888"
+    assert sub["data"]["cookies_injected"] is True
+    assert any(c["name"] == "logon" for c in cap.injected_cookies)
 
 
 def test_nte_hooks_route_mouse_delta_and_foreground():

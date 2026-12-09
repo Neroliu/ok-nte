@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OK-NTE Headless 云游戏控制台</title>
+  <script src="https://cstatic.games.wanmei.com/captchas/ai/js/wanmeiCaptcha.min.js" defer></script>
   <style>
     :root {
       --bg: #0f141d;
@@ -118,6 +119,16 @@
       font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-all;
     }
     .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .mode-switch {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px;
+      border-radius: 8px; background: #121925; border: 1px solid var(--border);
+    }
+    .mode-switch button { border: 0; background: transparent; color: var(--muted); font-size: 12px; padding: 6px 8px; }
+    .mode-switch button.active { background: var(--accent); color: #071321; font-weight: 600; }
+    #wanmeiCaptchaBox {
+      min-height: 44px; display: flex; justify-content: center; align-items: center;
+      padding: 4px 0; border-radius: 6px; background: #121925; border: 1px dashed var(--border);
+    }
     .toast {
       position: fixed; right: 16px; bottom: 16px; background: var(--panel-2);
       border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; display: none; z-index: 99;
@@ -192,9 +203,9 @@
         <button data-tab="tabConfig" onclick="switchTab('tabConfig', this)">维护 / 通知 / 定时</button>
       </div>
 
-      <!-- Tab 1: SMS Login & Chinese Task Launcher -->
+      <!-- Tab 1: Dual-mode Wanmei SMS Login (NTEUID native captcha + OK-WW browser stepwise) & Task Launcher -->
       <div id="tabMain" class="tab-pane active">
-        <div style="font-weight:600;">《异环云游戏》完美通行证登录（手机号 + 人机验证 + 短信验证码，登录态自动持久化）</div>
+        <div style="font-weight:600;">《异环云游戏》完美通行证登录（登录态自动持久化）</div>
         <div id="loginStatusBar" class="login-status">
           <div class="login-status-row">
             <span id="loginStatePill" class="pill warn">未登录</span>
@@ -207,30 +218,57 @@
             <button class="small" onclick="refreshCaptcha()">刷新人机验证</button>
           </div>
         </div>
-        <div class="grid2">
-          <div>
-            <label>账号标签 (Profile 隔离)</label>
-            <input id="accountTag" value="default" />
+
+        <div class="mode-switch">
+          <button id="loginModeNativeBtn" class="active" onclick="switchLoginMode('native')">官方验证直连登录（推荐）</button>
+          <button id="loginModeBrowserBtn" onclick="switchLoginMode('browser')">浏览器弹窗分步登录</button>
+        </div>
+
+        <div>
+          <label>账号标签 (Profile 隔离)</label>
+          <input id="accountTag" value="default" />
+        </div>
+
+        <!-- Mode A: NTEUID-style direct Wanmei Passport + official WanmeiCaptcha -->
+        <div id="loginNativePanel" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="row">
+            <select id="wmAreaCode" style="width:130px;flex-shrink:0;">
+              <option value="1">中国内地 +86</option>
+            </select>
+            <input id="wmPhoneInput" type="tel" inputmode="numeric" maxlength="15" placeholder="输入手机号" style="flex:1;" />
+            <button class="small" onclick="prepareWanmeiNative(true)">初始化验证</button>
           </div>
+          <div id="wanmeiCaptchaBox"><span style="font-size:12px;color:var(--muted);">点击“初始化验证”加载完美官方智能验证</span></div>
+          <div class="row">
+            <input id="wmSmsCodeInput" type="text" inputmode="numeric" maxlength="8" placeholder="输入收到的短信验证码" style="flex:1;" />
+            <button id="wmSendBtn" onclick="sendWanmeiNativeSms()" disabled>获取验证码</button>
+            <button id="wmSubmitBtn" class="primary" onclick="submitWanmeiNativeLogin()" disabled>一键登录并注入</button>
+          </div>
+          <div id="wmNativeMsg" style="font-size:12px;color:var(--muted);">
+            参考 NTEUID 流程：在当前页面完成官方智能/滑块验证并提交短信登录后，自动将完美 Cookie 注入无头浏览器。
+          </div>
+        </div>
+
+        <!-- Mode B: OK-WW-style stepwise browser login -->
+        <div id="loginBrowserPanel" style="display:none;flex-direction:column;gap:8px;">
           <div>
             <label>手机号</label>
             <input id="phoneInput" placeholder="输入手机号" />
           </div>
-        </div>
-        <div class="row">
-          <button class="primary" onclick="loginOpen()">1. 拉起登录框</button>
-          <button onclick="loginPhone()">2. 填入手机号</button>
-          <button onclick="loginSendCode()">3. 获取验证码</button>
-          <button onclick="refreshLoginStatus()">刷新登录状态</button>
-        </div>
-        <div class="row">
-          <input id="smsCodeInput" placeholder="输入收到的短信验证码" style="flex:1" />
-          <button onclick="loginInputCode()">4. 填入验证码</button>
-          <button class="primary" onclick="loginSubmit()">5. 提交登录并校验</button>
-        </div>
-        <div style="font-size:12px;color:var(--muted);">
-          提示：若点击获取验证码后弹出图形/滑块人机验证，直接在左侧实时画面上用鼠标手动拖动或点选即可完成；
-          也可点击上方“刷新人机验证”重新获取题目。
+          <div class="row">
+            <button class="primary" onclick="loginOpen()">1. 拉起登录框</button>
+            <button onclick="loginPhone()">2. 填入手机号</button>
+            <button onclick="loginSendCode()">3. 获取验证码</button>
+            <button onclick="refreshLoginStatus()">刷新登录状态</button>
+          </div>
+          <div class="row">
+            <input id="smsCodeInput" placeholder="输入收到的短信验证码" style="flex:1" />
+            <button onclick="loginInputCode()">4. 填入验证码</button>
+            <button class="primary" onclick="loginSubmit()">5. 提交登录并校验</button>
+          </div>
+          <div style="font-size:12px;color:var(--muted);">
+            参考 OK-WW 流程：若触发图形/滑块人机验证，直接在左侧实时画面上用鼠标手动拖动或点选即可完成。
+          </div>
         </div>
 
         <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
@@ -588,6 +626,167 @@
 
     function refreshCaptcha() {
       return loginStep('/api/cloudgame/login/captcha/interact', { action: 'refresh' });
+    }
+
+    // ── NTEUID-style native Wanmei Passport + official WanmeiCaptcha ──
+    let wmSessionId = '';
+    let wmCapTicket = '';
+    let wmSecCode = '';
+    let wmCooldownTimer = null;
+    let wmCooldownRemain = 0;
+
+    function switchLoginMode(mode) {
+      const isNative = mode !== 'browser';
+      document.getElementById('loginNativePanel').style.display = isNative ? 'flex' : 'none';
+      document.getElementById('loginBrowserPanel').style.display = isNative ? 'none' : 'flex';
+      document.getElementById('loginModeNativeBtn').classList.toggle('active', isNative);
+      document.getElementById('loginModeBrowserBtn').classList.toggle('active', !isNative);
+    }
+
+    function setWmMsg(msg, isErr = false) {
+      const el = document.getElementById('wmNativeMsg');
+      if (!el) return;
+      el.textContent = msg;
+      el.style.color = isErr ? 'var(--err)' : 'var(--ok)';
+    }
+
+    function updateWmButtons() {
+      const sendBtn = document.getElementById('wmSendBtn');
+      const subBtn = document.getElementById('wmSubmitBtn');
+      if (sendBtn) sendBtn.disabled = !wmSecCode || wmCooldownRemain > 0;
+      if (subBtn) subBtn.disabled = !wmSecCode;
+    }
+
+    async function prepareWanmeiNative(forceNew = false) {
+      wmSecCode = '';
+      updateWmButtons();
+      const box = document.getElementById('wanmeiCaptchaBox');
+      box.innerHTML = '<span style="font-size:12px;color:var(--muted);">正在加载完美官方智能验证…</span>';
+      const res = await apiFetch('/api/cloudgame/login/wanmei/prepare', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: forceNew ? '' : wmSessionId }),
+      });
+      if (!res.success || !res.data) {
+        setWmMsg(res.message || '初始化失败，请重试', true);
+        box.innerHTML = '<span style="font-size:12px;color:var(--err);">初始化失败，请点击“初始化验证”重试</span>';
+        return;
+      }
+      wmSessionId = res.data.session_id || '';
+      wmCapTicket = res.data.cap_ticket || '';
+      const areaSel = document.getElementById('wmAreaCode');
+      const prevArea = areaSel.value || '1';
+      if (Array.isArray(res.data.area_codes) && res.data.area_codes.length) {
+        areaSel.innerHTML = '';
+        for (const item of res.data.area_codes) {
+          const opt = document.createElement('option');
+          opt.value = String(item.areaCodeId);
+          opt.textContent = `${item.areaName} +${item.areaCode}`;
+          if (String(item.areaCodeId) === prevArea) opt.selected = true;
+          areaSel.appendChild(opt);
+        }
+      }
+      if (typeof window.WanmeiCaptcha !== 'function') {
+        setWmMsg('官方人机验证脚本加载失败（可能网络受限），请切换“浏览器弹窗分步登录”', true);
+        box.innerHTML = '<span style="font-size:12px;color:var(--warn);">官方验证脚本未加载，请使用右侧“浏览器弹窗分步登录”</span>';
+        return;
+      }
+      box.innerHTML = '';
+      try {
+        const cap = new window.WanmeiCaptcha({ containerId: 'wanmeiCaptchaBox' });
+        cap.init({
+          appId: String(res.data.app_id || '20047'),
+          capTicket: wmCapTicket,
+          bindBtn: '',
+          callback: (payload) => {
+            wmSecCode = (payload && payload.secCode) || '';
+            updateWmButtons();
+            setWmMsg('智能验证已通过，可点击“获取验证码”', false);
+          },
+          onRefresh: () => {
+            prepareWanmeiNative(false);
+          },
+          initCallback: (failed) => {
+            if (failed) {
+              setWmMsg('智能验证初始化失败，请点击“初始化验证”重试', true);
+            } else {
+              setWmMsg('请点击上方按钮完成完美智能验证', false);
+            }
+          },
+        });
+      } catch (e) {
+        setWmMsg('初始化官方验证组件失败: ' + e.message, true);
+      }
+    }
+
+    async function sendWanmeiNativeSms() {
+      const phone = document.getElementById('wmPhoneInput').value.trim();
+      if (!phone) { toast('请先输入手机号', true); return; }
+      if (!wmSecCode) { toast('请先完成官方智能验证', true); return; }
+      const areaCodeId = parseInt(document.getElementById('wmAreaCode').value || '1', 10);
+      const res = await apiFetch('/api/cloudgame/login/wanmei/sms/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: wmSessionId,
+          area_code_id: areaCodeId,
+          phone,
+          cap_ticket: wmCapTicket,
+          sec_code: wmSecCode,
+        }),
+      });
+      if (!res.success) {
+        setWmMsg(res.message || '短信发送失败', true);
+        if (res.data && res.data.need_refresh_captcha) prepareWanmeiNative(false);
+        return;
+      }
+      setWmMsg(res.message || '短信验证码已发送', false);
+      toast('短信验证码已发送');
+      wmCooldownRemain = 60;
+      updateWmButtons();
+      clearInterval(wmCooldownTimer);
+      const sendBtn = document.getElementById('wmSendBtn');
+      wmCooldownTimer = setInterval(() => {
+        wmCooldownRemain -= 1;
+        if (wmCooldownRemain <= 0) {
+          clearInterval(wmCooldownTimer);
+          wmCooldownRemain = 0;
+          sendBtn.textContent = '获取验证码';
+          updateWmButtons();
+        } else {
+          sendBtn.textContent = `${wmCooldownRemain}s`;
+        }
+      }, 1000);
+    }
+
+    async function submitWanmeiNativeLogin() {
+      const phone = document.getElementById('wmPhoneInput').value.trim();
+      const smsCode = document.getElementById('wmSmsCodeInput').value.trim();
+      if (!phone || !smsCode) { toast('请输入手机号与短信验证码', true); return; }
+      if (!wmSecCode) { toast('请先完成官方智能验证', true); return; }
+      const areaCodeId = parseInt(document.getElementById('wmAreaCode').value || '1', 10);
+      setWmMsg('正在登录并向无头浏览器注入 Cookie…', false);
+      const res = await apiFetch('/api/cloudgame/login/wanmei/submit', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: wmSessionId,
+          area_code_id: areaCodeId,
+          phone,
+          sms_code: smsCode,
+          cap_ticket: wmCapTicket,
+          sec_code: wmSecCode,
+          account_tag: currentAccountTag(),
+          auto_start: true,
+        }),
+      });
+      applyLoginStatus(res);
+      if (res.success && res.data && res.data.logged_in) {
+        setWmMsg(res.message || '登录成功并已注入浏览器', false);
+        toast('《异环云游戏》登录成功');
+        refreshStatus();
+        refreshScreen();
+      } else {
+        setWmMsg(res.message || '登录失败', true);
+        if (res.data && res.data.need_refresh_captcha) prepareWanmeiNative(false);
+      }
     }
 
     async function loadTasksAndConfigs() {

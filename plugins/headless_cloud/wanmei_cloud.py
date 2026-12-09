@@ -1,12 +1,14 @@
-"""Wanmei Cloud Game (《异环云游戏》) state machine, SMS/captcha login, node select, queue & maintenance guard.
+"""Wanmei Cloud Game (《异环云游戏》) state machine, dual-mode SMS login, node select, queue & maintenance guard.
 
 Tailored for https://yh.wanmei.com/cloud/ (WelinkCloudGame + WeLinkQueue + wmpoplogin0.0.2 + wanmeiCaptcha):
-- Live WebRTC stream detection prioritizing ``#gameVideo`` / ``.game-container``
-- Login detection via ``showLogon`` cookie and ``.login-after-panel`` / UID DOM state
-- Stepwise phone + WanmeiCaptcha (smart AI verify / slider / pick-text) + SMS login APIs
-- Auto-dismiss first-login free duration banner, browser notice, node picker & consume-duration confirm
-- Queue progress tracking (``.queue-popup`` rank / queuesize / estimate)
-- Two-stage (web DOM + in-game OCR) server maintenance detection
+- Mode 1 (NTEUID-style direct Wanmei Passport + official browser WanmeiCaptcha):
+  Prepares ``capTicket`` & ``areaCodes`` from ``https://id.wanmei.com``, lets the user solve
+  the official ``WanmeiCaptcha`` widget directly in their own browser (zero CAPTCHA bypass),
+  exchanges SMS login for ``.wanmei.com`` cookies, and injects them into headless Chromium.
+- Mode 2 (OK-WW-aligned stepwise browser login API):
+  Full ``/api/cloudgame/login/*`` contract (standardized ``stage`` codes, ``drag`` / ``clicks`` /
+  ``click`` / ``refresh`` human CAPTCHA forwarding, ``phone_masked``, ``sms_countdown``, strict
+  post-submit verification, and maintenance guards) compatible with ``CloudGameUID``.
 """
 
 from __future__ import annotations
@@ -23,6 +25,12 @@ from typing import Any, Callable
 
 from plugins.headless_cloud import CloudLoginRequiredError, ServerMaintenanceError
 from plugins.headless_cloud.config_overlay import DEFAULT_MAINTENANCE_KEYWORDS
+from plugins.headless_cloud.wanmei_auth import (
+    WANMEI_CAP_APP_ID,
+    WanmeiAuthError,
+    WanmeiPassportSessionStore,
+    mask_phone,
+)
 
 logger = logging.getLogger("headless_cloud.wanmei")
 
@@ -66,7 +74,6 @@ CONNECTION_ERROR_MARKERS = (
     "无启动参数",
 )
 
-# WanmeiCaptcha popup/slider/click-text & generic captcha containers
 CAPTCHA_POPUP_SELECTORS = [
     ".sliderImgBox-sec",
     ".pickTextBox-sec",
@@ -171,6 +178,7 @@ class WanmeiCloudManager:
         self._llm_vision_getter = llm_vision_getter
         self.logs_dir = Path(logs_dir)
         self.sessions_dir = Path(sessions_dir)
+        self.passport_store = WanmeiPassportSessionStore()
 
         self._lock = threading.Lock()
         self.state: str = "stopped"
@@ -216,6 +224,40 @@ class WanmeiCloudManager:
                 "login_stage": self._last_login_stage,
                 "login_error": self._last_login_error,
             }
+
+    @staticmethod
+    def _login_result(
+        ok: bool,
+        logged_in: bool,
+        stage: str,
+        message: str,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "ok": bool(ok),
+            "logged_in": bool(logged_in),
+            "stage": stage,
+            "message": message,
+        }
+        result.update(extra)
+        return result
+
+    def _login_stopped(self, stage: str = "browser_not_running", message: str = "无头浏览器未启动") -> dict[str, Any]:
+        return self._login_result(
+            False,
+            False,
+            stage,
+            message,
+            connected=False,
+            state="stopped",
+            captcha_required=False,
+            captcha={"active": False, "box": None, "hint": ""},
+            sms_countdown=0,
+            error_message="",
+            login_dialog_visible=False,
+            has_token=False,
+            uid=self.uid,
+        )
 
     # ── Maintenance detection ──
 
@@ -333,6 +375,7 @@ class WanmeiCloudManager:
             const firstLogin = document.querySelector('.first-login-panel');
             const gameLoading = document.querySelector('.game-loading-layer');
             const gameContainer = document.querySelector('.game-container');
+            const phoneInp = document.getElementById('login-phone-input');
             const codeBtn = document.getElementById('phone-code-btn');
             const codeBtnText = codeBtn ? String(codeBtn.textContent || '').trim() : '';
             let smsCountdown = 0;
@@ -342,16 +385,20 @@ class WanmeiCloudManager:
             const hasSecCode = !!(wm && wm.secCode && wm.appId);
             const hasShowLogon = document.cookie.includes('showLogon=');
             const clauseAgreed = !!document.querySelector('.contract-privacy.active');
+            const remindPop = document.querySelector('.remind-popup, #text-prompt');
+            const promptText = isVis(remindPop) ? String(remindPop.innerText || '').trim().slice(0, 160) : '';
             return {
                 login_after_visible: isVis(afterPanel),
                 login_before_visible: isVis(beforePanel),
                 pop_login_visible: isVis(popLogin),
+                phone_value: phoneInp ? String(phoneInp.value || '').trim() : '',
                 uid: uid && uid !== '--' ? uid : '',
                 has_show_logon: hasShowLogon,
                 has_sec_code: hasSecCode,
                 clause_agreed: clauseAgreed,
                 sms_countdown: smsCountdown,
                 code_btn_text: codeBtnText,
+                prompt_text: promptText,
                 first_login_visible: isVis(firstLogin),
                 node_popup_visible: isVis(nodePop),
                 consume_popup_visible: isVis(consumePop),
@@ -401,7 +448,7 @@ class WanmeiCloudManager:
                 frame_texts.append(main_text)
 
         dialog_msg = str(getattr(cap, "_last_dialog_message", "") or "").strip()
-        if dialog_msg:
+        if dialog_msg and "已发送" not in dialog_msg:
             self._last_login_error = dialog_msg
 
         return {
@@ -410,6 +457,7 @@ class WanmeiCloudManager:
             "has_stream": has_stream,
             "auth": auth,
             "dom": dom,
+            "dialog_msg": dialog_msg,
             "main_text": _normalize_text(main_text),
             "combined_text": _normalize_text("\n".join(frame_texts)),
         }
@@ -464,12 +512,15 @@ class WanmeiCloudManager:
                 self.last_checked_at = time.time()
             return self.get_status()
 
-        # 4. Explicit logged-in lobby / loading game
-        is_logged_in_dom = bool(dom.get("login_after_visible") or dom.get("has_show_logon") or dom.get("game_loading_visible"))
+        # 4. Strict login state check (never report logged_in while #pop-login is open)
         pop_login_visible = bool(dom.get("pop_login_visible"))
         login_before_visible = bool(dom.get("login_before_visible"))
+        is_logged_in_dom = bool(
+            (dom.get("login_after_visible") or dom.get("has_show_logon") or dom.get("game_loading_visible"))
+            and not pop_login_visible
+        )
 
-        if dom.get("game_loading_visible"):
+        if dom.get("game_loading_visible") and not pop_login_visible:
             with self._lock:
                 self.state = "logged_in_lobby"
                 self.url = url
@@ -517,7 +568,7 @@ class WanmeiCloudManager:
             self.last_checked_at = time.time()
         return self.get_status()
 
-    # ── UI button click helpers ──
+    # ── UI button click & popup helpers ──
 
     def _click_text_button(self, labels: list[str] | tuple[str, ...]) -> dict[str, Any]:
         cap = self._capture()
@@ -562,7 +613,6 @@ class WanmeiCloudManager:
         return {"clicked": False, "label": ""}
 
     def _handle_wanmei_popups(self) -> bool:
-        """Handle Wanmei cloud game popups: daily reward, browser notice, node picker, duration confirm."""
         cap = self._capture()
         if cap is None or not cap.connected():
             return False
@@ -576,19 +626,16 @@ class WanmeiCloudManager:
                 const r = el.getBoundingClientRect();
                 return r.width > 10 && r.height > 10;
             };
-            // 1. Daily first-login free duration reward banner
             const firstLogin = document.querySelector('.first-login-panel');
             if (isVis(firstLogin)) {
                 firstLogin.click();
                 return 'dismiss_first_login';
             }
-            // 2. Browser compatibility notice popup (.enter-game-popup)
             const enterPop = document.querySelector('.enter-game-popup');
             if (isVis(enterPop)) {
                 const btn = enterPop.querySelector('.btn.confirm');
                 if (btn) { btn.click(); return 'confirm_enter_popup'; }
             }
-            // 3. Node selection popup (.nodelist-popup): pick healthiest node (speed-0 > speed-1 > first)
             const nodePop = document.querySelector('.nodelist-popup');
             if (isVis(nodePop)) {
                 const item =
@@ -602,7 +649,6 @@ class WanmeiCloudManager:
                     return 'select_node_and_confirm';
                 }
             }
-            // 4. Consume duration confirmation popup (.consume-duration-popup)
             const consumePop = document.querySelector('.consume-duration-popup');
             if (isVis(consumePop)) {
                 const btn = consumePop.querySelector('.btn.confirm, [data-btn="confirm"]');
@@ -693,7 +739,12 @@ class WanmeiCloudManager:
                             last_start_click = time.monotonic()
             elif state == "in_queue":
                 q = self.queue_info or {}
-                logger.info("Waiting in《异环云游戏》queue: rank=%s/%s eta=%s", q.get("position"), q.get("total"), q.get("eta"))
+                logger.info(
+                    "Waiting in《异环云游戏》queue: rank=%s/%s eta=%s",
+                    q.get("position"),
+                    q.get("total"),
+                    q.get("eta"),
+                )
             elif state == "loading":
                 if time.monotonic() - loading_since > 25.0:
                     self._click_text_button(["进入游戏", "开始游戏", "重新加载"])
@@ -722,9 +773,204 @@ class WanmeiCloudManager:
             logger.debug("Saving session snapshot failed: %s", e)
             return None
 
-    # ── Captcha & QR Code helpers ──
+    # ── Mode 1: NTEUID-style Direct Wanmei Passport SMS Login (official browser WanmeiCaptcha) ──
 
-    def _find_visible_box(self, selectors: list[str], *, min_w: float = 50.0, min_h: float = 30.0) -> dict[str, Any] | None:
+    def wanmei_login_prepare(self, session_id: str = "") -> dict[str, Any]:
+        """Initialize or refresh a Wanmei Passport login session (areaCodes + capTicket)."""
+        try:
+            sess = self.passport_store.prepare(session_id=session_id)
+        except WanmeiAuthError as exc:
+            self._last_login_error = str(exc)
+            return self._login_result(False, False, "prepare_failed", str(exc), error_message=str(exc))
+        self._last_login_error = ""
+        return self._login_result(
+            True,
+            False,
+            "wanmei_prepared",
+            "已就绪，请完成官方智能验证并获取短信验证码",
+            session_id=sess.session_id,
+            app_id=WANMEI_CAP_APP_ID,
+            area_codes=sess.area_codes,
+            cap_ticket=sess.cap_ticket,
+            sms_countdown=sess.sms_countdown,
+        )
+
+    def wanmei_login_send_sms(
+        self,
+        *,
+        session_id: str,
+        phone: str,
+        cap_ticket: str,
+        sec_code: str,
+        area_code_id: int = 1,
+    ) -> dict[str, Any]:
+        """Send SMS via id.wanmei.com using human-verified WanmeiCaptcha (capTicket + secCode)."""
+        sess = self.passport_store.get(session_id)
+        if sess is None:
+            return self._login_result(
+                False,
+                False,
+                "session_expired",
+                "登录会话已过期，请刷新智能验证后重试",
+                need_refresh_captcha=True,
+            )
+        try:
+            sess.client.send_sms_code(
+                phone=phone,
+                cap_ticket=cap_ticket or sess.cap_ticket,
+                sec_code=sec_code,
+                area_code_id=int(area_code_id or 1),
+            )
+        except WanmeiAuthError as exc:
+            self._last_login_error = str(exc)
+            return self._login_result(
+                False,
+                False,
+                "send_failed",
+                str(exc),
+                error_message=str(exc),
+                need_refresh_captcha=True,
+                session_id=sess.session_id,
+            )
+
+        sess.last_sms_sent_at = time.time()
+        sess.phone_masked = mask_phone(phone)
+        self._last_login_error = ""
+        self._last_login_stage = "code_sent"
+        return self._login_result(
+            True,
+            False,
+            "code_sent",
+            "短信验证码已发送，请查收并输入验证码",
+            session_id=sess.session_id,
+            phone_masked=sess.phone_masked,
+            sms_countdown=60,
+        )
+
+    def wanmei_login_submit(
+        self,
+        *,
+        session_id: str,
+        phone: str,
+        sms_code: str,
+        cap_ticket: str,
+        sec_code: str,
+        area_code_id: int = 1,
+        account_tag: str = "default",
+        browser_starter: Callable[[str], Any] | None = None,
+        timeout: float = 12.0,
+    ) -> dict[str, Any]:
+        """Complete SMS login on id.wanmei.com, inject cookies into Chromium, and verify cloud lobby."""
+        sess = self.passport_store.get(session_id)
+        if sess is None:
+            return self._login_result(
+                False,
+                False,
+                "session_expired",
+                "登录会话已过期，请重新初始化验证",
+                need_refresh_captcha=True,
+            )
+        try:
+            auth_res = sess.client.login_by_sms(
+                phone=phone,
+                sms_code=sms_code,
+                cap_ticket=cap_ticket or sess.cap_ticket,
+                sec_code=sec_code,
+                area_code_id=int(area_code_id or 1),
+            )
+        except WanmeiAuthError as exc:
+            self._last_login_error = str(exc)
+            return self._login_result(
+                False,
+                False,
+                "login_failed",
+                str(exc),
+                error_message=str(exc),
+                need_refresh_captcha=True,
+                session_id=sess.session_id,
+            )
+
+        cookies = auth_res["cookies"]
+        uid = str(auth_res.get("uid") or "")
+        if uid:
+            with self._lock:
+                self.uid = uid
+
+        # Ensure headless Chromium is running so we can persist cookies into its Profile
+        cap = self._capture()
+        if (cap is None or not cap.connected()) and callable(browser_starter):
+            browser_starter(account_tag)
+            cap = self._capture()
+
+        if cap is None or not cap.connected():
+            self.passport_store.remove(session_id)
+            return self._login_result(
+                True,
+                True,
+                "logged_in_cookies_ready",
+                "完美通行证登录成功（浏览器尚未启动，请启动浏览器后重新登录或注入 Cookie）",
+                uid=uid,
+                cookie_names=auth_res["cookie_names"],
+                cookies_injected=False,
+            )
+
+        inj = cap.inject_storage_session(cookies=cookies, reload=True)
+        if not inj.get("ok"):
+            return self._login_result(
+                False,
+                False,
+                "cookie_inject_failed",
+                "完美登录成功，但向无头浏览器注入 Cookie 失败",
+                uid=uid,
+                cookie_names=auth_res["cookie_names"],
+                cookies_injected=False,
+            )
+
+        deadline = time.monotonic() + max(2.0, float(timeout))
+        st = self.login_status()
+        while time.monotonic() < deadline:
+            st = self.login_status()
+            if st.get("logged_in"):
+                self.save_session_snapshot(account_tag=account_tag)
+                self.passport_store.remove(session_id)
+                self._last_login_stage = "logged_in"
+                self._last_login_error = ""
+                resolved_uid = st.get("uid") or uid
+                uid_suffix = f" (UID: {resolved_uid})" if resolved_uid else ""
+                return self._login_result(
+                    True,
+                    True,
+                    "logged_in",
+                    f"《异环云游戏》登录成功{uid_suffix}，登录态已持久化",
+                    state=st.get("state"),
+                    uid=resolved_uid,
+                    has_token=True,
+                    cookies_injected=True,
+                    cookie_names=auth_res["cookie_names"],
+                )
+            time.sleep(0.4)
+
+        self.passport_store.remove(session_id)
+        return self._login_result(
+            False,
+            False,
+            "login_unconfirmed",
+            "已向浏览器写入完美通行证 Cookie，但未检测到《异环云游戏》进入已登录大厅，请刷新页面确认",
+            state=st.get("state"),
+            uid=st.get("uid") or uid,
+            cookies_injected=True,
+            cookie_names=auth_res["cookie_names"],
+        )
+
+    # ── Captcha & QR Code helpers (for OK-WW browser login flow) ──
+
+    def _find_visible_box(
+        self,
+        selectors: list[str],
+        *,
+        min_w: float = 50.0,
+        min_h: float = 30.0,
+    ) -> dict[str, Any] | None:
         cap = self._capture()
         if cap is None or not cap.connected():
             return None
@@ -817,7 +1063,7 @@ class WanmeiCloudManager:
             return {
                 "ok": False,
                 "available": False,
-                "message": "《异环云游戏》网页版当前采用手机号 + 人机验证 + 短信验证码登录，未提供扫码二维码",
+                "message": "《异环云游戏》网页版采用手机号 + 人机验证 + 短信验证码登录，未提供扫码二维码",
                 "state": self.inspect_state().get("state"),
             }
         return {
@@ -844,70 +1090,102 @@ class WanmeiCloudManager:
                 pass
         return cap.capture_clip_png(qr["x"] - 8, qr["y"] - 8, qr["width"] + 16, qr["height"] + 16)
 
-    # ── Stepwise Phone / WanmeiCaptcha / SMS Login (aligned with OK-WW & OK-EF API) ──
+    # ── Mode 2: OK-WW-aligned Stepwise Browser Phone / Captcha / SMS Login ──
 
     def login_status(self) -> dict[str, Any]:
-        st = self.inspect_state()
+        """Return current login status in OK-WW-aligned schema without modifying the page."""
         cap = self._capture()
-        connected = bool(cap is not None and cap.connected())
-        dom = self._probe_wanmei_dom() if connected else {}
-        captcha_box = self._find_visible_box(CAPTCHA_POPUP_SELECTORS, min_w=80, min_h=60) if connected else None
-        phone_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS) if connected else {"found": False}
-        auth = cap.get_auth_signals() if connected else {}
+        if cap is None or not cap.connected():
+            return self._login_result(
+                True,
+                False,
+                "browser_not_running",
+                "无头浏览器未启动",
+                connected=False,
+                state="stopped",
+                captcha_required=False,
+                captcha={"active": False, "box": None, "hint": ""},
+                sms_countdown=0,
+                error_message=self._last_login_error,
+                login_dialog_visible=False,
+                captcha_verified=False,
+                has_token=False,
+                uid=self.uid,
+                qrcode_available=False,
+            )
+
+        st = self.inspect_state()
+        dom = self._probe_wanmei_dom()
+        captcha_box = self._find_visible_box(CAPTCHA_POPUP_SELECTORS, min_w=80, min_h=60)
+        phone_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS)
+        auth = cap.get_auth_signals()
 
         logged_in = st.get("state") in ("logged_in_lobby", "in_queue", "in_game")
         captcha_verified = bool(dom.get("has_sec_code"))
         sms_countdown = int(dom.get("sms_countdown") or 0)
         dialog_visible = bool(dom.get("pop_login_visible") or phone_vis.get("found"))
-        stage = (
-            "logged_in"
-            if logged_in
-            else (
-                "captcha"
-                if captcha_box
-                else (
-                    "code_sent"
-                    if sms_countdown > 0
-                    else ("login_dialog" if dialog_visible else self._last_login_stage)
-                )
+        prompt_err = str(dom.get("prompt_text") or "").strip()
+        err_msg = self._last_login_error or prompt_err
+
+        if logged_in:
+            stage = "logged_in"
+            message = "当前已处于登录状态"
+        elif captcha_box:
+            stage = "captcha_required"
+            message = "检测到人机验证，请人工完成验证后继续"
+        elif dialog_visible:
+            stage = "code_sent" if sms_countdown > 0 else "login_dialog_open"
+            message = (
+                f"短信验证码已发送（{sms_countdown}s 后可重发）"
+                if sms_countdown > 0
+                else "登录窗口已打开，请输入手机号"
             )
-        )
-        return {
-            "ok": True,
-            "logged_in": logged_in,
-            "uid": str(dom.get("uid") or self.uid),
-            "has_token": bool(auth.get("has_token") or dom.get("has_show_logon")),
-            "state": st.get("state"),
-            "stage": stage,
-            "login_dialog_visible": dialog_visible,
-            "captcha_verified": captcha_verified,
-            "qrcode_available": False,
-            "captcha_required": bool(captcha_box),
-            "captcha": {
+        else:
+            stage = "need_login"
+            message = "当前未登录，请拉起登录窗口"
+
+        return self._login_result(
+            True,
+            logged_in,
+            stage,
+            message,
+            connected=True,
+            state=st.get("state"),
+            uid=str(dom.get("uid") or self.uid),
+            has_token=bool(auth.get("has_token") or dom.get("has_show_logon")),
+            has_sdk_token=bool(dom.get("has_show_logon") or auth.get("has_token")),
+            login_dialog_visible=dialog_visible,
+            captcha_verified=captcha_verified,
+            qrcode_available=False,
+            captcha_required=bool(captcha_box),
+            captcha={
                 "active": bool(captcha_box),
                 "box": captcha_box,
                 "hint": "请完成完美人机验证（滑块/点选）" if captcha_box else "",
             },
-            "sms_countdown": sms_countdown,
-            "error_message": self._last_login_error,
-            "message": "已登录" if logged_in else (st.get("detail") or "未登录"),
-        }
+            sms_countdown=sms_countdown,
+            error_message=err_msg,
+        )
 
     def login_open(self, *, force: bool = False, timeout: float = 8.0, poll_interval: float = 0.4) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "message": "无头浏览器尚未启动"}
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        maint = self.check_web_maintenance(confirm=False)
+        if maint:
+            raise ServerMaintenanceError("检测到《异环云游戏》服务器正在维护", detail=maint)
 
         st = self.login_status()
-        if st.get("logged_in") and not force:
-            return {**st, "ok": True, "message": "当前已处于登录状态"}
+        if not force and st.get("logged_in"):
+            return {**st, "ok": True, "stage": "already_logged_in", "message": "当前已处于登录状态"}
+        if not force and st.get("login_dialog_visible"):
+            return {**st, "ok": True, "stage": "login_dialog_open", "message": "登录窗口已打开，请输入手机号"}
 
-        # Clear stale dialog error
         if hasattr(cap, "_last_dialog_message"):
             cap._last_dialog_message = ""
         self._last_login_error = ""
 
-        # Trigger Wanmei login modal via .login-before-panel .start-btn or wmpoplogin.reload() + #pop-login
         cap.evaluate_js(
             """() => {
                 const startBtn = document.querySelector('.login-before-panel .start-btn');
@@ -930,60 +1208,95 @@ class WanmeiCloudManager:
             }"""
         )
 
-        deadline = time.monotonic() + max(1.0, float(timeout))
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while True:
             cur = self.login_status()
-            if cur.get("logged_in") or cur.get("login_dialog_visible"):
-                self._last_login_stage = cur.get("stage", "login_dialog")
-                return {**cur, "ok": True, "message": "登录弹窗已就绪"}
-            time.sleep(max(0.15, float(poll_interval)))
+            if cur.get("login_dialog_visible"):
+                self._last_login_stage = "login_dialog_open"
+                return {**cur, "ok": True, "stage": "login_dialog_open", "message": "已拉起登录窗口，请输入手机号"}
+            if not force and cur.get("logged_in"):
+                return {**cur, "ok": True, "stage": "already_logged_in", "message": "检测到已登录"}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.05, float(poll_interval)))
 
         cur = self.login_status()
-        return {**cur, "ok": False, "message": "未检测到登录弹窗，请通过实时画面点击开始游戏"}
+        return {**cur, "ok": False, "stage": "login_dialog_not_found", "message": "未检测到登录弹窗，请查看左侧实时画面手动点击开始游戏"}
 
     def login_input_phone(self, phone: str, *, agree: bool = True) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "message": "无头浏览器尚未启动"}
-        clean = re.sub(r"\D", "", str(phone or ""))
-        if len(clean) < 7:
-            return {"ok": False, "message": "请输入有效的手机号"}
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
 
-        res = cap.find_frame_and_fill(PHONE_INPUT_SELECTORS, clean)
+        maint = self.check_web_maintenance(confirm=False)
+        if maint:
+            raise ServerMaintenanceError("检测到《异环云游戏》服务器正在维护", detail=maint)
+
+        phone_clean = re.sub(r"\s+", "", str(phone or ""))
+        if not re.fullmatch(r"\d{6,15}", phone_clean):
+            return self._login_result(False, False, "invalid_phone", "手机号格式不正确", state=self.state)
+
+        res = cap.find_frame_and_fill(PHONE_INPUT_SELECTORS, phone_clean)
         if not res.get("ok"):
             self.login_open(force=False, timeout=4.0)
-            res = cap.find_frame_and_fill(PHONE_INPUT_SELECTORS, clean)
+            res = cap.find_frame_and_fill(PHONE_INPUT_SELECTORS, phone_clean)
         if not res.get("ok"):
-            self._last_login_error = "未找到手机号输入框"
-            return {"ok": False, "message": self._last_login_error}
+            self._last_login_error = "未找到手机号输入框，请先拉起登录窗口"
+            return self._login_result(False, False, "phone_input_not_found", self._last_login_error, state=self.state)
 
-        self._last_phone = clean
+        self._last_phone = phone_clean
         if agree:
             cap.evaluate_js(
                 """() => {
                     const p = document.querySelector('#pop-login .contract-privacy');
-                    if (p && !p.classList.contains('active')) {
-                        p.click();
-                    }
+                    if (p && !p.classList.contains('active')) p.click();
                     return true;
                 }"""
             )
-        self._last_login_stage = "phone_entered"
+        self._last_login_stage = "phone_filled"
         self._last_login_error = ""
-        return {**self.login_status(), "ok": True, "message": "已填入手机号并勾选用户协议"}
+        return {
+            **self.login_status(),
+            "ok": True,
+            "stage": "phone_filled",
+            "message": "已填入手机号并勾选用户协议",
+            "phone_masked": mask_phone(phone_clean),
+            "agreed": bool(agree),
+        }
+
+    def _click_send_code_button(self, cap: Any) -> bool:
+        clicked = cap.evaluate_js(
+            """() => {
+                const btn = document.getElementById('phone-code-btn');
+                if (btn && !btn.disabled) {
+                    btn.click();
+                    return true;
+                }
+                return false;
+            }"""
+        )
+        if clicked:
+            return True
+        res_btn = self._click_text_button(["获取验证码", "发送验证码", "重新获取"])
+        return bool(res_btn.get("clicked"))
 
     def login_send_code(self, *, timeout: float = 5.0, poll_interval: float = 0.4) -> dict[str, Any]:
+        """Trigger Wanmei smart/slider captcha bar if needed, then click #phone-code-btn."""
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "message": "无头浏览器尚未启动"}
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        maint = self.check_web_maintenance(confirm=False)
+        if maint:
+            raise ServerMaintenanceError("检测到《异环云游戏》服务器正在维护", detail=maint)
+
         if hasattr(cap, "_last_dialog_message"):
             cap._last_dialog_message = ""
         self._last_login_error = ""
 
-        # Wanmei login requires completing #verify-bar captcha BEFORE clicking #phone-code-btn.
+        # Wanmei requires #verify-bar verification before #phone-code-btn succeeds
         dom = self._probe_wanmei_dom()
         if not dom.get("has_sec_code"):
-            # Click the WanmeiCaptcha smart verification bar first
             bar = self._find_visible_box(CAPTCHA_BAR_SELECTORS, min_w=40, min_h=20)
             if bar is not None:
                 cap.remote_click(bar["x"] + bar["width"] / 2, bar["y"] + bar["height"] / 2)
@@ -995,64 +1308,85 @@ class WanmeiCloudManager:
                         return false;
                     }"""
                 )
-            # Wait briefly to see if smart AI verify auto-succeeds or opens a puzzle popup
-            wait_cap = time.monotonic() + min(3.5, max(1.5, float(timeout) * 0.6))
+            wait_cap = time.monotonic() + min(3.5, max(1.2, float(timeout) * 0.6))
             while time.monotonic() < wait_cap:
                 st_mid = self.login_status()
                 if st_mid.get("captcha_required"):
-                    self._last_login_stage = "captcha"
+                    self._last_login_stage = "captcha_required"
                     return {
                         **st_mid,
                         "ok": True,
-                        "message": "已触发完美人机验证，请在左侧画面完成滑块/点选后再点获取验证码",
+                        "stage": "captcha_required",
+                        "message": "已触发人机验证，请获取验证码图片并在人工完成拖拽/点选后继续",
                     }
                 if st_mid.get("captcha_verified"):
                     break
-                time.sleep(0.3)
+                time.sleep(0.25)
 
-        # Click #phone-code-btn once secCode is ready (or attempt click to surface exact error)
-        clicked = cap.evaluate_js(
-            """() => {
-                const btn = document.getElementById('phone-code-btn');
-                if (btn && !btn.disabled) {
-                    btn.click();
-                    return true;
-                }
-                return false;
-            }"""
-        )
-        if not clicked:
-            res_btn = self._click_text_button(["获取验证码", "发送验证码", "重新获取"])
-            if not res_btn.get("clicked"):
-                self._last_login_error = "未找到获取验证码按钮（可能正在倒计时）"
-                return {**self.login_status(), "ok": False, "message": self._last_login_error}
+        if not self._click_send_code_button(cap):
+            st_cur = self.login_status()
+            if int(st_cur.get("sms_countdown") or 0) > 0:
+                return {**st_cur, "ok": True, "stage": "code_sent", "message": "短信验证码已在倒计时中"}
+            self._last_login_error = "未找到获取验证码按钮，请查看实时画面手动点击"
+            return {**st_cur, "ok": False, "stage": "send_button_not_found", "message": self._last_login_error}
 
-        deadline = time.monotonic() + max(1.0, float(timeout))
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while True:
             st = self.login_status()
             if st.get("captcha_required"):
-                self._last_login_stage = "captcha"
-                return {**st, "ok": True, "message": "已触发人机验证，请完成滑块/点选验证"}
+                self._last_login_stage = "captcha_required"
+                return {
+                    **st,
+                    "ok": True,
+                    "stage": "captcha_required",
+                    "message": "已触发人机验证，请人工完成拖拽/点选后继续",
+                }
             if int(st.get("sms_countdown") or 0) > 0:
                 self._last_login_stage = "code_sent"
-                return {**st, "ok": True, "message": f"短信验证码已发送（{st['sms_countdown']}s 后可重发）"}
-            time.sleep(max(0.15, float(poll_interval)))
+                return {
+                    **st,
+                    "ok": True,
+                    "stage": "code_sent",
+                    "message": "短信验证码已发送，请查收并输入验证码",
+                }
+            err = str(st.get("error_message") or "")
+            if err and "已发送" not in err:
+                return {**st, "ok": False, "stage": "send_failed", "message": f"获取验证码失败：{err}"}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.05, float(poll_interval)))
 
-        st = self.login_status()
-        err = st.get("error_message") or ""
-        if err and "已发送" not in err:
-            return {**st, "ok": False, "message": err}
-        self._last_login_stage = "code_sent"
-        return {**st, "ok": True, "message": "已触发发送短信验证码"}
-
-    def login_get_captcha(self) -> dict[str, Any]:
         st = self.login_status()
         return {
+            **st,
+            "ok": False,
+            "stage": "send_unconfirmed",
+            "message": "已点击获取验证码，但未检测到倒计时或人机验证弹窗，请查看实时画面确认",
+        }
+
+    def login_get_captcha(self) -> dict[str, Any]:
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_result(
+                True,
+                False,
+                "browser_not_running",
+                "无头浏览器未启动",
+                connected=False,
+                state="stopped",
+                captcha_required=False,
+                captcha={"active": False, "box": None, "hint": ""},
+                sms_countdown=0,
+                error_message="",
+                login_dialog_visible=False,
+            )
+        st = self.login_status()
+        active = bool(st.get("captcha_required"))
+        return {
+            **st,
             "ok": True,
-            "captcha_required": bool(st.get("captcha_required")),
-            "captcha_verified": bool(st.get("captcha_verified")),
-            "captcha": st.get("captcha"),
-            "message": "检测到人机验证" if st.get("captcha_required") else "当前无活跃人机验证",
+            "stage": "captcha_required" if active else "no_captcha",
+            "message": "检测到人机验证，请人工完成验证" if active else "当前未触发人机验证",
         }
 
     def login_get_captcha_image(self) -> bytes | None:
@@ -1062,7 +1396,8 @@ class WanmeiCloudManager:
         box = self._find_visible_box(CAPTCHA_POPUP_SELECTORS, min_w=80, min_h=60)
         if box is None:
             return None
-        return cap.capture_clip_png(box["x"], box["y"], box["width"], box["height"])
+        png = cap.capture_clip_png(box["x"], box["y"], box["width"], box["height"])
+        return png if png else cap.capture_png()
 
     def login_interact_captcha(
         self,
@@ -1071,70 +1406,117 @@ class WanmeiCloudManager:
         *,
         wait_after: float = 1.5,
     ) -> dict[str, Any]:
+        """Forward a human CAPTCHA drag/clicks/click/refresh action, then re-check state.
+
+        Never solves, guesses, or automates a challenge.
+        """
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "message": "无头浏览器尚未启动"}
-        p = params or {}
-        act = (action or "").strip().lower()
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        act = str(action or "").strip().lower()
+        p = params if isinstance(params, dict) else {}
         box = self._find_visible_box(CAPTCHA_POPUP_SELECTORS, min_w=80, min_h=60)
         ox = float(box["x"]) if (box and p.get("relative_to_box")) else 0.0
         oy = float(box["y"]) if (box and p.get("relative_to_box")) else 0.0
 
-        if act == "refresh":
-            cap.evaluate_js(
-                """() => {
-                    if (window.wmpoplogin && typeof window.wmpoplogin.getCapTicket === 'function') {
-                        window.wmpoplogin.getCapTicket();
-                        return true;
-                    }
-                    return false;
-                }"""
-            )
-            self._click_text_button(["请点击重试", "刷新", "换一张"])
-        elif act == "click":
-            cap.remote_click(float(p["x"]) + ox, float(p["y"]) + oy)
-        elif act == "drag":
-            cap.remote_drag(
-                float(p["x1"]) + ox,
-                float(p["y1"]) + oy,
-                float(p["x2"]) + ox,
-                float(p["y2"]) + oy,
-                duration_ms=int(p.get("duration_ms", 420)),
-                steps=int(p.get("steps", 20)),
-            )
-        else:
-            return {"ok": False, "message": f"不支持的验证码操作: {action}"}
+        try:
+            if act == "refresh":
+                cap.evaluate_js(
+                    """() => {
+                        if (window.wmpoplogin && typeof window.wmpoplogin.getCapTicket === 'function') {
+                            window.wmpoplogin.getCapTicket();
+                            return true;
+                        }
+                        return false;
+                    }"""
+                )
+                self._click_text_button(["请点击重试", "刷新", "换一张"])
+            elif act == "click":
+                cap.remote_click(float(p["x"]) + ox, float(p["y"]) + oy)
+            elif act == "clicks":
+                points = p.get("points")
+                if not isinstance(points, (list, tuple)) or not points:
+                    return self._login_result(False, False, "invalid_params", "clicks 操作需要非空 points 列表")
+                parsed: list[tuple[float, float]] = []
+                for pt in points:
+                    if isinstance(pt, dict):
+                        px, py = float(pt["x"]), float(pt["y"])
+                    elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        px, py = float(pt[0]), float(pt[1])
+                    else:
+                        raise ValueError("point")
+                    parsed.append((px + ox, py + oy))
+                for idx, (px, py) in enumerate(parsed):
+                    cap.remote_click(px, py)
+                    if idx < len(parsed) - 1:
+                        time.sleep(0.15)
+            elif act == "drag":
+                cap.remote_drag(
+                    float(p["x1"]) + ox,
+                    float(p["y1"]) + oy,
+                    float(p["x2"]) + ox,
+                    float(p["y2"]) + oy,
+                    duration_ms=int(float(p.get("duration_ms", 420) or 420)),
+                    steps=int(float(p.get("steps", 20) or 20)),
+                )
+            else:
+                return self._login_result(
+                    False, False, "invalid_action", "不支持的人机验证操作，仅支持 drag/clicks/click/refresh"
+                )
+        except (KeyError, TypeError, ValueError):
+            return self._login_result(False, False, "invalid_params", "人机验证操作参数无效")
 
         if wait_after > 0:
             time.sleep(min(5.0, float(wait_after)))
-        return {**self.login_status(), "ok": True, "message": f"已执行人机验证操作: {act}"}
+
+        st = self.login_status()
+        if act == "refresh":
+            return {**st, "ok": True, "stage": "captcha_refreshed", "message": "已刷新人机验证，请重新查看验证图或实时画面"}
+        if st.get("captcha_required"):
+            return {**st, "ok": False, "stage": "captcha_still_required", "message": "人机验证仍在进行中，请人工完成验证后继续"}
+
+        # If human passed WanmeiCaptcha and phone is filled, automatically click #phone-code-btn (aligning with OK-WW UX)
+        if st.get("captcha_verified") and int(st.get("sms_countdown") or 0) == 0:
+            dom = self._probe_wanmei_dom()
+            if dom.get("phone_value") or self._last_phone:
+                if self._click_send_code_button(cap):
+                    time.sleep(0.8)
+                    st = self.login_status()
+
+        if int(st.get("sms_countdown") or 0) > 0:
+            return {**st, "ok": True, "stage": "captcha_passed_code_sent", "message": "人机验证已通过，短信验证码已发送"}
+        err = str(st.get("error_message") or "")
+        if err and "已发送" not in err:
+            return {**st, "ok": False, "stage": "captcha_error", "message": f"人机验证后出现错误：{err}"}
+        return {**st, "ok": True, "stage": "captcha_passed", "message": "人机验证已通过，请继续获取或输入短信验证码"}
 
     def login_input_code(self, code: str) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "message": "无头浏览器尚未启动"}
-        clean = str(code or "").strip()
-        if not clean:
-            return {"ok": False, "message": "验证码不能为空"}
-        res = cap.find_frame_and_fill(CODE_INPUT_SELECTORS, clean)
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+        code_clean = re.sub(r"\s+", "", str(code or ""))
+        if not re.fullmatch(r"\d{4,8}", code_clean):
+            return self._login_result(False, False, "invalid_code", "验证码格式不正确（需4~8位数字）", state=self.state)
+        res = cap.find_frame_and_fill(CODE_INPUT_SELECTORS, code_clean)
         if not res.get("ok"):
-            self._last_login_error = "未找到验证码输入框"
-            return {"ok": False, "message": self._last_login_error}
-        self._last_login_stage = "code_entered"
-        return {**self.login_status(), "ok": True, "message": "已填入短信验证码"}
+            self._last_login_error = "未找到验证码输入框，请查看实时画面手动输入"
+            return self._login_result(False, False, "code_input_not_found", self._last_login_error, state=self.state)
+        self._last_login_stage = "code_filled"
+        return {**self.login_status(), "ok": True, "stage": "code_filled", "message": "已填入短信验证码"}
 
     def login_input_password(self, password: str) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "message": "无头浏览器尚未启动"}
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
         if not password:
-            return {"ok": False, "message": "密码不能为空"}
+            return self._login_result(False, False, "invalid_password", "密码不能为空", state=self.state)
         res = cap.find_frame_and_fill(PASSWORD_INPUT_SELECTORS, password)
         if not res.get("ok"):
             self._last_login_error = "《异环云游戏》当前使用手机号短信验证码登录，未找到密码输入框"
-            return {"ok": False, "message": self._last_login_error}
+            return self._login_result(False, False, "password_input_not_found", self._last_login_error, state=self.state)
         self._last_login_stage = "password_entered"
-        return {**self.login_status(), "ok": True, "message": "已填入密码"}
+        return {**self.login_status(), "ok": True, "stage": "password_entered", "message": "已填入密码"}
 
     def login_submit(
         self,
@@ -1145,13 +1527,17 @@ class WanmeiCloudManager:
     ) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "logged_in": False, "message": "无头浏览器尚未启动"}
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        maint = self.check_web_maintenance(confirm=False)
+        if maint:
+            raise ServerMaintenanceError("检测到《异环云游戏》服务器正在维护", detail=maint)
+
         if hasattr(cap, "_last_dialog_message"):
             cap._last_dialog_message = ""
         self._last_login_error = ""
 
-        # Ensure user agreement is checked and click #login-submit
-        cap.evaluate_js(
+        clicked = cap.evaluate_js(
             """() => {
                 const p = document.querySelector('#pop-login .contract-privacy');
                 if (p && !p.classList.contains('active')) p.click();
@@ -1160,22 +1546,41 @@ class WanmeiCloudManager:
                 return false;
             }"""
         )
+        if not clicked:
+            res = self._click_text_button(["登录", "立即登录", "确认登录"])
+            clicked = bool(res.get("clicked"))
+        if not clicked:
+            return self._login_result(False, False, "login_button_not_found", "未找到登录按钮，请查看实时画面手动提交登录", state=self.state)
 
         deadline = time.monotonic() + max(1.0, float(timeout))
-        while time.monotonic() < deadline:
+        while True:
+            maint = self.check_web_maintenance(confirm=False)
+            if maint:
+                raise ServerMaintenanceError("检测到《异环云游戏》服务器正在维护", detail=maint)
+
             st = self.login_status()
+            if st.get("captcha_required"):
+                return {**st, "ok": False, "logged_in": False, "stage": "captcha_required", "message": "提交登录时触发人机验证，请手动完成验证后重试"}
+            err = str(st.get("error_message") or "")
+            if err and "已发送" not in err:
+                return {**st, "ok": False, "logged_in": False, "stage": "login_failed", "message": f"登录失败：{err}"}
             if st.get("logged_in"):
                 self.save_session_snapshot(account_tag=account_tag)
                 self._last_login_stage = "logged_in"
                 self._last_login_error = ""
-                return {**st, "ok": True, "logged_in": True, "message": "《异环云游戏》登录成功"}
-            if st.get("captcha_required"):
-                return {**st, "ok": False, "logged_in": False, "message": "需要完成人机验证"}
-            time.sleep(max(0.2, float(poll_interval)))
+                return {**st, "ok": True, "logged_in": True, "stage": "logged_in", "message": "《异环云游戏》登录成功，登录态已持久化保存"}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.1, float(poll_interval)))
 
         st = self.login_status()
-        err = st.get("error_message") or "等待登录态生效超时，请检查验证码或人机验证"
-        return {**st, "ok": False, "logged_in": False, "message": err}
+        return {
+            **st,
+            "ok": False,
+            "logged_in": False,
+            "stage": "login_unconfirmed",
+            "message": st.get("error_message") or "等待登录态生效超时，请检查验证码或人机验证",
+        }
 
     def sms_send_code(self, phone: str) -> dict[str, Any]:
         open_res = self.login_open(force=False, timeout=5.0)
