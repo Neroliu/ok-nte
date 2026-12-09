@@ -245,15 +245,29 @@ class WanmeiPassportClient:
         }
 
     def export_playwright_cookies(self) -> list[dict[str, Any]]:
-        """Convert session cookies into Playwright ``BrowserContext.add_cookies`` dicts."""
+        """Convert session cookies into Playwright ``BrowserContext.add_cookies`` dicts.
+
+        Ensures Wanmei Passport SSO cookies (``showLogon``, ``logon``) use ``.wanmei.com``
+        when issued as host-only ``id.wanmei.com`` so ``https://yh.wanmei.com/cloud/``
+        receives them reliably after injection.
+        """
         out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
         for c in self.session.cookies:
+            name = str(c.name)
             domain = (c.domain or "").strip() or ".wanmei.com"
+            if name.lower() in ("showlogon", "logon") and domain.lstrip(".").lower().endswith("wanmei.com"):
+                domain = ".wanmei.com"
+            path = c.path or "/"
+            dedup_key = (name, domain, path)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
             entry: dict[str, Any] = {
-                "name": str(c.name),
+                "name": name,
                 "value": str(c.value or ""),
                 "domain": domain,
-                "path": c.path or "/",
+                "path": path,
                 "secure": bool(c.secure),
                 "httpOnly": bool(getattr(c, "_rest", {}).get("HttpOnly") or getattr(c, "_rest", {}).get("httponly")),
             }

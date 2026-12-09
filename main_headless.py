@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -64,6 +65,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     _configure_logging(args.log_level)
 
+    # Resolve caller-provided paths against the original working directory BEFORE switching to REPO_ROOT,
+    # because ok-script / upstream ok-nte resolve assets (presets, coco_annotations, openvino, i18n) from CWD.
+    settings_path = str(Path(args.settings_path).resolve()) if args.settings_path else ""
+    configs_dir = str(Path(args.configs_dir).resolve()) if args.configs_dir else ""
+    logs_dir = str(Path(args.logs_dir).resolve()) if args.logs_dir else ""
+    status_file = str(Path(args.status_file).resolve()) if args.status_file else ""
+    preview_file = str(Path(args.preview_file).resolve()) if args.preview_file else ""
+    if Path.cwd().resolve() != REPO_ROOT:
+        os.chdir(REPO_ROOT)
+
     # Install non-Windows Win32, Audio & headless Qt compat stubs BEFORE importing ok or src.*
     from plugins.headless_cloud.win32_compat import install_win32_compat
 
@@ -73,12 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     from plugins.headless_cloud.runtime import HeadlessRuntime
 
     rt_kwargs: dict = {}
-    if args.settings_path:
-        rt_kwargs["settings_path"] = args.settings_path
-    if args.configs_dir:
-        rt_kwargs["configs_dir"] = args.configs_dir
-    if args.logs_dir:
-        rt_kwargs["logs_dir"] = args.logs_dir
+    if settings_path:
+        rt_kwargs["settings_path"] = settings_path
+    if configs_dir:
+        rt_kwargs["configs_dir"] = configs_dir
+    if logs_dir:
+        rt_kwargs["logs_dir"] = logs_dir
     runtime = HeadlessRuntime(**rt_kwargs)
 
     if not args.worker:
@@ -129,8 +140,8 @@ def main(argv: list[str] | None = None) -> int:
             account_tag=args.account or None,
             exit_browser_after=True if (args.exit or args.worker) else False,
             notify=not args.no_notify,
-            status_file=args.status_file or None,
-            preview_file=args.preview_file or None,
+            status_file=status_file or None,
+            preview_file=preview_file or None,
         )
     finally:
         runtime.shutdown()

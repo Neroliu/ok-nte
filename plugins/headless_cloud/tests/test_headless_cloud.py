@@ -495,3 +495,89 @@ def test_http_api_service_endpoints(tmp_path: Path):
     st, shot_bytes, media = svc.get_screenshot_bytes()
     assert st == 200 and media == "image/jpeg" and shot_bytes.startswith(b"\xff\xd8")
     assert EXIT_OK == 0
+
+
+def test_review_regressions_settings_catalog_and_wanmei_cookies(tmp_path: Path, monkeypatch):
+    import base64
+    from plugins.headless_cloud.task_catalog import _infer_field_type
+    from plugins.headless_cloud.wanmei_auth import WanmeiPassportClient
+
+    # 1. HeadlessRuntime defaults settings_path inside configs_dir when omitted
+    custom_cfg_dir = tmp_path / "custom_configs"
+    rt = HeadlessRuntime(configs_dir=custom_cfg_dir, logs_dir=tmp_path / "logs")
+    assert rt.settings_store.path == custom_cfg_dir / "headless_cloud.json"
+
+    # 2. DailyRoutineTask exposes structured Routine Items (never flat string list)
+    #    and AnomalyTask exposes setup_config fields + normalized sub_configs + min/max
+    dr_detail = rt.get_task_config("DailyRoutineTask")
+    dr_fields = {f["key"]: f for f in dr_detail["fields"]}
+    assert "Routine Items" in dr_fields
+    assert dr_fields["Routine Items"]["kind"] == "routine_items"
+    assert "daily_anomaly" in dr_fields["Routine Items"]["routine_meta"]
+    assert dr_fields["Routine Items"]["routine_meta"]["daily_anomaly"]["exclusive_group"] == "daily_anomaly"
+
+    # Round-trip update preserves list[dict] without corruption
+    updated_items = [
+        {"id": "daily_anomaly", "enabled": False},
+        {"id": "daily_anomaly_hunter", "enabled": True},
+        {"id": "daily_claim", "enabled": True},
+    ]
+    saved = rt.update_task_config("DailyRoutineTask", {"Routine Items": updated_items})
+    assert saved["config"]["Routine Items"] == updated_items
+
+    # Generic dict / list[dict] inferred as json (never comma-joined "[object Object]")
+    assert _infer_field_type({"a": 1}, None) == ("json", "json")
+    assert _infer_field_type([{"x": 1}], None) == ("json", "json")
+
+    # AnomalyTask setup_config introspection works before OK() init
+    anom_detail = rt.get_task_config("AnomalyTask")
+    anom_fields = {f["key"]: f for f in anom_detail["fields"]}
+    assert "任务类型" in anom_fields
+    assert anom_fields["任务类型"]["kind"] == "select"
+    assert isinstance(anom_fields["任务类型"]["sub_configs"]["经验与甲硬币"], list)
+    assert anom_fields["异能材料序号"]["minimum"] == 1
+    assert anom_fields["异能材料序号"]["maximum"] == 5
+
+    # 3. WanmeiPassportClient normalizes host-only id.wanmei.com SSO cookies to .wanmei.com
+    client = WanmeiPassportClient()
+    uid_b64 = base64.b64encode(b"998877").decode("ascii")
+    client.session.cookies.set("showLogon", f"{uid_b64}|dQ==|dA==", domain="id.wanmei.com", path="/")
+    client.session.cookies.set("logon", "secret-val", domain="id.wanmei.com", path="/")
+    exported = {c["name"]: c for c in client.export_playwright_cookies()}
+    assert exported["showLogon"]["domain"] == ".wanmei.com"
+    assert exported["logon"]["domain"] == ".wanmei.com"
+
+    # 4. wanmei_login_submit navigates away from about:blank (shared CDP parked tab) to cloud URL
+    monkeypatch.setattr(WanmeiPassportClient, "get_area_codes", lambda self: [{"areaCodeId": 1, "areaCode": "86", "areaName": "中国内地"}])
+    monkeypatch.setattr(WanmeiPassportClient, "get_cap_ticket", lambda self: "t-blank")
+    monkeypatch.setattr(
+        WanmeiPassportClient,
+        "login_by_sms",
+        lambda self, **kw: {
+            "result": {},
+            "cookies": [
+                {"name": "showLogon", "value": f"{uid_b64}|dQ==|dA==", "domain": ".wanmei.com", "path": "/", "secure": True, "httpOnly": False},
+                {"name": "logon", "value": "secret-val", "domain": ".wanmei.com", "path": "/", "secure": True, "httpOnly": True},
+            ],
+            "cookie_names": ["showLogon", "logon"],
+            "uid": "998877",
+        },
+    )
+    cap = _FakeCapture()
+    cap.url = "about:blank"
+    cap.dom["login_after_visible"] = False
+    cap.dom["login_before_visible"] = True
+    cap.dom["has_show_logon"] = False
+    cap.auth["has_token"] = False
+    rt._browser_capture = cap  # type: ignore[assignment]
+
+    prep = rt.cloud.wanmei_login_prepare()
+    sub = rt.cloud.wanmei_login_submit(
+        session_id=prep["session_id"],
+        phone="13800138000",
+        sms_code="123456",
+        cap_ticket="t-blank",
+        sec_code="sec-ok",
+    )
+    assert sub["ok"] is True and sub["logged_in"] is True
+    assert cap.url == DEFAULT_CLOUD_URL

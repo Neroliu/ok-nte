@@ -21,6 +21,7 @@ logger = logging.getLogger("headless_cloud.task_catalog")
 _FALLBACK_ZH: dict[str, str] = {
     "DailyRoutineTask": "日常一条龙",
     "Daily Routine": "日常一条龙",
+    "Routine Items": "日常执行项目",
     "DailyClaimTask": "日常领取",
     "AnomalyTask": "异象委托",
     "AnomalyHunter": "异象狩猎",
@@ -47,6 +48,32 @@ _FALLBACK_ZH: dict[str, str] = {
     "No": "否",
     "Yes": "是",
 }
+
+_ROUTINE_ITEM_FALLBACK_META: dict[str, dict[str, Any]] = {
+    "anomaly_pilgrimage": {"label": "异象巡礼", "exclusive_group": None},
+    "daily_anomaly": {"label": "异象界域", "exclusive_group": "daily_anomaly"},
+    "daily_anomaly_hunter": {"label": "异象追猎", "exclusive_group": "daily_anomaly"},
+    "coffee": {"label": "一咖舍", "exclusive_group": None},
+    "daily_claim": {"label": "日常领取", "exclusive_group": None},
+    "cinema_date": {"label": "影院约会", "exclusive_group": None},
+    "fountain": {"label": "喷泉签到", "exclusive_group": None},
+    "furniture": {"label": "异象家具", "exclusive_group": None},
+    "gift": {"label": "羁遇赠礼", "exclusive_group": None},
+    "store_purchase": {"label": "商店购买", "exclusive_group": None},
+}
+
+_ROUTINE_ITEM_DEFAULT_LIST: list[dict[str, Any]] = [
+    {"id": "anomaly_pilgrimage", "enabled": False},
+    {"id": "daily_anomaly", "enabled": True},
+    {"id": "daily_anomaly_hunter", "enabled": False},
+    {"id": "coffee", "enabled": False},
+    {"id": "daily_claim", "enabled": True},
+    {"id": "cinema_date", "enabled": False},
+    {"id": "fountain", "enabled": False},
+    {"id": "furniture", "enabled": False},
+    {"id": "gift", "enabled": False},
+    {"id": "store_purchase", "enabled": False},
+]
 
 _HIDDEN_TASKS = {"LauncherTask"}
 _ALWAYS_VISIBLE_TASKS = {"DailyRoutineTask"}
@@ -149,8 +176,23 @@ def _parse_task_specs_from_config(repo_root: Path) -> dict[str, list[tuple[str, 
     return copy.deepcopy(_FALLBACK_CONFIG_TASKS)
 
 
-def _infer_field_type(default_val: Any, cfg_type: dict[str, Any] | None) -> tuple[str, str]:
+def _is_routine_items_value(val: Any) -> bool:
+    return (
+        isinstance(val, list)
+        and len(val) > 0
+        and all(isinstance(x, dict) and "id" in x and "enabled" in x for x in val)
+    )
+
+
+def _infer_field_type(
+    default_val: Any,
+    cfg_type: dict[str, Any] | None,
+    *,
+    key: str = "",
+) -> tuple[str, str]:
     """Return (legacy_type, ui_kind) for both API compatibility and dynamic Web Console rendering."""
+    if key == "Routine Items" or _is_routine_items_value(default_val):
+        return "routine_items", "routine_items"
     if isinstance(cfg_type, dict):
         t = str(cfg_type.get("type") or "").strip().lower()
         if t in ("drop_down", "dropdown"):
@@ -159,17 +201,25 @@ def _infer_field_type(default_val: Any, cfg_type: dict[str, Any] | None) -> tupl
             return "multi_selection", "multi_selection"
         if t in ("text_edit", "textarea"):
             return "text_edit", "multiline"
-        if t == "list":
-            return "list", "list"
         if t == "button":
             return "button", "button"
+        if isinstance(cfg_type.get("options_available"), list):
+            return "multi_selection", "multi_selection"
+        if t == "list":
+            if isinstance(default_val, list) and any(isinstance(x, (dict, list)) for x in default_val):
+                return "json", "json"
+            return "list", "list"
     if isinstance(default_val, bool):
         return "bool", "boolean"
     if isinstance(default_val, int):
         return "int", "integer"
     if isinstance(default_val, float):
         return "float", "number"
+    if isinstance(default_val, dict):
+        return "json", "json"
     if isinstance(default_val, list):
+        if any(isinstance(x, (dict, list)) for x in default_val):
+            return "json", "json"
         return "list", "list"
     return "str", "string"
 
@@ -251,7 +301,37 @@ def _introspect_task_ast(repo_root: Path, module_path: str, class_name: str) -> 
                 break
     except Exception as e:
         logger.debug("AST introspect failed for %s.%s: %s", module_path, class_name, e)
+    if class_name == "DailyRoutineTask" and "Routine Items" not in meta["default_config"]:
+        meta["default_config"]["Routine Items"] = copy.deepcopy(_ROUTINE_ITEM_DEFAULT_LIST)
     return meta
+
+
+class _StubLocale:
+    def name(self) -> str:
+        return "zh_CN"
+
+
+class _StubGlobalConfig:
+    def get_config(self, _name: str) -> dict[str, Any]:
+        return {}
+
+
+class _StubExecutor:
+    """Minimal non-GUI stub for lightweight task schema introspection without booting OK/OCR."""
+
+    def __init__(self, config_folder: str):
+        self.config_folder = config_folder
+        self.debug = False
+        self.debug_mode = False
+        self.config: dict[str, Any] = {}
+        self.global_config = _StubGlobalConfig()
+        self.locale = _StubLocale()
+
+    def __getattr__(self, _name: str) -> Any:
+        return self
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        return None
 
 
 class TaskCatalog:
@@ -261,6 +341,65 @@ class TaskCatalog:
         self.repo_root = Path(repo_root)
         self.configs_dir = Path(configs_dir)
         self.translator = ZhTranslator(self.repo_root)
+        self._schema_cache: dict[str, dict[str, Any]] = {}
+        self._routine_meta_cache: dict[str, dict[str, Any]] | None = None
+        self._patches_applied = False
+
+    def _get_routine_meta(self) -> dict[str, dict[str, Any]]:
+        if self._routine_meta_cache is not None:
+            return self._routine_meta_cache
+        meta = copy.deepcopy(_ROUTINE_ITEM_FALLBACK_META)
+        try:
+            mod = importlib.import_module("src.tasks.daily.DailyRoutineTask")
+            entries = getattr(mod, "DAILY_ROUTINE_ENTRIES", ()) or ()
+            for entry in entries:
+                tid = str(getattr(entry, "task_id", "") or "")
+                if not tid:
+                    continue
+                cls_name = getattr(getattr(entry, "task_class", None), "__name__", "")
+                fallback_label = meta.get(tid, {}).get("label") or self._tr(cls_name or tid)
+                meta[tid] = {
+                    "label": fallback_label,
+                    "exclusive_group": getattr(entry, "exclusive_group", None),
+                }
+        except Exception as e:
+            logger.debug("Using fallback routine item labels: %s", e)
+        self._routine_meta_cache = meta
+        return meta
+
+    def _introspect_task_schema(self, module_path: str, class_name: str) -> dict[str, Any]:
+        cached = self._schema_cache.get(class_name)
+        if cached is not None:
+            return cached
+
+        meta: dict[str, Any] | None = None
+        try:
+            if not self._patches_applied:
+                from plugins.headless_cloud.hooks import install_non_gui_upstream_patches
+
+                install_non_gui_upstream_patches()
+                self._patches_applied = True
+            mod = importlib.import_module(module_path)
+            cls = getattr(mod, class_name)
+            stub = _StubExecutor(str(self.configs_dir))
+            inst = cls(stub, stub)
+            raw_vis = getattr(inst, "visible", class_name not in _HIDDEN_TASKS)
+            vis = bool(raw_vis) if isinstance(raw_vis, bool) else (class_name not in _HIDDEN_TASKS)
+            meta = {
+                "name": str(getattr(inst, "name", class_name) or class_name),
+                "description": str(getattr(inst, "description", "") or ""),
+                "group_name": str(getattr(inst, "group_name", "") or ""),
+                "visible": vis,
+                "default_config": copy.deepcopy(dict(getattr(inst, "default_config", {}) or {})),
+                "config_description": copy.deepcopy(dict(getattr(inst, "config_description", {}) or {})),
+                "config_type": copy.deepcopy(dict(getattr(inst, "config_type", {}) or {})),
+            }
+        except Exception as e:
+            logger.debug("Lightweight stub introspect failed for %s.%s, falling back to AST: %s", module_path, class_name, e)
+            meta = _introspect_task_ast(self.repo_root, module_path, class_name)
+
+        self._schema_cache[class_name] = meta
+        return meta
 
     def _tr(self, text: str) -> str:
         return self.translator.tr(text)
@@ -311,16 +450,16 @@ class TaskCatalog:
                     )
                     default_cfg = dict(getattr(live_obj, "default_config", {}) or {})
                 else:
-                    ast_meta = _introspect_task_ast(self.repo_root, mod_path, cls_name)
-                    raw_name = ast_meta["name"]
-                    raw_desc = ast_meta["description"]
-                    raw_group = ast_meta["group_name"]
+                    schema = self._introspect_task_schema(mod_path, cls_name)
+                    raw_name = schema["name"]
+                    raw_desc = schema["description"]
+                    raw_group = schema["group_name"]
                     visible = (
                         True
                         if cls_name in _ALWAYS_VISIBLE_TASKS
-                        else bool(ast_meta.get("visible", cls_name not in _HIDDEN_TASKS))
+                        else bool(schema.get("visible", cls_name not in _HIDDEN_TASKS))
                     )
-                    default_cfg = dict(ast_meta["default_config"])
+                    default_cfg = dict(schema["default_config"])
 
                 disk_cfg = self._read_json(self._task_config_file(cls_name))
                 cfg_count = len(set(default_cfg.keys()) | set(disk_cfg.keys()))
@@ -372,24 +511,50 @@ class TaskCatalog:
             raw_type = cfg_type.get(key) if isinstance(cfg_type, dict) else None
             default_val = default_cfg.get(key)
             val = current_cfg.get(key, default_val)
-            ftype, ui_kind = _infer_field_type(default_val if default_val is not None else val, raw_type)
+            ftype, ui_kind = _infer_field_type(default_val if default_val is not None else val, raw_type, key=key)
             if ftype == "button":
                 continue
+            if isinstance(raw_type, dict) and raw_type.get("hidden") and ui_kind != "routine_items":
+                continue
             options: list[Any] = []
-            if isinstance(raw_type, dict) and isinstance(raw_type.get("options"), list):
-                options = [{"value": opt, "label": self._tr(str(opt))} for opt in raw_type["options"]]
-            fields.append(
-                {
-                    "key": key,
-                    "label": self._tr(key),
-                    "description": self._tr(str(cfg_desc.get(key, "") or "")) if isinstance(cfg_desc, dict) else "",
-                    "type": ftype,
-                    "kind": ui_kind,
-                    "value": val,
-                    "default": default_val,
-                    "options": options,
-                }
-            )
+            raw_opts = None
+            if isinstance(raw_type, dict):
+                if isinstance(raw_type.get("options"), list):
+                    raw_opts = raw_type["options"]
+                elif isinstance(raw_type.get("options_available"), list):
+                    raw_opts = raw_type["options_available"]
+            if raw_opts is not None:
+                options = [{"value": opt, "label": self._tr(str(opt))} for opt in raw_opts]
+
+            sub_configs: dict[str, list[str]] | None = None
+            if isinstance(raw_type, dict) and isinstance(raw_type.get("sub_configs"), dict):
+                sub_configs = {}
+                for sk, sv in raw_type["sub_configs"].items():
+                    if isinstance(sv, (list, tuple)):
+                        sub_configs[str(sk)] = [str(x) for x in sv]
+                    elif sv is not None:
+                        sub_configs[str(sk)] = [str(sv)]
+
+            field_entry: dict[str, Any] = {
+                "key": key,
+                "label": self._tr(key),
+                "description": self._tr(str(cfg_desc.get(key, "") or "")) if isinstance(cfg_desc, dict) else "",
+                "type": ftype,
+                "kind": ui_kind,
+                "value": val,
+                "default": default_val,
+                "options": options,
+            }
+            if isinstance(raw_type, dict):
+                if raw_type.get("min") is not None:
+                    field_entry["minimum"] = raw_type["min"]
+                if raw_type.get("max") is not None:
+                    field_entry["maximum"] = raw_type["max"]
+            if sub_configs:
+                field_entry["sub_configs"] = sub_configs
+            if ui_kind == "routine_items":
+                field_entry["routine_meta"] = self._get_routine_meta()
+            fields.append(field_entry)
         return fields
 
     def get_task_config_detail(self, task_id: str | int, *, ok_inst: Any = None) -> dict[str, Any]:
@@ -402,10 +567,10 @@ class TaskCatalog:
             cfg_type = dict(getattr(live, "config_type", {}) or {})
             live_cfg = dict(getattr(live, "config", {}) or {})
         else:
-            ast_meta = _introspect_task_ast(self.repo_root, entry["module"], cls_name)
-            default_cfg = dict(ast_meta["default_config"])
-            cfg_desc = dict(ast_meta["config_description"])
-            cfg_type = dict(ast_meta["config_type"])
+            schema = self._introspect_task_schema(entry["module"], cls_name)
+            default_cfg = copy.deepcopy(dict(schema["default_config"]))
+            cfg_desc = dict(schema["config_description"])
+            cfg_type = dict(schema["config_type"])
             live_cfg = {}
 
         disk_cfg = self._read_json(self._task_config_file(cls_name))
@@ -441,8 +606,15 @@ class TaskCatalog:
     def reset_task_config(self, task_id: str | int, *, ok_inst: Any = None) -> dict[str, Any]:
         detail = self.get_task_config_detail(task_id, ok_inst=ok_inst)
         cls_name = detail["class_name"]
-        defaults = {f["key"]: f["default"] for f in detail["fields"] if f["default"] is not None}
+        defaults = {f["key"]: copy.deepcopy(f["default"]) for f in detail["fields"] if f["default"] is not None}
         self._write_json(self._task_config_file(cls_name), defaults)
+        live = self._live_task_map(ok_inst).get(cls_name)
+        if live is not None and hasattr(live, "config"):
+            try:
+                for k, v in defaults.items():
+                    live.config[k] = v
+            except Exception:
+                pass
         return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
 
     def _collect_global_config_defs(self) -> list[dict[str, Any]]:

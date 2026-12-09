@@ -122,14 +122,15 @@ class HeadlessRuntime:
 
     def __init__(
         self,
-        settings_path: str | Path = "configs/headless_cloud.json",
+        settings_path: str | Path | None = None,
         configs_dir: str | Path = "configs",
         logs_dir: str | Path = "logs",
     ):
         self.configs_dir = Path(configs_dir)
         self.logs_dir = Path(logs_dir)
         self.repo_root = Path(__file__).resolve().parents[2]
-        self.settings_store = PluginSettingsStore(path=settings_path)
+        effective_settings = Path(settings_path) if settings_path else (self.configs_dir / "headless_cloud.json")
+        self.settings_store = PluginSettingsStore(path=effective_settings)
         self.notifier = CloudNotifier(self.settings_store.get().get("notify"))
         self.llm_vision = LlmVision.from_dict(self.settings_store.get().get("llm_vision") or {})
         self.catalog = TaskCatalog(repo_root=self.repo_root, configs_dir=self.configs_dir)

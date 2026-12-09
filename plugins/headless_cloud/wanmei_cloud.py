@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from plugins.headless_cloud import CloudLoginRequiredError, ServerMaintenanceError
-from plugins.headless_cloud.config_overlay import DEFAULT_MAINTENANCE_KEYWORDS
+from plugins.headless_cloud.config_overlay import DEFAULT_CLOUD_URL, DEFAULT_MAINTENANCE_KEYWORDS
 from plugins.headless_cloud.wanmei_auth import (
     WANMEI_CAP_APP_ID,
     WanmeiAuthError,
@@ -914,7 +914,11 @@ class WanmeiCloudManager:
                 cookies_injected=False,
             )
 
-        inj = cap.inject_storage_session(cookies=cookies, reload=True)
+        cur_url = str(cap.get_current_url() or "")
+        target_url = str(((self._settings_getter() or {}).get("cloud") or {}).get("url") or DEFAULT_CLOUD_URL)
+        on_cloud_page = "yh.wanmei.com" in cur_url.lower()
+
+        inj = cap.inject_storage_session(cookies=cookies, reload=on_cloud_page)
         if not inj.get("ok"):
             return self._login_result(
                 False,
@@ -925,6 +929,9 @@ class WanmeiCloudManager:
                 cookie_names=auth_res["cookie_names"],
                 cookies_injected=False,
             )
+
+        if not on_cloud_page:
+            cap.goto_url(target_url)
 
         deadline = time.monotonic() + max(2.0, float(timeout))
         st = self.login_status()
@@ -1186,6 +1193,12 @@ class WanmeiCloudManager:
             cap._last_dialog_message = ""
         self._last_login_error = ""
 
+        cur_url = str(cap.get_current_url() or "")
+        if "yh.wanmei.com" not in cur_url.lower():
+            target_url = str(((self._settings_getter() or {}).get("cloud") or {}).get("url") or DEFAULT_CLOUD_URL)
+            cap.goto_url(target_url)
+            time.sleep(0.8)
+
         cap.evaluate_js(
             """() => {
                 const startBtn = document.querySelector('.login-before-panel .start-btn');
@@ -1293,6 +1306,12 @@ class WanmeiCloudManager:
         if hasattr(cap, "_last_dialog_message"):
             cap._last_dialog_message = ""
         self._last_login_error = ""
+
+        cur_url = str(cap.get_current_url() or "")
+        if "yh.wanmei.com" not in cur_url.lower():
+            target_url = str(((self._settings_getter() or {}).get("cloud") or {}).get("url") or DEFAULT_CLOUD_URL)
+            cap.goto_url(target_url)
+            time.sleep(0.8)
 
         # Wanmei requires #verify-bar verification before #phone-code-btn succeeds
         dom = self._probe_wanmei_dom()
@@ -1536,6 +1555,12 @@ class WanmeiCloudManager:
         if hasattr(cap, "_last_dialog_message"):
             cap._last_dialog_message = ""
         self._last_login_error = ""
+
+        cur_url = str(cap.get_current_url() or "")
+        if "yh.wanmei.com" not in cur_url.lower():
+            target_url = str(((self._settings_getter() or {}).get("cloud") or {}).get("url") or DEFAULT_CLOUD_URL)
+            cap.goto_url(target_url)
+            time.sleep(0.8)
 
         clicked = cap.evaluate_js(
             """() => {

@@ -921,11 +921,12 @@
     }
 
     function computeFieldVisible(fieldKey, fields, values) {
+      const toList = (v) => Array.isArray(v) ? v : (v !== null && v !== undefined ? [String(v)] : []);
       for (const f of fields) {
         if (!f.sub_configs) continue;
         const allControlled = new Set();
         for (const list of Object.values(f.sub_configs)) {
-          for (const k of list) allControlled.add(k);
+          for (const k of toList(list)) allControlled.add(k);
         }
         if (allControlled.has(fieldKey)) {
           if (!computeFieldVisible(f.key, fields, values)) return false;
@@ -933,10 +934,10 @@
           const active = new Set();
           if (Array.isArray(parentVal)) {
             for (const choice of parentVal) {
-              for (const k of (f.sub_configs[String(choice)] || [])) active.add(k);
+              for (const k of toList(f.sub_configs[String(choice)])) active.add(k);
             }
           } else {
-            for (const k of (f.sub_configs[String(parentVal)] || [])) active.add(k);
+            for (const k of toList(f.sub_configs[String(parentVal)])) active.add(k);
           }
           if (!active.has(fieldKey)) return false;
         }
@@ -1033,6 +1034,63 @@
               values[f.key] = f.kind === 'integer' ? parseInt(inp.value || '0', 10) : parseFloat(inp.value || '0');
             };
             wrap.appendChild(inp);
+          } else if (f.kind === 'routine_items') {
+            const box = document.createElement('div');
+            box.className = 'multi-opts';
+            const meta = f.routine_meta || {};
+            const items = Array.isArray(values[f.key])
+              ? values[f.key].map(it => ({ id: String(it.id), enabled: !!it.enabled }))
+              : [];
+            values[f.key] = items;
+            const chkById = new Map();
+            for (const item of items) {
+              const info = meta[item.id] || {};
+              const lbl = document.createElement('label');
+              lbl.className = 'multi-opt';
+              const chk = document.createElement('input');
+              chk.type = 'checkbox';
+              chk.checked = !!item.enabled;
+              chkById.set(item.id, chk);
+              chk.onchange = () => {
+                item.enabled = chk.checked;
+                if (chk.checked && info.exclusive_group) {
+                  for (const other of items) {
+                    if (other.id !== item.id && (meta[other.id] || {}).exclusive_group === info.exclusive_group) {
+                      other.enabled = false;
+                      const otherChk = chkById.get(other.id);
+                      if (otherChk) otherChk.checked = false;
+                    }
+                  }
+                }
+              };
+              const sp = document.createElement('span');
+              sp.textContent = info.label || item.id;
+              lbl.appendChild(chk);
+              lbl.appendChild(sp);
+              box.appendChild(lbl);
+            }
+            wrap.appendChild(box);
+          } else if (f.kind === 'json') {
+            const ta = document.createElement('textarea');
+            ta.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+            ta.style.minHeight = '90px';
+            ta.dataset.jsonKey = f.key;
+            try {
+              ta.value = JSON.stringify(values[f.key] ?? null, null, 2);
+            } catch {
+              ta.value = String(values[f.key] ?? '');
+            }
+            ta.onchange = () => {
+              try {
+                values[f.key] = JSON.parse(ta.value);
+                ta.style.borderColor = '';
+                ta.dataset.jsonInvalid = '';
+              } catch {
+                ta.style.borderColor = 'var(--err)';
+                ta.dataset.jsonInvalid = '1';
+              }
+            };
+            wrap.appendChild(ta);
           } else if (f.kind === 'list') {
             const inp = document.createElement('input');
             inp.value = Array.isArray(values[f.key]) ? values[f.key].join(', ') : String(values[f.key] ?? '');
@@ -1067,6 +1125,11 @@
 
     async function saveSelectedConfig() {
       if (!activeCfgDetail) return false;
+      const invalidJson = document.querySelector('#cfgForm textarea[data-json-invalid="1"]');
+      if (invalidJson) {
+        toast('存在格式无效的 JSON 配置项，请修正后再保存', true);
+        return false;
+      }
       const url = activeCfgDetail.mode === 'task'
         ? '/api/tasks/' + encodeURIComponent(activeCfgDetail.id) + '/config'
         : '/api/global-configs/' + encodeURIComponent(activeCfgDetail.id);
@@ -1254,22 +1317,6 @@
     }, 500);
 
     initAll();
-  
-async function refreshQrCode() {
-  try {
-    const r = await apiFetch('/api/cloudgame/login/qrcode?refresh=true');
-    if (r && r.success) {
-      const img = document.getElementById('qrImg');
-      const wrap = document.getElementById('qrWrap');
-      img.src = withTokenQuery('/api/cloudgame/login/qrcode/image?t=' + Date.now());
-      wrap.style.display = 'block';
-      toast('已刷新扫码登录二维码');
-    }
-  } catch (e) {
-    toast('获取二维码失败: ' + e.message, true);
-  }
-}
-
-</script>
+  </script>
 </body>
 </html>
