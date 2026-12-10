@@ -62,15 +62,18 @@ class _FakeCapture:
         self.keys: list[tuple[str, str]] = []
         self.focused: int = 0
         self.injected_cookies: list[dict[str, Any]] = []
-        self._last_http_error: dict[str, Any] | None = None
+        self._last_http_error: tuple[int, str, float] | None = None
         self._last_dialog_message: str = ""
         self.captcha_present = False
+        self.account_tag = "default"
+        self.closed_count = 0
 
     def connected(self) -> bool:
         return self._connected
 
     def close(self) -> None:
         self._connected = False
+        self.closed_count += 1
 
     def get_current_url(self) -> str:
         return self.url
@@ -78,7 +81,7 @@ class _FakeCapture:
     def get_visible_text(self) -> str:
         return self.text
 
-    def has_live_game_stream(self) -> bool:
+    def has_live_webrtc_video(self) -> bool:
         return self.has_stream
 
     def get_auth_signals(self) -> dict[str, Any]:
@@ -581,3 +584,238 @@ def test_review_regressions_settings_catalog_and_wanmei_cookies(tmp_path: Path, 
     )
     assert sub["ok"] is True and sub["logged_in"] is True
     assert cap.url == DEFAULT_CLOUD_URL
+
+
+def test_phase2_audit_fixes(tmp_path: Path, monkeypatch):
+    import time
+    from plugins.headless_cloud import CloudLoginRequiredError, EXIT_ERROR, EXIT_LOGIN_REQUIRED
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod, sanitize_account_tag
+    from plugins.headless_cloud.hooks import apply_user_data_dir_override
+    from plugins.headless_cloud.llm_vision import LlmVision, LlmVisionResult
+    from plugins.headless_cloud.server import create_starlette_app
+
+    # 1. Unified ASCII [A-Za-z0-9_-] account_tag sanitization
+    assert sanitize_account_tag("user.1@mail") == "user_1_mail"
+    assert sanitize_account_tag("___acc-01___") == "acc-01"
+    assert sanitize_account_tag("测试账号") == "default"
+    assert sanitize_account_tag("") == "default"
+
+    # 2. HeadlessBrowserCaptureMethod exposes has_live_webrtc_video (and WanmeiCloudManager calls it)
+    assert hasattr(HeadlessBrowserCaptureMethod, "has_live_webrtc_video")
+
+    # 3. Tuple _last_http_error maintenance detection (recent triggers; stale >60s ignored)
+    cap = _FakeCapture()
+    store = PluginSettingsStore(path=tmp_path / "m_settings.json")
+    mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+    cap._last_http_error = (503, DEFAULT_CLOUD_URL, time.monotonic() - 120.0)
+    assert mgr.check_web_maintenance(confirm=False) is None
+    cap._last_http_error = (503, DEFAULT_CLOUD_URL, time.monotonic())
+    detail = mgr.check_web_maintenance(confirm=False)
+    assert detail is not None and "HTTP 503" in detail
+
+    # 4. Orchestration env overrides stay memory-only & explicit empty OKNTE_CDP_URL disables stale disk cdp_url
+    cfg_path = tmp_path / "env_test" / "headless_cloud.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    # Simulate an older file with stale cdp_url already on disk
+    cfg_path.write_text(
+        json.dumps({"cloud": {"cdp_url": "http://127.0.0.1:9222", "isolate_task_worker": False}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OKNTE_CDP_URL", "http://127.0.0.1:9333")
+    monkeypatch.setenv("OKNTE_ISOLATE_TASK_WORKER", "false")
+    monkeypatch.setenv("OKNTE_PORT", "15099")
+    monkeypatch.setenv("OKNTE_PROFILE_ROOT", str(tmp_path / "prof"))
+
+    s1 = PluginSettingsStore(path=cfg_path)
+    assert s1.get()["cloud"]["cdp_url"] == "http://127.0.0.1:9333"
+    assert s1.get()["server"]["port"] == 15099
+    # Updating unrelated settings must NOT persist env-overridden port / cdp_url / profile_root
+    s1.update({"notify": {"enabled": False}, "cloud": {"account_tag": "acc1", "cdp_url": "http://127.0.0.1:9333"}})
+    raw_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert raw_disk["server"]["port"] == 5077
+    assert raw_disk["cloud"]["cdp_url"] == "http://127.0.0.1:9222"  # untouched by env overlay
+    assert raw_disk["cloud"]["account_tag"] == "acc1"
+
+    # Switching to exclusive mode sets OKNTE_CDP_URL="" -> overrides stale disk cdp_url
+    monkeypatch.setenv("OKNTE_CDP_URL", "")
+    monkeypatch.setenv("CGM_BROWSER_CDP_URL", "http://127.0.0.1:9222")
+    s2 = PluginSettingsStore(path=cfg_path)
+    assert s2.get()["cloud"]["cdp_url"] == ""
+    built_excl = build_headless_ok_config({"browser": {}}, s2.get())
+    assert built_excl["browser"]["cdp_url"] == ""
+    import threading
+    hb_cfg = HeadlessBrowserCaptureMethod({"cdp_url": ""}, threading.Event())
+    try:
+        assert hb_cfg.cdp_url == ""
+    finally:
+        hb_cfg.close()
+    hb_env = HeadlessBrowserCaptureMethod({}, threading.Event())
+    try:
+        assert hb_env.cdp_url == ""
+    finally:
+        hb_env.close()
+    monkeypatch.delenv("OKNTE_CDP_URL", raising=False)
+    monkeypatch.delenv("CGM_BROWSER_CDP_URL", raising=False)
+    monkeypatch.delenv("OKNTE_ISOLATE_TASK_WORKER", raising=False)
+    monkeypatch.delenv("OKNTE_PORT", raising=False)
+    monkeypatch.delenv("OKNTE_PROFILE_ROOT", raising=False)
+
+    # 5. Early OKNTE_USER_DATA_DIR override & llm_vision.debug_dir inside logs_dir
+    ud_dir = tmp_path / "isolated_user_data"
+    monkeypatch.setenv("OKNTE_USER_DATA_DIR", str(ud_dir))
+    assert apply_user_data_dir_override() is True
+    import src.runtime.paths as nte_paths
+    assert nte_paths.USER_DATA_DIR == ud_dir.resolve()
+
+    rt = HeadlessRuntime(configs_dir=tmp_path / "rt_cfg", logs_dir=tmp_path / "rt_logs")
+    assert rt.llm_vision.debug_dir == (tmp_path / "rt_logs" / "llm_vision")
+
+    # 6. _should_isolate_task_worker stays False in CDP mode even when override=True
+    monkeypatch.setenv("OKNTE_CDP_URL", "http://127.0.0.1:9222")
+    rt_cdp = HeadlessRuntime(configs_dir=tmp_path / "cdp_cfg", logs_dir=tmp_path / "cdp_logs")
+    assert rt_cdp._should_isolate_task_worker(override=True) is False
+    monkeypatch.delenv("OKNTE_CDP_URL", raising=False)
+
+    # 7. Browser cleanup on EXIT_LOGIN_REQUIRED & account_tag change closes old capture
+    cap1 = _FakeCapture()
+    cap1.account_tag = "acc_a"
+    rt._browser_capture = cap1  # type: ignore[assignment]
+    rt.cloud.enter_game = lambda **kw: (_ for _ in ()).throw(CloudLoginRequiredError("login expired"))  # type: ignore[method-assign]
+    rc = rt.run_tasks_blocking(["DailyRoutineTask"], account_tag="acc_a", exit_browser_after=True, notify=False)
+    assert rc == EXIT_LOGIN_REQUIRED
+    assert cap1.closed_count == 1
+    assert rt._browser_capture is None
+    assert rt.task_status["running"] is False
+    assert rt.task_status["last_exit_code"] == EXIT_LOGIN_REQUIRED
+    assert rt.task_status["run_id"]
+
+    # 8. TaskExecutor exception propagation in _execute_single_ok_task
+    class _FakeTask:
+        name = "BoomTask"
+        enabled = True
+        info: dict[str, Any] = {}
+
+        def run(self):
+            raise RuntimeError("boom inside ok task")
+
+    class _FakeExecutor:
+        current_task = None
+
+    class _FakeStartController:
+        def do_start(self, task_obj, exit_after=False):
+            try:
+                task_obj.run()
+            except Exception:
+                pass
+            task_obj.enabled = False
+            return True
+
+    class _FakeOk:
+        def __init__(self):
+            self.task_executor = _FakeExecutor()
+            self.headless_app = type("HA", (), {"start_controller": _FakeStartController()})()
+            self._task = _FakeTask()
+
+        def get_task(self, _sel):
+            return self._task, False
+
+    try:
+        rt._execute_single_ok_task(_FakeOk(), "BoomTask")
+        assert False, "Expected RuntimeError to propagate from _execute_single_ok_task"
+    except RuntimeError as exc:
+        assert "boom inside ok task" in str(exc)
+
+    # 9. LLM Vision fallback hook uses to_pixel_box, guards None confidence, enforces budget
+    vision = LlmVision(
+        base_url="http://127.0.0.1:9/v1",
+        model="test-vl",
+        is_enabled=True,
+        fallback_enabled=True,
+        min_confidence=0.7,
+        cooldown_seconds=60.0,
+        max_calls_per_task=1,
+    )
+    locate_calls: list[str] = []
+
+    def _fake_locate_by_prompt(prompt: str, shot: Any, *, label: str = ""):
+        locate_calls.append(prompt)
+        return LlmVisionResult(found=True, box=(0.1, 0.2, 0.3, 0.4), confidence=0.9, reason="ok")
+
+    vision.locate_by_prompt = _fake_locate_by_prompt  # type: ignore[method-assign]
+    cap_v = _FakeCapture()
+    try:
+        install_hooks(llm_vision_getter=lambda: vision, capture_getter=lambda: cap_v)
+        from ok.task.task import FindFeature
+
+        dummy_ff = object.__new__(FindFeature)
+        dummy_ff._executor = type("Exec", (), {"wait_condition": staticmethod(lambda *a, **kw: None)})()
+
+        # First fallback succeeds and produces pixel Box from normalized (0.1,0.2,0.3,0.4) on 1920x1080
+        box = FindFeature.wait_feature(
+            dummy_ff,
+            "target_btn",
+            time_out=1.0,
+            raise_if_not_found=True,
+        )
+        assert box is not None
+        assert (box.x, box.y, box.width, box.height) == (192, 216, 384, 216)
+        assert len(locate_calls) == 1
+        # Second call within cooldown/budget must NOT invoke LLM again
+        try:
+            FindFeature.wait_feature(
+                dummy_ff,
+                "target_btn",
+                time_out=1.0,
+                raise_if_not_found=True,
+            )
+            assert False, "Expected WaitFailedException when budget exhausted"
+        except Exception as err:
+            assert type(err).__name__ == "WaitFailedException"
+        assert len(locate_calls) == 1
+    finally:
+        uninstall_hooks()
+
+    # 9b. Account tag switch closes old capture; stop_tasks marks stopped (non-zero, not success)
+    cap_old = _FakeCapture()
+    cap_old.account_tag = "acc_a"
+    rt._browser_capture = cap_old  # type: ignore[assignment]
+    created_tags: list[str] = []
+
+    class _FakeBrowserCls(_FakeCapture):
+        def __init__(self, cfg, _ev):
+            super().__init__()
+            self.account_tag = cfg["account_tag"]
+            created_tags.append(self.account_tag)
+
+        def start_browser(self):
+            self._connected = True
+
+    monkeypatch.setattr("plugins.headless_cloud.runtime.HeadlessBrowserCaptureMethod", _FakeBrowserCls)
+    rt.ensure_browser_started(account_tag="acc_b", persist_tag=False)
+    assert cap_old.closed_count == 1
+    assert created_tags == ["acc_b"]
+    assert rt._browser_capture.account_tag == "acc_b"
+
+    # Aborted run via _task_stop_event must NOT report success/exit_code=0
+    rt.cloud.enter_game = lambda **kw: (rt._task_stop_event.set() or {"ok": False, "message": "已取消进入游戏"})  # type: ignore[method-assign]
+    rc_stop = rt.run_tasks_blocking(["DailyRoutineTask"], account_tag="acc_b", exit_browser_after=True, notify=False)
+    assert rc_stop == EXIT_ERROR
+    assert rt.task_status["running"] is False
+    assert rt.task_status["last_result"] == "stopped"
+    assert rt.task_status["last_exit_code"] == EXIT_ERROR
+
+    # 10. Server X-Access-Token auth & numeric query validation (400 instead of 500)
+    svc = HeadlessApiService(rt, access_token="sec-123")
+    code, _ = svc.handle_json("GET", "/api/backend/logs", query={"limit": "not-a-num"}, x_access_token="sec-123")
+    assert code == 400
+    code, ok_resp = svc.handle_json("GET", "/api/backend/logs", query={"limit": "10"}, x_access_token="sec-123")
+    assert code == 200 and ok_resp["success"] is True
+
+    app = create_starlette_app(rt, access_token="sec-123")
+    assert app is not None
+    assert EXIT_ERROR == 1

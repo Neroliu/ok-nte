@@ -191,11 +191,17 @@ def mask_secret(secret: str) -> str:
 
 
 class PluginSettingsStore:
-    """Manages plugin settings persisted in configs/headless_cloud.json + OKNTE_* env overrides."""
+    """Manages plugin settings persisted in configs/headless_cloud.json + OKNTE_* env overrides.
+
+    Orchestration environment overrides (CDP URL, host/port, profile root, browser path,
+    isolate_task_worker, access token) are applied strictly as in-memory runtime overlays
+    and are NEVER persisted back to disk on ``save()``.
+    """
 
     def __init__(self, path: str | Path = DEFAULT_SETTINGS_PATH, key_path: str | Path | None = None):
         self.path = Path(path)
         self.key_path = Path(key_path) if key_path else self.path.parent / ".headless_cloud.key"
+        self._disk_data: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_SETTINGS)
         self._data: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_SETTINGS)
         self.load()
 
@@ -211,9 +217,30 @@ class PluginSettingsStore:
         merged["llm_vision"]["api_key"] = decrypt_secret(llm_key, self.key_path)
         tg_tok = merged["notify"].get("telegram_bot_token", "")
         merged["notify"]["telegram_bot_token"] = decrypt_secret(tg_tok, self.key_path)
-        self._apply_env_overrides(merged)
-        self._data = merged
+        self._disk_data = copy.deepcopy(merged)
+        effective = copy.deepcopy(self._disk_data)
+        self._apply_env_overrides(effective)
+        self._data = effective
         return self._data
+
+    @staticmethod
+    def _orchestration_env_keys() -> set[tuple[str, str]]:
+        """Return (section, key) pairs currently controlled by orchestration env vars."""
+        env = os.environ
+        locked: set[tuple[str, str]] = set()
+        if "OKNTE_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
+            locked.add(("cloud", "cdp_url"))
+        if "OKNTE_ISOLATE_TASK_WORKER" in env:
+            locked.add(("cloud", "isolate_task_worker"))
+        if env.get("OKNTE_PROFILE_ROOT"):
+            locked.add(("cloud", "profile_root"))
+        if "OKNTE_BROWSER_PATH" in env:
+            locked.add(("cloud", "executable_path"))
+        if env.get("OKNTE_HOST"):
+            locked.add(("server", "host"))
+        if env.get("OKNTE_PORT"):
+            locked.add(("server", "port"))
+        return locked
 
     @staticmethod
     def _apply_env_overrides(data: dict[str, Any]) -> None:
@@ -224,10 +251,13 @@ class PluginSettingsStore:
             data["cloud"]["headless"] = _parse_bool(env["OKNTE_HEADLESS"])
         if env.get("OKNTE_MUTE_AUDIO") is not None:
             data["cloud"]["mute_audio"] = _parse_bool(env["OKNTE_MUTE_AUDIO"])
-        if env.get("OKNTE_BROWSER_PATH"):
+        if "OKNTE_BROWSER_PATH" in env:
             data["cloud"]["executable_path"] = env["OKNTE_BROWSER_PATH"].strip()
-        if env.get("OKNTE_CDP_URL") or env.get("CGM_BROWSER_CDP_URL"):
-            data["cloud"]["cdp_url"] = (env.get("OKNTE_CDP_URL") or env.get("CGM_BROWSER_CDP_URL") or "").strip()
+        if "OKNTE_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
+            raw_cdp = env.get("OKNTE_CDP_URL")
+            if raw_cdp is None:
+                raw_cdp = env.get("CGM_BROWSER_CDP_URL")
+            data["cloud"]["cdp_url"] = (raw_cdp or "").strip()
         if env.get("OKNTE_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKNTE_PROFILE_ROOT"].strip()
         if env.get("OKNTE_ACCOUNT_TAG"):
@@ -281,7 +311,7 @@ class PluginSettingsStore:
         return public
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
-        """Merge partial updates and persist with secrets encrypted."""
+        """Merge partial updates and persist with secrets encrypted (excluding env overlays)."""
         cleaned = copy.deepcopy(patch)
         if isinstance(cleaned.get("llm_vision"), dict):
             incoming_key = cleaned["llm_vision"].get("api_key")
@@ -294,12 +324,42 @@ class PluginSettingsStore:
                 cleaned["notify"].pop("telegram_bot_token", None)
             cleaned["notify"].pop("telegram_bot_token_set", None)
 
+        # Strip orchestration env-controlled keys before persisting to disk
+        disk_patch = copy.deepcopy(cleaned)
+        for sec, key in self._orchestration_env_keys():
+            if isinstance(disk_patch.get(sec), dict):
+                disk_patch[sec].pop(key, None)
+
+        self._disk_data = _deep_merge(self._disk_data, disk_patch)
         self._data = _deep_merge(self._data, cleaned)
+        self._apply_orchestration_env_overrides(self._data)
         self.save()
         return self.get_public()
 
+    @staticmethod
+    def _apply_orchestration_env_overrides(data: dict[str, Any]) -> None:
+        env = os.environ
+        if "OKNTE_BROWSER_PATH" in env:
+            data["cloud"]["executable_path"] = env["OKNTE_BROWSER_PATH"].strip()
+        if "OKNTE_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
+            raw_cdp = env.get("OKNTE_CDP_URL")
+            if raw_cdp is None:
+                raw_cdp = env.get("CGM_BROWSER_CDP_URL")
+            data["cloud"]["cdp_url"] = (raw_cdp or "").strip()
+        if env.get("OKNTE_PROFILE_ROOT"):
+            data["cloud"]["profile_root"] = env["OKNTE_PROFILE_ROOT"].strip()
+        if env.get("OKNTE_ISOLATE_TASK_WORKER") is not None:
+            data["cloud"]["isolate_task_worker"] = _parse_bool(env["OKNTE_ISOLATE_TASK_WORKER"])
+        if env.get("OKNTE_HOST"):
+            data["server"]["host"] = env["OKNTE_HOST"].strip()
+        if env.get("OKNTE_PORT"):
+            try:
+                data["server"]["port"] = int(env["OKNTE_PORT"])
+            except ValueError:
+                pass
+
     def save(self) -> None:
-        to_write = copy.deepcopy(self._data)
+        to_write = copy.deepcopy(self._disk_data)
         to_write["llm_vision"]["api_key"] = encrypt_secret(
             to_write["llm_vision"].get("api_key", ""), self.key_path
         )
@@ -357,8 +417,7 @@ def build_headless_ok_config(
     browser_cfg["fake_pointer_lock"] = bool(cloud.get("fake_pointer_lock", True))
     browser_cfg["account_tag"] = cloud.get("account_tag") or "default"
     browser_cfg["profile_root"] = cloud.get("profile_root") or "cache/playwright_headless"
-    if cloud.get("cdp_url"):
-        browser_cfg["cdp_url"] = cloud["cdp_url"]
+    browser_cfg["cdp_url"] = str(cloud.get("cdp_url") or "").strip()
     browser_cfg["navigation_timeout"] = int(cloud.get("navigation_timeout", 120))
     if cloud.get("executable_path"):
         browser_cfg["executable_path"] = cloud["executable_path"]

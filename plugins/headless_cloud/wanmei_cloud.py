@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 from plugins.headless_cloud import CloudLoginRequiredError, ServerMaintenanceError
 from plugins.headless_cloud.config_overlay import DEFAULT_CLOUD_URL, DEFAULT_MAINTENANCE_KEYWORDS
+from plugins.headless_cloud.headless_browser import sanitize_account_tag
 from plugins.headless_cloud.wanmei_auth import (
     WANMEI_CAP_APP_ID,
     WanmeiAuthError,
@@ -287,8 +288,26 @@ class WanmeiCloudManager:
 
         for i in range(max(1, checks)):
             http_err = getattr(cap, "_last_http_error", None)
-            if isinstance(http_err, dict) and int(http_err.get("status", 0)) in (502, 503, 504):
-                matched_detail = f"HTTP {http_err.get('status')} ({http_err.get('url', '')})"
+            http_status = 0
+            http_url = ""
+            http_recent = True
+            if isinstance(http_err, tuple) and len(http_err) >= 2:
+                try:
+                    http_status = int(http_err[0] or 0)
+                except (TypeError, ValueError):
+                    http_status = 0
+                http_url = str(http_err[1] or "")
+                if len(http_err) >= 3 and isinstance(http_err[2], (int, float)):
+                    http_recent = (time.monotonic() - float(http_err[2])) <= 60.0
+            elif isinstance(http_err, dict):
+                try:
+                    http_status = int(http_err.get("status", 0) or 0)
+                except (TypeError, ValueError):
+                    http_status = 0
+                http_url = str(http_err.get("url", "") or "")
+
+            if http_recent and http_status in (502, 503, 504):
+                matched_detail = f"HTTP {http_status} ({http_url})"
             else:
                 text = cap.get_visible_text()
                 matched_detail = self._match_maintenance_text(text)
@@ -427,7 +446,7 @@ class WanmeiCloudManager:
             return {"connected": False}
 
         url = cap.get_current_url()
-        has_stream = bool(cap.has_live_game_stream())
+        has_stream = bool(cap.has_live_webrtc_video())
         auth = cap.get_auth_signals()
         dom = self._probe_wanmei_dom()
         frame_texts: list[str] = []
@@ -764,7 +783,7 @@ class WanmeiCloudManager:
             state = cap.export_storage_state()
             if not state:
                 return None
-            safe = re.sub(r'[\\/:*?"<>|\s]+', "_", (account_tag or "default").strip()) or "default"
+            safe = sanitize_account_tag(account_tag)
             self.sessions_dir.mkdir(parents=True, exist_ok=True)
             out = self.sessions_dir / f"{safe}.json"
             out.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -82,6 +82,48 @@ def install_non_gui_upstream_patches() -> list[str]:
     return applied
 
 
+def apply_user_data_dir_override(custom_dir: str | Path | None = None) -> bool:
+    """Redirect ok-nte ``USER_DATA_DIR`` (and any already-imported derived constants) to ``OKNTE_USER_DATA_DIR``.
+
+    Must run BEFORE any ``src.tasks.*`` or ``src.gifts.*`` / ``src.char.*`` module is imported so
+    module-level constants like ``GIFT_CONFIG_DIR`` and ``CUSTOM_CHARS_DIR`` bind to the isolated
+    user_data directory instead of ``<repo_dir>/user_data``.
+    """
+    raw = str(custom_dir).strip() if custom_dir else (os.environ.get("OKNTE_USER_DATA_DIR") or "").strip()
+    if not raw:
+        return False
+    try:
+        import src.runtime.paths as nte_paths
+
+        ud = Path(raw).resolve()
+        ud.mkdir(parents=True, exist_ok=True)
+        _patch(nte_paths, "USER_DATA_DIR", ud)
+
+        # Defense-in-depth: update any derived constants if those modules were already imported
+        gift_mod = sys.modules.get("src.gifts.GiftManager")
+        if gift_mod is not None:
+            if hasattr(gift_mod, "USER_DATA_DIR"):
+                _patch(gift_mod, "USER_DATA_DIR", ud)
+            if hasattr(gift_mod, "GIFT_CONFIG_DIR"):
+                _patch(gift_mod, "GIFT_CONFIG_DIR", ud / "gifts")
+        char_mod = sys.modules.get("src.char.custom.CustomCharManager")
+        if char_mod is not None:
+            if hasattr(char_mod, "USER_DATA_DIR"):
+                _patch(char_mod, "USER_DATA_DIR", ud)
+            if hasattr(char_mod, "CUSTOM_CHARS_DIR"):
+                _patch(char_mod, "CUSTOM_CHARS_DIR", ud / "custom_chars")
+        midi_mod = sys.modules.get("src.midi_player.library")
+        if midi_mod is not None and hasattr(midi_mod, "USER_DATA_DIR"):
+            _patch(midi_mod, "USER_DATA_DIR", ud)
+        mig_mod = sys.modules.get("src.runtime.user_data_migration")
+        if mig_mod is not None and hasattr(mig_mod, "USER_DATA_DIR"):
+            _patch(mig_mod, "USER_DATA_DIR", ud)
+        return True
+    except Exception as e:
+        logger.debug("Skipping USER_DATA_DIR hook: %s", e)
+        return False
+
+
 def install_hooks(
     *,
     maintenance_checker: Callable[[list[Any], Any], str | None] | None = None,
@@ -90,6 +132,7 @@ def install_hooks(
     on_browser_created: Callable[[HeadlessBrowserCaptureMethod], None] | None = None,
     capture_getter: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None,
     browser_exit_event: Any = None,
+    logs_dir: str | Path | None = None,
 ) -> dict[str, bool]:
     """Install all zero-invasion runtime hooks into ok-script 3.x and ok-nte."""
     global _ACTIVE, _ACTIVE_CAPTURE_GETTER
@@ -97,18 +140,34 @@ def install_hooks(
     installed: dict[str, bool] = {}
 
     # 0. Redirect USER_DATA_DIR if OKNTE_USER_DATA_DIR is set (e.g. CloudGameManager isolated data dir)
-    custom_user_data = (os.environ.get("OKNTE_USER_DATA_DIR") or "").strip()
-    if custom_user_data:
-        try:
-            import src.runtime.paths as nte_paths
+    if (os.environ.get("OKNTE_USER_DATA_DIR") or "").strip():
+        installed["user_data_dir"] = apply_user_data_dir_override()
 
-            ud = Path(custom_user_data)
-            ud.mkdir(parents=True, exist_ok=True)
-            _patch(nte_paths, "USER_DATA_DIR", ud)
-            installed["user_data_dir"] = True
+    # 0b. Redirect ok-script's file logger path ('logs/*.log') into custom logs_dir so repo_dir stays clean
+    if logs_dir:
+        try:
+            import ok.util.logger as ok_logger
+
+            orig_get_rel = getattr(ok_logger, "get_relative_path", None)
+            if callable(orig_get_rel):
+                target_logs_dir = Path(logs_dir).resolve()
+
+                def _redirected_log_path(*parts: Any) -> str:
+                    if len(parts) == 1 and isinstance(parts[0], str):
+                        norm = parts[0].replace("\\", "/")
+                        if norm == "logs":
+                            target_logs_dir.mkdir(parents=True, exist_ok=True)
+                            return str(target_logs_dir)
+                        if norm.startswith("logs/"):
+                            target_logs_dir.mkdir(parents=True, exist_ok=True)
+                            return str(target_logs_dir / norm[len("logs/"):])
+                    return orig_get_rel(*parts)
+
+                _patch(ok_logger, "get_relative_path", _redirected_log_path)
+                installed["ok_logs_dir"] = True
         except Exception as e:
-            logger.debug("Skipping USER_DATA_DIR hook: %s", e)
-            installed["user_data_dir"] = False
+            logger.debug("Skipping ok.util.logger logs_dir hook: %s", e)
+            installed["ok_logs_dir"] = False
 
     # 1. Linux process mutex, shortcut, and screenshot font guards in ok-script
     if sys.platform != "win32":
@@ -373,21 +432,33 @@ def install_hooks(
 
                 vision = llm_vision_getter()
                 if raise_if_not_found and vision is not None and isinstance(feature, str) and time_out >= 1.0:
-                    if getattr(vision, "enabled", False) and getattr(vision, "fallback_enabled", False):
+                    consume_fn = getattr(vision, "try_consume_fallback_budget", None)
+                    budget_ok = (
+                        bool(consume_fn())
+                        if callable(consume_fn)
+                        else bool(getattr(vision, "enabled", False) and getattr(vision, "fallback_enabled", False))
+                    )
+                    if budget_ok:
                         try:
                             cap = _get_active_capture()
                             if cap is not None and cap.connected():
                                 shot = cap.capture_jpeg(quality=85)
                                 if shot:
                                     res = vision.locate_by_prompt(feature, shot, label=f"fallback:{feature}")
-                                    if res.found and res.confidence >= float(getattr(vision, "min_confidence", 0.7)):
-                                        px = int(res.x * cap.width)
-                                        py = int(res.y * cap.height)
-                                        bw = max(20, int(res.width * cap.width))
-                                        bh = max(20, int(res.height * cap.height))
+                                    min_conf = float(getattr(vision, "min_confidence", 0.7))
+                                    pbox = res.to_pixel_box(cap.width, cap.height)
+                                    if (
+                                        res.found
+                                        and pbox is not None
+                                        and res.confidence is not None
+                                        and res.confidence >= min_conf
+                                    ):
+                                        px1, py1, px2, py2 = pbox
+                                        bw = max(20, px2 - px1)
+                                        bh = max(20, py2 - py1)
                                         return Box(
-                                            max(0, px - bw // 2),
-                                            max(0, py - bh // 2),
+                                            px1,
+                                            py1,
                                             bw,
                                             bh,
                                             confidence=res.confidence,

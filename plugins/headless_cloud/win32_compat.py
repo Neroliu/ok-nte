@@ -523,6 +523,18 @@ def _ensure_wintypes() -> None:
     sys.modules["ctypes.wintypes"] = wintypes
 
 
+def _resolve_runtime_cache_dir(subdir: str = "") -> Path:
+    """Resolve runtime cache/lock directory outside repo_dir whenever orchestration dirs are provided."""
+    base_raw = (
+        os.environ.get("OKNTE_LOGS_DIR")
+        or os.environ.get("OKNTE_CONFIGS_DIR")
+        or os.environ.get("OKNTE_USER_DATA_DIR")
+        or ""
+    ).strip()
+    base = Path(base_raw).resolve() if base_raw else (Path("cache")).resolve()
+    return base / subdir if subdir else base
+
+
 def posix_check_mutex(gui: bool = False, lock_path: str | Path | None = None) -> bool:
     """POSIX flock replacement for ok.util.process.check_mutex on non-Windows."""
     global _LOCK_FD
@@ -533,7 +545,7 @@ def posix_check_mutex(gui: bool = False, lock_path: str | Path | None = None) ->
     except ImportError:
         return True
 
-    target = Path(lock_path) if lock_path else Path("cache") / "oknte_headless.lock"
+    target = Path(lock_path) if lock_path else (_resolve_runtime_cache_dir() / "oknte_headless.lock")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o644)
     try:
@@ -588,7 +600,7 @@ def _find_system_font() -> Path | None:
 
 def _ensure_win_env_vars() -> None:
     """Provide safe Windows-style environment variables & a Fonts directory on non-Windows."""
-    compat_root = (Path("cache") / "win_compat").resolve()
+    compat_root = _resolve_runtime_cache_dir(".win_compat").resolve()
     win_dir = Path(os.environ.get("WINDIR") or (compat_root / "Windows"))
     fonts_dir = win_dir / "Fonts"
     try:
@@ -809,30 +821,31 @@ def install_win32_compat(force: bool = False) -> bool:
             "load": _NoOpCallable("librosa.load", ([], 0)),
         }
 
-    # On headless Linux without X11 DISPLAY, pynput/pyautogui raise ImportError/Xlib errors on import.
-    if not os.environ.get("DISPLAY"):
-        if "pynput" not in sys.modules:
-            stub_specs["pynput"] = {}
-            stub_specs["pynput._util"] = {}
-            stub_specs["pynput._util.win32"] = {}
-            stub_specs["pynput.keyboard"] = {
-                "Controller": _NoOpCallable("pynput.keyboard.Controller"),
-                "Key": _NoOpCallable("pynput.keyboard.Key"),
-                "KeyCode": _NoOpCallable("pynput.keyboard.KeyCode"),
-                "Listener": _NoOpCallable("pynput.keyboard.Listener"),
-            }
-            stub_specs["pynput.mouse"] = {
-                "Controller": _NoOpCallable("pynput.mouse.Controller"),
-                "Button": _NoOpCallable("pynput.mouse.Button"),
-                "Listener": _NoOpCallable("pynput.mouse.Listener"),
-            }
-        if "pyautogui" not in sys.modules:
-            stub_specs["pyautogui"] = {
-                "size": lambda: (1920, 1080),
-                "position": lambda: (0, 0),
-                "FAILSAFE": False,
-                "PAUSE": 0,
-            }
+    # On headless Linux without X11 DISPLAY (or whenever pynput/pyautogui are not installed),
+    # stub them so upstream modules import cleanly on both headless and desktop Linux.
+    no_display = not os.environ.get("DISPLAY")
+    if (no_display or importlib.util.find_spec("pynput") is None) and "pynput" not in sys.modules:
+        stub_specs["pynput"] = {}
+        stub_specs["pynput._util"] = {}
+        stub_specs["pynput._util.win32"] = {}
+        stub_specs["pynput.keyboard"] = {
+            "Controller": _NoOpCallable("pynput.keyboard.Controller"),
+            "Key": _NoOpCallable("pynput.keyboard.Key"),
+            "KeyCode": _NoOpCallable("pynput.keyboard.KeyCode"),
+            "Listener": _NoOpCallable("pynput.keyboard.Listener"),
+        }
+        stub_specs["pynput.mouse"] = {
+            "Controller": _NoOpCallable("pynput.mouse.Controller"),
+            "Button": _NoOpCallable("pynput.mouse.Button"),
+            "Listener": _NoOpCallable("pynput.mouse.Listener"),
+        }
+    if (no_display or importlib.util.find_spec("pyautogui") is None) and "pyautogui" not in sys.modules:
+        stub_specs["pyautogui"] = {
+            "size": lambda: (1920, 1080),
+            "position": lambda: (0, 0),
+            "FAILSAFE": False,
+            "PAUSE": 0,
+        }
 
     for mod_name, attrs in stub_specs.items():
         if mod_name not in sys.modules:

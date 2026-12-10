@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -41,8 +42,9 @@ from plugins.headless_cloud.config_overlay import (
     PluginSettingsStore,
     build_headless_ok_config,
 )
-from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod, sanitize_account_tag
 from plugins.headless_cloud.hooks import (
+    apply_user_data_dir_override,
     install_hooks,
     install_non_gui_upstream_patches,
     uninstall_hooks,
@@ -129,10 +131,14 @@ class HeadlessRuntime:
         self.configs_dir = Path(configs_dir)
         self.logs_dir = Path(logs_dir)
         self.repo_root = Path(__file__).resolve().parents[2]
+        apply_user_data_dir_override()
         effective_settings = Path(settings_path) if settings_path else (self.configs_dir / "headless_cloud.json")
         self.settings_store = PluginSettingsStore(path=effective_settings)
         self.notifier = CloudNotifier(self.settings_store.get().get("notify"))
-        self.llm_vision = LlmVision.from_dict(self.settings_store.get().get("llm_vision") or {})
+        self.llm_vision = LlmVision.from_dict(
+            self.settings_store.get().get("llm_vision") or {},
+            debug_dir=self.logs_dir / "llm_vision",
+        )
         self.catalog = TaskCatalog(repo_root=self.repo_root, configs_dir=self.configs_dir)
 
         self.exit_event = threading.Event()
@@ -157,6 +163,7 @@ class HeadlessRuntime:
 
         self.task_status: dict[str, Any] = {
             "running": False,
+            "run_id": None,
             "current_task": None,
             "current_task_name": None,
             "queue": [],
@@ -191,6 +198,7 @@ class HeadlessRuntime:
                 on_browser_created=self._bind_browser_capture,
                 capture_getter=lambda: self._browser_capture,
                 browser_exit_event=self.exit_event,
+                logs_dir=self.logs_dir,
             )
             self._hooks_installed = True
             return result
@@ -206,7 +214,10 @@ class HeadlessRuntime:
         public = self.settings_store.update(patch)
         full = self.settings_store.get()
         self.notifier.update_config(full.get("notify") or {})
-        self.llm_vision = LlmVision.from_dict(full.get("llm_vision") or {})
+        self.llm_vision = LlmVision.from_dict(
+            full.get("llm_vision") or {},
+            debug_dir=self.logs_dir / "llm_vision",
+        )
         logger.info("Updated headless cloud plugin settings.")
         return public
 
@@ -229,38 +240,58 @@ class HeadlessRuntime:
         if account_tag and persist_tag:
             self.update_settings({"cloud": {"account_tag": account_tag}})
 
-        if self._browser_capture is not None and self._browser_capture.connected():
-            return self.cloud.inspect_state()
+        settings = self.settings_store.get()
+        cloud_cfg = settings.get("cloud") or {}
+        effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
+
+        if self._browser_capture is not None:
+            if self._browser_capture.connected():
+                if getattr(self._browser_capture, "account_tag", None) == effective_tag:
+                    return self.cloud.inspect_state()
+                logger.info(
+                    "Switching browser account profile: %s -> %s",
+                    getattr(self._browser_capture, "account_tag", ""),
+                    effective_tag,
+                )
+            # Close stale/disconnected or mismatched-account capture cleanly before re-creating
+            self.stop_browser()
+
+        res = tuple(cloud_cfg.get("resolution") or (1920, 1080))
+        if int(res[0]) < 1920 or int(res[1]) < 1080:
+            res = (1920, 1080)
+        browser_cfg = {
+            "url": cloud_cfg.get("url") or DEFAULT_CLOUD_URL,
+            "resolution": (int(res[0]), int(res[1])),
+            "headless": bool(cloud_cfg.get("headless", True)),
+            "mute_audio": bool(cloud_cfg.get("mute_audio", True)),
+            "capture": cloud_cfg.get("capture") or "webrtc",
+            "fake_pointer_lock": bool(cloud_cfg.get("fake_pointer_lock", True)),
+            "account_tag": effective_tag,
+            "profile_root": cloud_cfg.get("profile_root") or "cache/playwright_headless",
+            "cdp_url": cloud_cfg.get("cdp_url") or "",
+            "executable_path": cloud_cfg.get("executable_path") or "",
+            "channels": list(cloud_cfg.get("channels") or ["msedge", "chrome", "chromium"]),
+            "args": list(cloud_cfg.get("extra_args") or []),
+            "navigation_timeout": int(cloud_cfg.get("navigation_timeout", 60)),
+        }
 
         if self._ok_instance is not None:
             dm = self._ok_instance.device_manager
+            if isinstance(getattr(dm, "browser_config", None), dict):
+                merged_args = list(dm.browser_config.get("args") or [])
+                for arg in browser_cfg["args"]:
+                    if arg not in merged_args:
+                        merged_args.append(arg)
+                dm.browser_config.update(browser_cfg)
+                dm.browser_config["args"] = merged_args
+            else:
+                dm.browser_config = dict(browser_cfg)
             dm.update_browser_device()
             dm.config["preferred"] = "browser"
             dm.do_start(notify=False)
             if isinstance(dm.capture_method, HeadlessBrowserCaptureMethod):
                 self._browser_capture = dm.capture_method
         else:
-            settings = self.settings_store.get()
-            cloud_cfg = settings.get("cloud") or {}
-            effective_tag = account_tag or cloud_cfg.get("account_tag") or "default"
-            res = tuple(cloud_cfg.get("resolution") or (1920, 1080))
-            if int(res[0]) < 1920 or int(res[1]) < 1080:
-                res = (1920, 1080)
-            browser_cfg = {
-                "url": cloud_cfg.get("url") or DEFAULT_CLOUD_URL,
-                "resolution": (int(res[0]), int(res[1])),
-                "headless": bool(cloud_cfg.get("headless", True)),
-                "mute_audio": bool(cloud_cfg.get("mute_audio", True)),
-                "capture": cloud_cfg.get("capture") or "webrtc",
-                "fake_pointer_lock": bool(cloud_cfg.get("fake_pointer_lock", True)),
-                "account_tag": effective_tag,
-                "profile_root": cloud_cfg.get("profile_root") or "cache/playwright_headless",
-                "cdp_url": cloud_cfg.get("cdp_url") or "",
-                "executable_path": cloud_cfg.get("executable_path") or "",
-                "channels": list(cloud_cfg.get("channels") or ["msedge", "chrome", "chromium"]),
-                "args": list(cloud_cfg.get("extra_args") or []),
-                "navigation_timeout": int(cloud_cfg.get("navigation_timeout", 60)),
-            }
             self._browser_capture = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
             self._browser_capture.start_browser()
 
@@ -343,7 +374,15 @@ class HeadlessRuntime:
 
         headless_cfg = build_headless_ok_config(upstream_config, self.settings_store.get())
         headless_cfg["config_folder"] = str(self.configs_dir)
+        headless_cfg["screenshots_folder"] = str(self.logs_dir / "screenshots")
         ok_inst = OK(headless_cfg)
+        # Re-attach log_buffer because ok.util.logger.config_logger clears root handlers
+        root_logger = logging.getLogger()
+        if self.log_buffer not in root_logger.handlers:
+            root_logger.addHandler(self.log_buffer)
+        ok_log = logging.getLogger("ok")
+        if self.log_buffer not in ok_log.handlers:
+            ok_log.addHandler(self.log_buffer)
         dm = ok_inst.device_manager
         dm.update_browser_device()
         dm.config["preferred"] = "browser"
@@ -361,8 +400,9 @@ class HeadlessRuntime:
         logger.error("Server maintenance detected: %s | detail=%s", err, err.detail)
         self._task_stop_event.set()
         self._stop_ok_executor()
+        worker_active = self._task_thread is not None and self._task_thread.is_alive()
         mcfg = self.settings_store.get().get("maintenance") or {}
-        if mcfg.get("auto_exit", True):
+        if mcfg.get("auto_exit", True) and not worker_active:
             self.stop_browser()
 
         screenshot_path = err.screenshot_path or (self.cloud.maintenance_info or {}).get("screenshot_path", "")
@@ -374,16 +414,15 @@ class HeadlessRuntime:
             account_tag=account_tag,
             screenshot_path=screenshot_path,
         )
-        self.task_status.update(
-            {
-                "running": False,
-                "current_task": None,
-                "last_result": "maintenance",
-                "last_exit_code": EXIT_MAINTENANCE,
-                "last_error": err.detail or str(err),
-                "finished_at": datetime.now().isoformat(timespec="seconds"),
-            }
-        )
+        status_patch: dict[str, Any] = {
+            "last_result": "maintenance",
+            "last_exit_code": EXIT_MAINTENANCE,
+            "last_error": err.detail or str(err),
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        if not worker_active:
+            status_patch.update({"running": False, "current_task": None, "current_task_name": None})
+        self.task_status.update(status_patch)
         return {"maintenance": self.cloud.maintenance_info, "notification": notify_res}
 
     def _stop_ok_executor(self) -> None:
@@ -432,11 +471,11 @@ class HeadlessRuntime:
         return resolved
 
     def _should_isolate_task_worker(self, override: bool | None = None) -> bool:
-        if override is not None:
-            return bool(override)
         cloud_cfg = self.settings_store.get().get("cloud") or {}
         if cloud_cfg.get("cdp_url"):
             return False
+        if override is not None:
+            return bool(override)
         return bool(cloud_cfg.get("isolate_task_worker", True))
 
     def _write_worker_status(self, status_path: Path | None, exit_code: int | None = None) -> None:
@@ -526,14 +565,17 @@ class HeadlessRuntime:
                 return {"started": False, "message": "已有任务正在运行中"}
             self._task_stop_event.clear()
             self._worker_cloud_status = None
+            run_id = uuid.uuid4().hex[:12]
             self.task_status.update(
                 {
                     "running": True,
+                    "run_id": run_id,
                     "current_task": None,
                     "current_task_name": None,
                     "queue": class_names,
                     "queue_names": zh_names,
                     "last_result": None,
+                    "last_exit_code": None,
                     "last_error": "",
                     "started_at": datetime.now().isoformat(timespec="seconds"),
                     "finished_at": None,
@@ -549,6 +591,7 @@ class HeadlessRuntime:
             self._task_thread.start()
             return {
                 "started": True,
+                "run_id": run_id,
                 "isolated_worker": use_subprocess,
                 "queue": class_names,
                 "queue_names": zh_names,
@@ -623,8 +666,10 @@ class HeadlessRuntime:
             final_data = self._sync_worker_status()
             if final_data is None:
                 if self._task_stop_event.is_set():
-                    self.task_status.update({"last_result": "stopped", "last_exit_code": EXIT_OK, "last_error": ""})
-                    exit_code = EXIT_OK
+                    self.task_status.update(
+                        {"last_result": "stopped", "last_exit_code": EXIT_ERROR, "last_error": "任务已停止"}
+                    )
+                    exit_code = EXIT_ERROR
                 else:
                     err_msg = f"隔离任务进程异常退出 (exit_code={exit_code})"
                     self.task_status.update(
@@ -637,9 +682,15 @@ class HeadlessRuntime:
                     if notify:
                         self.notifier.notify("task_error", "OK-NTE 云游戏任务执行异常", err_msg, account_tag=tag)
             else:
-                if self.task_status.get("last_result") is None:
-                    self.task_status["last_result"] = "success" if exit_code == EXIT_OK else "error"
-                self.task_status["last_exit_code"] = exit_code
+                if self._task_stop_event.is_set() and self.task_status.get("last_result") not in ("maintenance", "stopped"):
+                    self.task_status.update(
+                        {"last_result": "stopped", "last_exit_code": EXIT_ERROR, "last_error": "任务已停止"}
+                    )
+                    exit_code = EXIT_ERROR
+                else:
+                    if self.task_status.get("last_result") is None:
+                        self.task_status["last_result"] = "success" if exit_code == EXIT_OK else "error"
+                    self.task_status["last_exit_code"] = exit_code
         except Exception as err:
             exit_code = EXIT_ERROR
             logger.exception("Failed running isolated task worker: %s", err)
@@ -683,11 +734,13 @@ class HeadlessRuntime:
         self.task_status.update(
             {
                 "running": True,
+                "run_id": uuid.uuid4().hex[:12],
                 "current_task": None,
                 "current_task_name": None,
                 "queue": [p[0] for p in pairs],
                 "queue_names": [p[1] for p in pairs],
                 "last_result": None,
+                "last_exit_code": None,
                 "last_error": "",
                 "started_at": datetime.now().isoformat(timespec="seconds"),
                 "finished_at": None,
@@ -714,6 +767,8 @@ class HeadlessRuntime:
     ) -> int:
         tag = account_tag or (self.settings_store.get().get("cloud") or {}).get("account_tag") or "default"
         exit_code = EXIT_OK
+        final_result = "success"
+        final_error = ""
         preview_stop = threading.Event()
         preview_thread: threading.Thread | None = None
 
@@ -743,87 +798,98 @@ class HeadlessRuntime:
             self._write_worker_status(status_path)
             enter_res = self.cloud.enter_game(stop_event=self._task_stop_event, account_tag=tag)
             self._write_worker_status(status_path)
-            if not enter_res.get("ok"):
+            if self._task_stop_event.is_set() or self.exit_event.is_set():
+                exit_code = EXIT_ERROR
+                final_result = "stopped"
+                final_error = "任务已停止"
+            elif not enter_res.get("ok"):
                 raise RuntimeError(enter_res.get("message") or "未能进入《异环云游戏》")
+            else:
+                ok_inst = self.ensure_ok_initialized()
+                for task_selector, zh_name in task_pairs:
+                    if self._task_stop_event.is_set() or self.exit_event.is_set():
+                        break
+                    if self.cloud.state == "maintenance":
+                        break
+                    self.llm_vision.reset_task_budget()
+                    self.task_status["current_task"] = task_selector
+                    self.task_status["current_task_name"] = zh_name
+                    self._write_worker_status(status_path)
+                    logger.info("Starting OK-NTE task: %s (%s)", zh_name, task_selector)
+                    self._execute_single_ok_task(ok_inst, task_selector)
+                    if self.cloud.state == "maintenance":
+                        break
+                    logger.info("Finished OK-NTE task: %s (%s)", zh_name, task_selector)
 
-            ok_inst = self.ensure_ok_initialized()
-            for task_selector, zh_name in task_pairs:
-                if self._task_stop_event.is_set() or self.exit_event.is_set():
-                    break
                 if self.cloud.state == "maintenance":
-                    return EXIT_MAINTENANCE
-                self.llm_vision.reset_task_budget()
-                self.task_status["current_task"] = task_selector
-                self.task_status["current_task_name"] = zh_name
-                self._write_worker_status(status_path)
-                logger.info("Starting OK-NTE task: %s (%s)", zh_name, task_selector)
-                self._execute_single_ok_task(ok_inst, task_selector)
-                if self.cloud.state == "maintenance":
-                    return EXIT_MAINTENANCE
-                logger.info("Finished OK-NTE task: %s (%s)", zh_name, task_selector)
-
-            if self.cloud.state == "maintenance":
-                return EXIT_MAINTENANCE
-
-            self.task_status.update(
-                {
-                    "running": False,
-                    "current_task": None,
-                    "current_task_name": None,
-                    "last_result": "success",
-                    "last_exit_code": EXIT_OK,
-                    "finished_at": datetime.now().isoformat(timespec="seconds"),
-                }
-            )
-            if notify:
-                self.notifier.notify(
-                    "task_finish",
-                    "OK-NTE 云游戏任务已完成",
-                    f"已完成任务：{'、'.join(p[1] for p in task_pairs)}",
-                    account_tag=tag,
-                )
+                    exit_code = EXIT_MAINTENANCE
+                    final_result = "maintenance"
+                    final_error = str(
+                        (self.cloud.maintenance_info or {}).get("detail")
+                        or self.task_status.get("last_error")
+                        or "检测到服务器维护"
+                    )
+                elif self._task_stop_event.is_set() or self.exit_event.is_set():
+                    exit_code = EXIT_ERROR
+                    final_result = "stopped"
+                    final_error = "任务已停止"
+                else:
+                    exit_code = EXIT_OK
+                    final_result = "success"
+                    final_error = ""
+                    if notify:
+                        self.notifier.notify(
+                            "task_finish",
+                            "OK-NTE 云游戏任务已完成",
+                            f"已完成任务：{'、'.join(p[1] for p in task_pairs)}",
+                            account_tag=tag,
+                        )
         except ServerMaintenanceError as err:
             exit_code = EXIT_MAINTENANCE
+            final_result = "maintenance"
+            final_error = err.detail or str(err)
             self.handle_maintenance(err, account_tag=tag)
         except CloudLoginRequiredError as err:
             exit_code = EXIT_LOGIN_REQUIRED
+            final_result = "login_required"
+            final_error = str(err)
             logger.warning("Cloud login required: %s", err)
-            self.task_status.update(
-                {
-                    "running": False,
-                    "current_task": None,
-                    "current_task_name": None,
-                    "last_result": "login_required",
-                    "last_exit_code": EXIT_LOGIN_REQUIRED,
-                    "last_error": str(err),
-                    "finished_at": datetime.now().isoformat(timespec="seconds"),
-                }
-            )
             if notify:
                 self.notifier.notify("login_required", "《异环云游戏》登录态已过期", str(err), account_tag=tag)
         except Exception as err:
-            exit_code = EXIT_ERROR
-            logger.exception("Task execution failed: %s", err)
-            self.task_status.update(
-                {
-                    "running": False,
-                    "current_task": None,
-                    "current_task_name": None,
-                    "last_result": "error",
-                    "last_exit_code": EXIT_ERROR,
-                    "last_error": str(err),
-                    "finished_at": datetime.now().isoformat(timespec="seconds"),
-                }
-            )
-            if notify:
-                self.notifier.notify("task_error", "OK-NTE 云游戏任务执行异常", str(err), account_tag=tag)
+            if self._task_stop_event.is_set() or self.exit_event.is_set():
+                exit_code = EXIT_ERROR
+                final_result = "stopped"
+                final_error = "任务已停止"
+            else:
+                exit_code = EXIT_ERROR
+                final_result = "error"
+                final_error = str(err)
+                logger.exception("Task execution failed: %s", err)
+                if notify:
+                    self.notifier.notify("task_error", "OK-NTE 云游戏任务执行异常", str(err), account_tag=tag)
         finally:
             preview_stop.set()
             if preview_thread is not None and preview_thread.is_alive():
                 preview_thread.join(timeout=2.0)
-            if exit_browser_after and exit_code != EXIT_LOGIN_REQUIRED:
+            if exit_browser_after:
                 self.stop_browser()
                 self.shutdown_ok()
+            elif final_result == "maintenance":
+                mcfg = self.settings_store.get().get("maintenance") or {}
+                if mcfg.get("auto_exit", True):
+                    self.stop_browser()
+            self.task_status.update(
+                {
+                    "running": False,
+                    "current_task": None,
+                    "current_task_name": None,
+                    "last_result": final_result,
+                    "last_exit_code": exit_code,
+                    "last_error": final_error,
+                    "finished_at": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
             self._write_worker_status(status_path, exit_code=exit_code)
         return exit_code
 
@@ -836,17 +902,65 @@ class HeadlessRuntime:
             ok_inst.run_trigger_task(task_obj)
             return
 
-        started = ok_inst.headless_app.start_controller.do_start(task_obj, exit_after=False)
-        if not started:
-            raise RuntimeError(f"Start task failed: {getattr(task_obj, 'name', task_selector)}")
+        captured_errors: list[BaseException] = []
+        orig_run = getattr(task_obj, "run", None)
+        if callable(orig_run):
+            def _guarded_run(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return orig_run(*args, **kwargs)
+                except BaseException as exc:
+                    captured_errors.append(exc)
+                    raise
 
-        executor = ok_inst.task_executor
-        while not self.exit_event.is_set() and not self._task_stop_event.is_set():
-            if self.cloud.state == "maintenance":
-                break
-            if not getattr(task_obj, "enabled", False) and getattr(executor, "current_task", None) is not task_obj:
-                break
-            time.sleep(0.5)
+            task_obj.run = _guarded_run
+
+        prev_info = dict(getattr(task_obj, "info", {}) or {}) if isinstance(getattr(task_obj, "info", None), dict) else {}
+        try:
+            started = ok_inst.headless_app.start_controller.do_start(task_obj, exit_after=False)
+            if not started:
+                raise RuntimeError(f"Start task failed: {getattr(task_obj, 'name', task_selector)}")
+
+            executor = ok_inst.task_executor
+            while not self.exit_event.is_set() and not self._task_stop_event.is_set():
+                if self.cloud.state == "maintenance":
+                    break
+                if not getattr(task_obj, "enabled", False) and getattr(executor, "current_task", None) is not task_obj:
+                    break
+                time.sleep(0.5)
+        finally:
+            if callable(orig_run):
+                try:
+                    task_obj.run = orig_run
+                except Exception:
+                    pass
+
+        if self.cloud.state == "maintenance":
+            return
+
+        if captured_errors:
+            exc = captured_errors[0]
+            exc_name = type(exc).__name__
+            if (self._task_stop_event.is_set() or self.exit_event.is_set()) and exc_name in (
+                "TaskDisabledException",
+                "FinishedException",
+            ):
+                return
+            raise exc
+
+        if not self._task_stop_event.is_set() and not self.exit_event.is_set():
+            cur_info = getattr(task_obj, "info", None)
+            if isinstance(cur_info, dict):
+                err_keys = ("Error", "错误")
+                app_obj = getattr(task_obj, "_app", None)
+                if app_obj is not None and callable(getattr(app_obj, "tr", None)):
+                    try:
+                        err_keys = (*err_keys, str(app_obj.tr("Error")))
+                    except Exception:
+                        pass
+                for ek in err_keys:
+                    val = cur_info.get(ek)
+                    if val and val != prev_info.get(ek):
+                        raise RuntimeError(str(val))
 
     def stop_tasks(self) -> dict[str, Any]:
         self._task_stop_event.set()
@@ -855,17 +969,27 @@ class HeadlessRuntime:
             logger.info("Stopping isolated OK-NTE task worker (pid=%d)...", proc.pid)
             try:
                 proc.terminate()
-                proc.wait(timeout=6.0)
+                proc.wait(timeout=4.0)
             except Exception:
                 try:
                     proc.kill()
-                    proc.wait(timeout=3.0)
+                    proc.wait(timeout=2.0)
                 except Exception:
                     pass
         self._stop_ok_executor()
-        self.task_status["running"] = False
-        self.task_status["current_task"] = None
-        self.task_status["current_task_name"] = None
+        thread = self._task_thread
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=5.0)
+        if thread is None or not thread.is_alive():
+            if self.task_status.get("running"):
+                self.task_status["running"] = False
+                self.task_status["current_task"] = None
+                self.task_status["current_task_name"] = None
+                if self.task_status.get("last_result") is None:
+                    self.task_status["last_result"] = "stopped"
+                    self.task_status["last_exit_code"] = EXIT_ERROR
+                    self.task_status["last_error"] = "任务已停止"
+                    self.task_status["finished_at"] = datetime.now().isoformat(timespec="seconds")
         return dict(self.task_status)
 
     # ── Native task config files (configs/*.json) ──

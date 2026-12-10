@@ -36,6 +36,7 @@ def _configure_logging(level_name: str) -> None:
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stdout,
     )
 
 
@@ -72,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
     logs_dir = str(Path(args.logs_dir).resolve()) if args.logs_dir else ""
     status_file = str(Path(args.status_file).resolve()) if args.status_file else ""
     preview_file = str(Path(args.preview_file).resolve()) if args.preview_file else ""
+    if configs_dir:
+        os.environ["OKNTE_CONFIGS_DIR"] = configs_dir
+    if logs_dir:
+        os.environ["OKNTE_LOGS_DIR"] = logs_dir
     if Path.cwd().resolve() != REPO_ROOT:
         os.chdir(REPO_ROOT)
 
@@ -79,6 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     from plugins.headless_cloud.win32_compat import install_win32_compat
 
     install_win32_compat()
+
+    # Apply OKNTE_USER_DATA_DIR override BEFORE any src.tasks.* / src.gifts.* / src.char.* import
+    from plugins.headless_cloud.hooks import apply_user_data_dir_override
+
+    apply_user_data_dir_override()
 
     from plugins.headless_cloud import EXIT_OK
     from plugins.headless_cloud.runtime import HeadlessRuntime
