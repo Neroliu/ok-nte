@@ -819,3 +819,140 @@ def test_phase2_audit_fixes(tmp_path: Path, monkeypatch):
     app = create_starlette_app(rt, access_token="sec-123")
     assert app is not None
     assert EXIT_ERROR == 1
+
+
+def test_dual_browser_login_cdp_separation(tmp_path: Path, monkeypatch):
+    # 1. Memory-only env overlay for OKNTE_LOGIN_CDP_URL / CGM_LOGIN_BROWSER_CDP_URL + explicit empty ""
+    cfg_path = tmp_path / "dual_env" / "headless_cloud.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps({"cloud": {"cdp_url": "http://127.0.0.1:9222", "login_cdp_url": "http://127.0.0.1:9999"}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("OKNTE_LOGIN_CDP_URL", raising=False)
+    monkeypatch.setenv("CGM_LOGIN_BROWSER_CDP_URL", "http://127.0.0.1:9223")
+    s_cgm = PluginSettingsStore(path=cfg_path)
+    assert s_cgm.get()["cloud"]["login_cdp_url"] == "http://127.0.0.1:9223"
+
+    # OKNTE_LOGIN_CDP_URL takes precedence and is never persisted on update()
+    monkeypatch.setenv("OKNTE_LOGIN_CDP_URL", "http://127.0.0.1:9224")
+    s_pref = PluginSettingsStore(path=cfg_path)
+    assert s_pref.get()["cloud"]["login_cdp_url"] == "http://127.0.0.1:9224"
+    s_pref.update({"cloud": {"account_tag": "u1", "login_cdp_url": "http://127.0.0.1:9224"}})
+    disk_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert disk_data["cloud"]["login_cdp_url"] == "http://127.0.0.1:9999"
+    assert disk_data["cloud"]["account_tag"] == "u1"
+
+    # Explicit empty OKNTE_LOGIN_CDP_URL="" disables login_cdp_url without falling through to CGM or disk
+    monkeypatch.setenv("OKNTE_LOGIN_CDP_URL", "")
+    s_empty = PluginSettingsStore(path=cfg_path)
+    assert s_empty.get()["cloud"]["login_cdp_url"] == ""
+
+    # 2. Dedicated login vs task browser sessions when login_cdp_url != cdp_url
+    monkeypatch.setenv("OKNTE_CDP_URL", "http://127.0.0.1:9222")
+    monkeypatch.setenv("OKNTE_LOGIN_CDP_URL", "http://127.0.0.1:9223")
+    rt = HeadlessRuntime(configs_dir=tmp_path / "dual_cfg", logs_dir=tmp_path / "dual_logs")
+    assert rt.has_dedicated_login_browser() is True
+    assert rt.login_cloud is not rt.cloud
+
+    created_captures: list[Any] = []
+
+    class _DualFakeBrowser(_FakeCapture):
+        def __init__(self, cfg, _ev):
+            super().__init__()
+            self.cdp_url = str(cfg.get("cdp_url") or "")
+            self.account_tag = str(cfg.get("account_tag") or "default")
+            self._connected = False
+            created_captures.append(self)
+
+        def start_browser(self):
+            self._connected = True
+
+    monkeypatch.setattr("plugins.headless_cloud.runtime.HeadlessBrowserCaptureMethod", _DualFakeBrowser)
+    svc = HeadlessApiService(rt, access_token="tok")
+    hdr = "Bearer tok"
+
+    # Start task browser (:9222) and login browser (:9223) independently
+    code, st_task = svc.handle_json("POST", "/api/cloudgame/start", body={"account_tag": "task_acc"}, auth_header=hdr)
+    assert code == 200 and st_task["success"] is True
+    assert rt._browser_capture is not None and rt._browser_capture.cdp_url == "http://127.0.0.1:9222"
+    assert rt._login_browser_capture is None
+
+    code, st_login = svc.handle_json(
+        "POST",
+        "/api/cloudgame/start",
+        body={"account_tag": "login_acc", "purpose": "login"},
+        auth_header=hdr,
+    )
+    assert code == 200 and st_login["success"] is True
+    assert rt._login_browser_capture is not None and rt._login_browser_capture.cdp_url == "http://127.0.0.1:9223"
+    assert rt._login_browser_capture is not rt._browser_capture
+    # Login purpose must NOT overwrite persisted task account_tag
+    assert rt.settings_store.get()["cloud"]["account_tag"] == "task_acc"
+
+    task_cap = rt._browser_capture
+    login_cap = rt._login_browser_capture
+
+    # Login endpoints talk ONLY to login_cap (:9223), not task_cap (:9222)
+    login_cap.dom["login_after_visible"] = False
+    login_cap.dom["login_before_visible"] = True
+    login_cap.dom["pop_login_visible"] = True
+    login_cap.dom["has_show_logon"] = False
+    login_cap.auth["has_token"] = False
+    login_cap.captcha_present = True
+    task_cap.captcha_present = False
+
+    code, l_st = svc.handle_json("GET", "/api/cloudgame/login/status", auth_header=hdr)
+    assert code == 200 and l_st["data"]["logged_in"] is False and l_st["data"]["captcha_required"] is True
+
+    c_code, c_bytes, c_media = svc.get_captcha_image_bytes()
+    assert c_code == 200 and c_media == "image/png" and c_bytes.startswith(b"\x89PNG")
+
+    # Task cloud status stays logged-in & untouched
+    code, t_st = svc.handle_json("GET", "/api/cloudgame/status", auth_header=hdr)
+    assert code == 200 and t_st["data"]["logged_in"] is True
+
+    # POST /api/cloudgame/stop {"purpose": "login"} closes ONLY login_cap (:9223), leaving task_cap (:9222) untouched
+    code, stop_login = svc.handle_json("POST", "/api/cloudgame/stop", body={"purpose": "login"}, auth_header=hdr)
+    assert code == 200 and stop_login["success"] is True
+    assert login_cap.closed_count == 1
+    assert rt._login_browser_capture is None
+    assert task_cap.closed_count == 0
+    assert task_cap.connected() is True
+    assert rt._browser_capture is task_cap
+
+    # Re-open login browser, then stop task ONLY -> login stays connected
+    code, _ = svc.handle_json("POST", "/api/cloudgame/start", body={"account_tag": "login_acc", "purpose": "login"}, auth_header=hdr)
+    assert code == 200 and rt._login_browser_capture is not None
+    login_cap2 = rt._login_browser_capture
+    code, _ = svc.handle_json("POST", "/api/cloudgame/stop", body={"purpose": "task"}, auth_header=hdr)
+    assert code == 200
+    assert task_cap.closed_count == 1 and rt._browser_capture is None
+    assert login_cap2.closed_count == 0 and login_cap2.connected() is True
+
+    # Invalid purpose returns 400
+    code, _ = svc.handle_json("POST", "/api/cloudgame/stop", body={"purpose": "bogus"}, auth_header=hdr)
+    assert code == 400
+    code, _ = svc.handle_json("POST", "/api/cloudgame/start", body={"purpose": "bogus"}, auth_header=hdr)
+    assert code == 400
+
+    # Default stop ("all") closes remaining login browser
+    code, _ = svc.handle_json("POST", "/api/cloudgame/stop", body={}, auth_header=hdr)
+    assert code == 200 and login_cap2.closed_count == 1 and rt._login_browser_capture is None
+
+    # 3. Single-browser fallback when OKNTE_LOGIN_CDP_URL=""
+    monkeypatch.setenv("OKNTE_LOGIN_CDP_URL", "")
+    rt_single = HeadlessRuntime(configs_dir=tmp_path / "single_cfg", logs_dir=tmp_path / "single_logs")
+    assert rt_single.has_dedicated_login_browser() is False
+    assert rt_single.login_cloud is rt_single.cloud
+    # In single-browser mode, stop(purpose="login") must NOT close browser while a task is actively running
+    cap_running = _FakeCapture()
+    rt_single._browser_capture = cap_running  # type: ignore[assignment]
+    rt_single.task_status["running"] = True
+    rt_single.stop_browser(purpose="login")
+    assert cap_running.closed_count == 0 and rt_single._browser_capture is cap_running
+    # Once task finishes, stop(purpose="login") cleanly closes the idle browser
+    rt_single.task_status["running"] = False
+    rt_single.stop_browser(purpose="login")
+    assert cap_running.closed_count == 1 and rt_single._browser_capture is None

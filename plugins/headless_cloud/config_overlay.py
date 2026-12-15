@@ -52,6 +52,7 @@ DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
         "account_tag": "default",
         "profile_root": "cache/playwright_headless",
         "cdp_url": "",
+        "login_cdp_url": "",
         "navigation_timeout": 120,
         "queue_timeout": 3600,
         "isolate_task_worker": True,
@@ -230,6 +231,8 @@ class PluginSettingsStore:
         locked: set[tuple[str, str]] = set()
         if "OKNTE_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
             locked.add(("cloud", "cdp_url"))
+        if "OKNTE_LOGIN_CDP_URL" in env or "CGM_LOGIN_BROWSER_CDP_URL" in env:
+            locked.add(("cloud", "login_cdp_url"))
         if "OKNTE_ISOLATE_TASK_WORKER" in env:
             locked.add(("cloud", "isolate_task_worker"))
         if env.get("OKNTE_PROFILE_ROOT"):
@@ -258,6 +261,11 @@ class PluginSettingsStore:
             if raw_cdp is None:
                 raw_cdp = env.get("CGM_BROWSER_CDP_URL")
             data["cloud"]["cdp_url"] = (raw_cdp or "").strip()
+        if "OKNTE_LOGIN_CDP_URL" in env or "CGM_LOGIN_BROWSER_CDP_URL" in env:
+            raw_login_cdp = env.get("OKNTE_LOGIN_CDP_URL")
+            if raw_login_cdp is None:
+                raw_login_cdp = env.get("CGM_LOGIN_BROWSER_CDP_URL")
+            data["cloud"]["login_cdp_url"] = (raw_login_cdp or "").strip()
         if env.get("OKNTE_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKNTE_PROFILE_ROOT"].strip()
         if env.get("OKNTE_ACCOUNT_TAG"):
@@ -346,6 +354,11 @@ class PluginSettingsStore:
             if raw_cdp is None:
                 raw_cdp = env.get("CGM_BROWSER_CDP_URL")
             data["cloud"]["cdp_url"] = (raw_cdp or "").strip()
+        if "OKNTE_LOGIN_CDP_URL" in env or "CGM_LOGIN_BROWSER_CDP_URL" in env:
+            raw_login_cdp = env.get("OKNTE_LOGIN_CDP_URL")
+            if raw_login_cdp is None:
+                raw_login_cdp = env.get("CGM_LOGIN_BROWSER_CDP_URL")
+            data["cloud"]["login_cdp_url"] = (raw_login_cdp or "").strip()
         if env.get("OKNTE_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKNTE_PROFILE_ROOT"].strip()
         if env.get("OKNTE_ISOLATE_TASK_WORKER") is not None:
