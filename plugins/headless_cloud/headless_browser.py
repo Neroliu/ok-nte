@@ -131,6 +131,30 @@ except ImportError:
             return False
 
 
+_LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def ensure_loopback_no_proxy(env: dict[str, str] | None = None) -> None:
+    """Ensure NO_PROXY/no_proxy exclude loopback whenever HTTP/HTTPS/ALL proxy env vars are set."""
+    target = os.environ if env is None else env
+    has_proxy = any(
+        (target.get(k) or "").strip()
+        for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+    )
+    if not has_proxy:
+        return
+    existing = (target.get("NO_PROXY") or target.get("no_proxy") or "").strip()
+    items = [p.strip() for p in existing.split(",") if p.strip()]
+    lower_set = {p.lower() for p in items}
+    for host in _LOOPBACK_NO_PROXY_HOSTS:
+        if host not in lower_set:
+            items.append(host)
+            lower_set.add(host)
+    merged = ",".join(items)
+    target["NO_PROXY"] = merged
+    target["no_proxy"] = merged
+
+
 def sanitize_account_tag(account_tag: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", (account_tag or "").strip()).strip("_")
     return safe or "default"
@@ -352,10 +376,22 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             try:
                 await self._launch_browser_async()
             except Exception as first_err:
-                logger.warning("Initial CDP browser attach failed (%s); retrying once...", first_err)
+                logger.warning(
+                    "Initial CDP browser attach to %s failed (%s); retrying once...",
+                    self.cdp_url,
+                    first_err,
+                )
                 await self._close_async()
                 await asyncio.sleep(0.5)
-                await self._launch_browser_async()
+                try:
+                    await self._launch_browser_async()
+                except Exception as second_err:
+                    detail = str(second_err)
+                    if str(first_err) and str(first_err) != detail:
+                        detail = f"{detail} (initial attempt: {first_err})"
+                    raise CaptureException(
+                        f"Failed to attach to shared Chromium via CDP ({self.cdp_url}): {detail}"
+                    ) from second_err
             return
         try:
             await self._launch_browser_async()
@@ -367,10 +403,18 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             await self._close_async()
             kill_stale_browser_processes(self.profile_dir)
             clean_profile_locks(self.profile_dir)
-            await self._launch_browser_async()
+            try:
+                await self._launch_browser_async()
+            except Exception as second_err:
+                if isinstance(second_err, CaptureException):
+                    raise
+                raise CaptureException(f"Failed to launch Chromium browser: {second_err}") from second_err
 
     async def _launch_browser_async(self) -> None:
         from playwright.async_api import async_playwright
+
+        # Guard Playwright Node driver & CDP HTTP/WS handshakes against external HTTP_PROXY/ALL_PROXY
+        ensure_loopback_no_proxy()
 
         self.playwright = await async_playwright().start()
         self._loopback_origins = set()
@@ -379,7 +423,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         if self.cdp_url:
             logger.info("Connecting to external shared Chromium via CDP: %s", self.cdp_url)
-            self._cdp_browser = await self.playwright.chromium.connect_over_cdp(self.cdp_url)
+            self._cdp_browser = await self.playwright.chromium.connect_over_cdp(self.cdp_url, timeout=15000)
             self._owns_browser = False
             if self._cdp_browser.contexts:
                 self.browser = self._cdp_browser.contexts[0]
@@ -457,9 +501,10 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         await asyncio.sleep(0.1)
         url = self.config.get("url") or "https://yh.wanmei.com/cloud/"
 
-        # Select or create primary page
-        self.page = self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
-        for extra_page in list(self.browser.pages):
+        # Select or create primary open page (filter out closed tabs on reused shared CDP Chromium)
+        open_pages = [p for p in list(self.browser.pages) if not p.is_closed()]
+        self.page = open_pages[0] if open_pages else await self.browser.new_page()
+        for extra_page in open_pages:
             if extra_page is not self.page:
                 try:
                     await extra_page.close()

@@ -42,7 +42,11 @@ from plugins.headless_cloud.config_overlay import (
     PluginSettingsStore,
     build_headless_ok_config,
 )
-from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod, sanitize_account_tag
+from plugins.headless_cloud.headless_browser import (
+    HeadlessBrowserCaptureMethod,
+    ensure_loopback_no_proxy,
+    sanitize_account_tag,
+)
 from plugins.headless_cloud.hooks import (
     apply_user_data_dir_override,
     install_hooks,
@@ -751,6 +755,8 @@ class HeadlessRuntime:
 
         exit_code = EXIT_ERROR
         try:
+            worker_env = dict(os.environ)
+            ensure_loopback_no_proxy(worker_env)
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -760,6 +766,7 @@ class HeadlessRuntime:
                 errors="replace",
                 bufsize=1,
                 cwd=str(self.repo_root),
+                env=worker_env,
             )
             self._worker_proc = proc
             if proc.stdout is not None:
@@ -1021,10 +1028,37 @@ class HeadlessRuntime:
             task_obj.run = _guarded_run
 
         prev_info = dict(getattr(task_obj, "info", {}) or {}) if isinstance(getattr(task_obj, "info", None), dict) else {}
+        start_controller = ok_inst.headless_app.start_controller
+        if hasattr(start_controller, "_last_device_error"):
+            start_controller._last_device_error = ""
+        start_errors: list[str] = []
+        comm_signal = None
+
+        def _on_starting_emulator(done: Any, error: Any, _timeout: Any = 0) -> None:
+            if done and error:
+                start_errors.append(str(error).strip())
+
         try:
-            started = ok_inst.headless_app.start_controller.do_start(task_obj, exit_after=False)
+            from ok.core.events import communicate
+
+            sig = getattr(communicate, "starting_emulator", None)
+            if sig is not None and callable(getattr(sig, "connect", None)):
+                sig.connect(_on_starting_emulator)
+                comm_signal = sig
+        except Exception:
+            pass
+
+        try:
+            started = start_controller.do_start(task_obj, exit_after=False)
             if not started:
-                raise RuntimeError(f"Start task failed: {getattr(task_obj, 'name', task_selector)}")
+                detail = (
+                    (start_errors[-1] if start_errors else "")
+                    or str(getattr(start_controller, "_last_device_error", "") or "").strip()
+                )
+                task_label = getattr(task_obj, "name", task_selector)
+                if detail:
+                    raise RuntimeError(f"Start task failed ({task_label}): {detail}")
+                raise RuntimeError(f"Start task failed: {task_label}")
 
             executor = ok_inst.task_executor
             while not self.exit_event.is_set() and not self._task_stop_event.is_set():
@@ -1034,6 +1068,11 @@ class HeadlessRuntime:
                     break
                 time.sleep(0.5)
         finally:
+            if comm_signal is not None and callable(getattr(comm_signal, "disconnect", None)):
+                try:
+                    comm_signal.disconnect(_on_starting_emulator)
+                except Exception:
+                    pass
             if callable(orig_run):
                 try:
                     task_obj.run = orig_run

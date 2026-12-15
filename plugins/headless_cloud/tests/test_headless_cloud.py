@@ -956,3 +956,110 @@ def test_dual_browser_login_cdp_separation(tmp_path: Path, monkeypatch):
     rt_single.task_status["running"] = False
     rt_single.stop_browser(purpose="login")
     assert cap_running.closed_count == 1 and rt_single._browser_capture is None
+
+
+def test_hook_signatures_loopback_noproxy_and_error_propagation(tmp_path: Path, monkeypatch):
+    import asyncio
+    import threading
+    from plugins.headless_cloud.headless_browser import (
+        CaptureException,
+        HeadlessBrowserCaptureMethod,
+        ensure_loopback_no_proxy,
+    )
+    from plugins.headless_cloud.win32_compat import posix_check_mutex, release_posix_mutex
+
+    # 1. posix_check_mutex matches upstream ok.util.process.check_mutex(wait_time=5, kill_wait_time=3, gui=False)
+    lock_file = tmp_path / "mutex.lock"
+    release_posix_mutex()
+    try:
+        assert posix_check_mutex(wait_time=1, kill_wait_time=1, gui=True, lock_path=lock_file) is True
+        assert posix_check_mutex(5, 3, False, lock_path=lock_file) is True
+    finally:
+        release_posix_mutex()
+
+    # 2. GameWindowMonitor._watch_browser accepts keyword exit_event=... & DeviceManager.do_start rebinds interaction.capture
+    try:
+        install_hooks(capture_getter=lambda: None)
+        from ok.device.DeviceManager import DeviceManager
+        from src.game_window import GameWindowMonitor
+
+        gwm = object.__new__(GameWindowMonitor)
+        assert GameWindowMonitor._watch_browser(gwm, exit_event=threading.Event()) is None
+
+        old_cap = _FakeCapture()
+        new_cap = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:9222"}, threading.Event())
+        new_cap.connected = lambda: True  # type: ignore[method-assign]
+        try:
+            dm = type(
+                "FakeDM",
+                (),
+                {
+                    "config": {"preferred": "browser"},
+                    "device_dict": {"browser": {"device": "browser", "connected": False}},
+                    "browser_config": {"url": DEFAULT_CLOUD_URL},
+                    "exit_event": threading.Event(),
+                    "global_config": None,
+                    "capture_method": new_cap,
+                    "interaction": NteBrowserInteraction(old_cap),
+                    "get_preferred_device": lambda self: self.device_dict["browser"],
+                },
+            )()
+            DeviceManager.do_start(dm, notify=False)
+            assert dm.interaction.capture is new_cap
+        finally:
+            new_cap.close()
+    finally:
+        uninstall_hooks()
+
+    # 3. Loopback NO_PROXY protection when HTTP_PROXY / ALL_PROXY is set
+    env_clean: dict[str, str] = {}
+    ensure_loopback_no_proxy(env_clean)
+    assert "NO_PROXY" not in env_clean
+
+    env_proxy = {"ALL_PROXY": "socks5://10.0.0.1:1080", "NO_PROXY": "internal.local"}
+    ensure_loopback_no_proxy(env_proxy)
+    for host in ("127.0.0.1", "localhost", "::1", "internal.local"):
+        assert host in env_proxy["NO_PROXY"]
+        assert host in env_proxy["no_proxy"]
+
+    # 4. CDP attach failure preserves CDP URL and underlying error details
+    hb = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:19222"}, threading.Event())
+    try:
+        async def _boom():
+            raise ConnectionRefusedError("ECONNREFUSED 127.0.0.1:19222")
+
+        hb._launch_browser_async = _boom  # type: ignore[method-assign]
+        try:
+            asyncio.run(hb._launch_with_recovery_async())
+            assert False, "Expected CaptureException"
+        except CaptureException as err:
+            msg = str(err)
+            assert "http://127.0.0.1:19222" in msg
+            assert "ECONNREFUSED" in msg
+    finally:
+        hb.close()
+
+    # 5. StartController.do_start returning False surfaces underlying _last_device_error instead of swallowing it
+    rt = HeadlessRuntime(configs_dir=tmp_path / "err_cfg", logs_dir=tmp_path / "err_logs")
+
+    class _FailStartController:
+        _last_device_error = ""
+
+        def do_start(self, _task, exit_after=False):
+            self._last_device_error = "Capture failed: CDP target disconnected"
+            return False
+
+    class _FakeOkFail:
+        def __init__(self):
+            self.task_executor = type("E", (), {"current_task": None})()
+            self.headless_app = type("HA", (), {"start_controller": _FailStartController()})()
+            self._task = type("T", (), {"name": "DailyRoutineTask", "enabled": False, "info": {}})()
+
+        def get_task(self, _sel):
+            return self._task, False
+
+    try:
+        rt._execute_single_ok_task(_FakeOkFail(), "DailyRoutineTask")
+        assert False, "Expected RuntimeError with _last_device_error detail"
+    except RuntimeError as err:
+        assert "Capture failed: CDP target disconnected" in str(err)

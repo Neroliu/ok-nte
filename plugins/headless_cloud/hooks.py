@@ -253,6 +253,8 @@ def install_hooks(
                         on_browser_created(capture)
                 if not isinstance(self_dm.interaction, NteBrowserInteraction):
                     self_dm.interaction = NteBrowserInteraction(self_dm.capture_method)
+                else:
+                    self_dm.interaction.capture = self_dm.capture_method
                 if not self_dm.capture_method.connected():
                     self_dm.capture_method.start_browser()
                 preferred["connected"] = self_dm.capture_method.connected()
@@ -284,8 +286,16 @@ def install_hooks(
 
             cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
             if isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
-                cm.start_browser()
-            return orig_check_device_error(self_sc)
+                try:
+                    cm.start_browser()
+                except Exception as start_err:
+                    msg = f"浏览器启动或连接失败: {start_err}"
+                    self_sc._last_device_error = msg
+                    logger.error("Headless check_device_error start_browser failed: %s", start_err)
+                    return msg
+            err = orig_check_device_error(self_sc)
+            self_sc._last_device_error = str(err) if err else ""
+            return err
 
         _patch(StartController, "check_device_error", _headless_check_device_error)
         installed["start_controller"] = True
@@ -353,7 +363,7 @@ def install_hooks(
         try:
             from src.game_window import GameWindowMonitor
 
-            _patch(GameWindowMonitor, "_watch_browser", lambda self_gwm, _ev: None)
+            _patch(GameWindowMonitor, "_watch_browser", lambda self_gwm, exit_event=None: None)
             installed["nte_game_window_monitor"] = True
         except Exception as e:
             logger.debug("Skipping GameWindowMonitor hook: %s", e)

@@ -535,8 +535,15 @@ def _resolve_runtime_cache_dir(subdir: str = "") -> Path:
     return base / subdir if subdir else base
 
 
-def posix_check_mutex(gui: bool = False, lock_path: str | Path | None = None) -> bool:
-    """POSIX flock replacement for ok.util.process.check_mutex on non-Windows."""
+def posix_check_mutex(
+    wait_time: float = 5,
+    kill_wait_time: float = 3,
+    gui: bool = False,
+    *,
+    lock_path: str | Path | None = None,
+) -> bool:
+    """POSIX flock replacement for ok.util.process.check_mutex(wait_time=5, kill_wait_time=3, gui=False)."""
+    _ = (wait_time, kill_wait_time, gui)
     global _LOCK_FD
     if _LOCK_FD is not None:
         return True
