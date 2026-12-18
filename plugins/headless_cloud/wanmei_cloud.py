@@ -1103,6 +1103,10 @@ class WanmeiCloudManager:
             if entered_in_game or not self._ingame_metrics_logged:
                 self._log_ingame_display_metrics(cap, dom)
                 self._ingame_metrics_logged = True
+                try:
+                    cap.focus_game_surface()
+                except Exception as exc:
+                    logger.debug("focus_game_surface on in_game transition failed: %s", exc)
             return self.get_status()
 
         self._ingame_metrics_logged = False
@@ -1729,7 +1733,10 @@ class WanmeiCloudManager:
                     self._persist_wanmei_session_cookies()
                     cookies_persisted = True
                 self.save_session_snapshot(account_tag=account_tag)
-                cap.focus_game_surface()
+                try:
+                    cap.focus_game_surface()
+                except Exception as exc:
+                    logger.debug("focus_game_surface in enter_game failed: %s", exc)
                 return {"ok": True, "state": "in_game", "message": "已成功进入《异环云游戏》"}
 
             # Fail fast on non-retryable browser/environment compatibility modals

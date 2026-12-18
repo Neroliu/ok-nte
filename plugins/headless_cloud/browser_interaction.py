@@ -10,6 +10,12 @@ from typing import Any, Callable
 
 logger = logging.getLogger("headless_cloud.browser_interaction")
 
+CLICK_HOVER_SETTLE_SEC = 0.05
+MIN_CLICK_HOLD_SEC = 0.05
+MOUSE_DOWN_HOVER_SETTLE_SEC = 0.03
+SCROLL_HOVER_SETTLE_SEC = 0.02
+REPEAT_CLICK_DIAG_THRESHOLD = 5
+
 try:
     from ok.device.intercation import BrowserInteraction as _OkBrowserInteraction
 except ImportError:
@@ -42,6 +48,10 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         self.activated = True
         self._pressed_keys: dict[str, int] = {}
         self._mouse_button_down = False
+        self._click_count: int = 0
+        self._last_click_pos: tuple[int, int] | None = None
+        self._repeat_click_count: int = 0
+        self._repeat_diag_logged_pos: tuple[int, int] | None = None
         extra_map = {
             "escape": "Escape",
             "esc": "Escape",
@@ -124,12 +134,97 @@ class NteBrowserInteraction(_OkBrowserInteraction):
 
         self._run_action(_act())
 
+    def _compute_pre_move(self, x: float, y: float) -> tuple[float, float]:
+        fx, fy = float(x), float(y)
+        dx = -1.0 if fx > 0 else 1.0
+        dy = -1.0 if fy > 0 else 1.0
+        vw = int(getattr(self.capture, "width", 0) or 0)
+        vh = int(getattr(self.capture, "height", 0) or 0)
+        pre_x = fx + dx
+        pre_y = fy + dy
+        if vw > 1:
+            pre_x = max(0.0, min(float(vw - 1), pre_x))
+        else:
+            pre_x = max(0.0, pre_x)
+        if vh > 1:
+            pre_y = max(0.0, min(float(vh - 1), pre_y))
+        else:
+            pre_y = max(0.0, pre_y)
+        return pre_x, pre_y
+
+    async def _move_with_delta(self, x: float, y: float) -> None:
+        fx, fy = float(x), float(y)
+        pre_x, pre_y = self._compute_pre_move(fx, fy)
+        mouse = self.capture.page.mouse
+        await mouse.move(pre_x, pre_y)
+        await mouse.move(fx, fy)
+
+    async def _log_click_diagnostic(self, x: float, y: float, reason: str) -> None:
+        page = getattr(self.capture, "page", None)
+        evaluate = getattr(page, "evaluate", None)
+        if not callable(evaluate):
+            return
+        try:
+            info = await evaluate(
+                """([cx, cy]) => {
+                  const desc = (el) => {
+                    if (!el) return 'null';
+                    const tag = (el.tagName || '').toLowerCase();
+                    const id = el.id ? '#' + el.id : '';
+                    const cls = typeof el.className === 'string' && el.className.trim()
+                      ? '.' + el.className.trim().split(/\\s+/).slice(0, 3).join('.')
+                      : '';
+                    return `${tag}${id}${cls}` || 'unknown';
+                  };
+                  const hit = document.elementFromPoint ? document.elementFromPoint(cx, cy) : null;
+                  return {
+                    hit: desc(hit),
+                    active: desc(document.activeElement),
+                    pointerLock: desc(document.pointerLockElement),
+                    hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : null,
+                  };
+                }""",
+                [float(x), float(y)],
+            )
+            if isinstance(info, dict):
+                logger.info(
+                    "Browser click diagnostic (%s) at (%.0f, %.0f): hit=%s active=%s pointerLock=%s hasFocus=%s",
+                    reason,
+                    float(x),
+                    float(y),
+                    info.get("hit"),
+                    info.get("active"),
+                    info.get("pointerLock"),
+                    info.get("hasFocus"),
+                )
+        except Exception as exc:
+            logger.debug("Browser click diagnostic skipped (%s): %s", reason, exc)
+
+    def move(self, x: int, y: int) -> None:
+        async def _act() -> None:
+            await self._move_with_delta(x, y)
+
+        self._run_action(_act())
+
+    def scroll(self, x: int, y: int, scroll_amount: int) -> None:
+        pixel_amount = scroll_amount * 100 * -1
+
+        async def _act() -> None:
+            if x != -1 and y != -1:
+                await self._move_with_delta(x, y)
+                await asyncio.sleep(SCROLL_HOVER_SETTLE_SEC)
+            await self.capture.page.mouse.wheel(0, pixel_amount)
+
+        self._run_action(_act())
+        time.sleep(0.02)
+
     def mouse_down(self, x: int = -1, y: int = -1, name: Any = None, key: str = "left") -> None:
         button = "right" if key == "right" else ("middle" if key == "middle" else "left")
 
         async def _act() -> None:
             if x != -1 and y != -1:
-                await self.capture.page.mouse.move(x, y)
+                await self._move_with_delta(x, y)
+                await asyncio.sleep(MOUSE_DOWN_HOVER_SETTLE_SEC)
             await self.capture.page.mouse.down(button=button)
 
         self._run_action(_act())
@@ -157,14 +252,38 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         key: str = "left",
     ) -> None:
         button = "right" if key == "right" else ("middle" if key == "middle" else "left")
+        hold_sec = max(MIN_CLICK_HOLD_SEC, float(down_time or 0.0))
+
+        diag_reason = ""
+        if x != -1 and y != -1:
+            with self._input_lock:
+                self._click_count += 1
+                pos = (int(round(x)), int(round(y)))
+                if pos == self._last_click_pos:
+                    self._repeat_click_count += 1
+                else:
+                    self._last_click_pos = pos
+                    self._repeat_click_count = 1
+                    self._repeat_diag_logged_pos = None
+
+                if self._click_count == 1:
+                    diag_reason = "first_click"
+                elif self._repeat_click_count >= REPEAT_CLICK_DIAG_THRESHOLD and self._repeat_diag_logged_pos != pos:
+                    diag_reason = f"repeated_click({self._repeat_click_count}x)"
+                    self._repeat_diag_logged_pos = pos
 
         async def _act() -> None:
+            mouse = self.capture.page.mouse
             if x != -1 and y != -1:
-                await self.capture.page.mouse.click(x, y, button=button, delay=max(1.0, down_time * 1000))
-            else:
-                await self.capture.page.mouse.down(button=button)
-                await asyncio.sleep(max(0.001, down_time))
-                await self.capture.page.mouse.up(button=button)
+                await self._move_with_delta(x, y)
+                await asyncio.sleep(CLICK_HOVER_SETTLE_SEC)
+            await mouse.down(button=button)
+            try:
+                await asyncio.sleep(hold_sec)
+            finally:
+                await mouse.up(button=button)
+            if diag_reason:
+                await self._log_click_diagnostic(float(x), float(y), diag_reason)
 
         self._run_action(_act())
 

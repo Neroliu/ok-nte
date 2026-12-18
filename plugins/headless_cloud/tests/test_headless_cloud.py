@@ -3261,6 +3261,381 @@ def test_wanmei_ingame_display_metrics_logging_and_pillarbox_warning(tmp_path: P
     )
 
 
+def test_nte_browser_interaction_welink_delta_move_timing_and_diagnostics(caplog, monkeypatch):
+    """NteBrowserInteraction enforces 1px delta pre-move, hover settle, >=50ms hold, and gated diagnostics."""
+    import asyncio
+    import logging
+
+    events: list[tuple[str, Any]] = []
+    sleeps: list[float] = []
+    orig_sleep = asyncio.sleep
+
+    async def _recording_sleep(delay: float, *args: Any, **kwargs: Any):
+        sleeps.append(float(delay))
+        events.append(("sleep", float(delay)))
+        return await orig_sleep(0)
+
+    class _FakeMouse:
+        async def move(self, x: float, y: float) -> None:
+            events.append(("move", (x, y)))
+
+        async def down(self, button: str = "left") -> None:
+            events.append(("down", button))
+
+        async def up(self, button: str = "left") -> None:
+            events.append(("up", button))
+
+        async def wheel(self, dx: float, dy: float) -> None:
+            events.append(("wheel", (dx, dy)))
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.mouse = _FakeMouse()
+            self.eval_calls = 0
+
+        async def evaluate(self, _script: str, _arg: Any = None) -> dict[str, Any]:
+            self.eval_calls += 1
+            return {
+                "hit": "video#WelinkGameVideo",
+                "active": "video#WelinkGameVideo",
+                "pointerLock": "null",
+                "hasFocus": True,
+            }
+
+    class _FakeAsyncCapture:
+        width = 1920
+        height = 1080
+
+        def __init__(self) -> None:
+            self.page = _FakePage()
+
+        def run_in_loop(self, coro: Any) -> Any:
+            return asyncio.run(coro)
+
+    monkeypatch.setattr("plugins.headless_cloud.browser_interaction.asyncio.sleep", _recording_sleep)
+
+    cap = _FakeAsyncCapture()
+    inter = NteBrowserInteraction(cap)
+
+    # 1. click(958, 934, down_time=0.02) -> move(957, 933) -> move(958, 934) -> hover >= 0.04s -> down -> hold >= 0.05s -> up
+    with caplog.at_level(logging.INFO, logger="headless_cloud.browser_interaction"):
+        inter.click(958, 934, down_time=0.02)
+
+        assert events[0] == ("move", (957.0, 933.0))
+        assert events[1] == ("move", (958.0, 934.0))
+        assert events[2][0] == "sleep" and events[2][1] >= 0.04
+        assert events[3] == ("down", "left")
+        assert events[4][0] == "sleep" and events[4][1] >= 0.05
+        assert events[5] == ("up", "left")
+        assert cap.page.eval_calls == 1
+        assert any("first_click" in r.message and "video#WelinkGameVideo" in r.message for r in caplog.records)
+
+        # Clicks #2..#4 at the same point do NOT spam diagnostic logs; Click #5 logs once; Click #6 does not re-log
+        caplog.clear()
+        for _ in range(3):
+            inter.click(958, 934, down_time=0.02)
+        assert cap.page.eval_calls == 1
+        assert not caplog.records
+
+        inter.click(958, 934, down_time=0.02)  # 5th consecutive click at (958, 934)
+        assert cap.page.eval_calls == 2
+        assert any("repeated_click(5x)" in r.message for r in caplog.records)
+
+        caplog.clear()
+        inter.click(958, 934, down_time=0.02)  # 6th consecutive click -> already logged for this pos
+        assert cap.page.eval_calls == 2
+        assert not caplog.records
+
+    # 2. click(-1, -1, down_time=0.01) still enforces >= 0.05s hold without moving
+    events.clear()
+    inter.click(-1, -1, down_time=0.01, key="right")
+    assert events[0] == ("down", "right")
+    assert events[1][0] == "sleep" and events[1][1] >= 0.05
+    assert events[2] == ("up", "right")
+
+    # 3. move() performs two-step delta move (including edge clamping at (0, 0))
+    events.clear()
+    inter.move(0, 0)
+    assert events == [("move", (1.0, 1.0)), ("move", (0.0, 0.0))]
+
+    events.clear()
+    inter.move(500, 400)
+    assert events == [("move", (499.0, 399.0)), ("move", (500.0, 400.0))]
+
+    # 4. mouse_down() performs two-step delta move + hover settle before down
+    events.clear()
+    inter.mouse_down(300, 200, key="left")
+    assert events[0] == ("move", (299.0, 199.0))
+    assert events[1] == ("move", (300.0, 200.0))
+    assert events[2][0] == "sleep" and events[2][1] >= 0.02
+    assert events[3] == ("down", "left")
+
+    # 5. scroll() performs two-step delta move before wheeling
+    events.clear()
+    inter.scroll(640, 360, -2)
+    assert events[0] == ("move", (639.0, 359.0))
+    assert events[1] == ("move", (640.0, 360.0))
+    assert events[2][0] == "sleep" and events[2][1] >= 0.01
+    assert events[3] == ("wheel", (0, 200))
+
+
+def test_wanmei_cloud_focuses_game_surface_on_ingame_transition(tmp_path: Path):
+    """WanmeiCloudManager calls focus_game_surface() on in_game transition and tolerates errors."""
+    cap = _FakeCapture()
+    mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=lambda: {"cloud": {"url": DEFAULT_CLOUD_URL}, "maintenance": {"enabled": False}},
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    # Lobby state does not call focus_game_surface()
+    assert mgr.inspect_state()["state"] == "logged_in_lobby"
+    assert cap.focused == 0
+
+    # Transition to in_game triggers focus_game_surface() once
+    cap.has_stream = True
+    assert mgr.inspect_state()["state"] == "in_game"
+    assert cap.focused == 1
+
+    # Repeated inspect_state() while already in_game does not re-spam focus_game_surface()
+    assert mgr.inspect_state()["state"] == "in_game"
+    assert cap.focused == 1
+
+    # Leaving and re-entering via enter_game() calls focus_game_surface() again
+    cap.has_stream = False
+    assert mgr.inspect_state()["state"] == "logged_in_lobby"
+    cap.has_stream = True
+    res = mgr.enter_game(timeout=3.0, poll_interval=0.05, hydration_timeout=0.05)
+    assert res["ok"] is True and res["state"] == "in_game"
+    assert cap.focused >= 2
+
+    # Errors inside focus_game_surface() never break inspect_state() or enter_game()
+    cap.has_stream = False
+    assert mgr.inspect_state()["state"] == "logged_in_lobby"
+
+    def _boom() -> bool:
+        raise RuntimeError("focus failed")
+
+    cap.focus_game_surface = _boom  # type: ignore[method-assign]
+    cap.has_stream = True
+    assert mgr.inspect_state()["state"] == "in_game"
+    res2 = mgr.enter_game(timeout=3.0, poll_interval=0.05, hydration_timeout=0.05)
+    assert res2["ok"] is True and res2["state"] == "in_game"
+
+
+def test_live_headless_chromium_welink_click_movement_guard_and_focus(tmp_path: Path):
+    """Live headless Chromium verifies Welink's movementX/Y guard fires on Click #1, Click #2, and remote_click."""
+    import socket
+    import subprocess
+    import threading
+    import time
+    import urllib.request
+    import pytest
+    from playwright.sync_api import sync_playwright
+
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    with sync_playwright() as pw:
+        exe = Path(pw.chromium.executable_path)
+    if not exe.is_file():
+        pytest.skip(f"Playwright Chromium not installed at {exe}")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        cdp_port = int(s.getsockname()[1])
+
+    cdp_profile = tmp_path / "welink_input_cdp_profile"
+    cdp_profile.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [
+            str(exe),
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            f"--remote-debugging-port={cdp_port}",
+            f"--user-data-dir={cdp_profile}",
+            "--window-size=1920,1080",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    cap = None
+    try:
+        cdp_ready = False
+        for _ in range(80):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        cdp_ready = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert cdp_ready, f"Shared headless Chromium did not expose CDP on port {cdp_port}"
+
+        html = """<!doctype html>
+<html>
+<head><style>
+  html, body { margin: 0; padding: 0; width: 1920px; height: 1080px; overflow: hidden; background: #000; }
+  #gameVideo { position: fixed; inset: 0; width: 1920px; height: 1080px; }
+  #WelinkGameVideo { display: block; width: 1920px; height: 1080px; }
+</style></head>
+<body>
+  <div id="gameVideo">
+    <canvas id="WelinkGameVideo" width="1920" height="1080"></canvas>
+  </div>
+  <script>
+    const el = document.getElementById('WelinkGameVideo');
+    window.__welink = {
+      blockedA: true,
+      focusEvents: 0,
+      mouseenterEvents: 0,
+      exitPointerLockCalls: 0,
+      movesPassed: [],
+      downs: [],
+      ups: [],
+    };
+    const origExit = document.exitPointerLock;
+    document.exitPointerLock = function() {
+      window.__welink.exitPointerLockCalls += 1;
+      return origExit ? origExit.apply(this, arguments) : undefined;
+    };
+    el.addEventListener('focus', () => {
+      window.__welink.focusEvents += 1;
+      window.__welink.blockedA = false;
+    });
+    el.addEventListener('mouseenter', () => {
+      window.__welink.mouseenterEvents += 1;
+      window.__welink.blockedA = false;
+    });
+    // Exact Welink SDK guard: 0 === t.movementX && 0 === t.movementY || x(t)
+    el.onmousemove = (t) => {
+      if (0 === t.movementX && 0 === t.movementY) return;
+      window.__welink.movesPassed.push({
+        clientX: t.clientX,
+        clientY: t.clientY,
+        movementX: t.movementX,
+        movementY: t.movementY,
+        ts: performance.now(),
+      });
+    };
+    el.onmousedown = (t) => {
+      window.__welink.downs.push({
+        clientX: t.clientX,
+        clientY: t.clientY,
+        button: t.button,
+        ts: performance.now(),
+      });
+    };
+    el.onmouseup = (t) => {
+      window.__welink.ups.push({
+        clientX: t.clientX,
+        clientY: t.clientY,
+        button: t.button,
+        ts: performance.now(),
+      });
+    };
+  </script>
+</body>
+</html>"""
+
+        import urllib.parse
+
+        data_url = "data:text/html;charset=utf-8," + urllib.parse.quote(html)
+        cap = HeadlessBrowserCaptureMethod(
+            {
+                "url": data_url,
+                "resolution": (1920, 1080),
+                "headless": True,
+                "capture": "screenshot",
+                "cdp_url": f"http://127.0.0.1:{cdp_port}",
+                "account_tag": "welink-input-live",
+                "profile_root": str(tmp_path / "profiles"),
+            },
+            threading.Event(),
+        )
+        cap.start_browser()
+
+        # 1. focus_game_surface() clears Welink's A=true via focus/mouseenter without calling exitPointerLock
+        assert cap.focus_game_surface() is True
+        focus_state = cap.evaluate_js("() => window.__welink")
+        assert isinstance(focus_state, dict)
+        assert focus_state["blockedA"] is False
+        assert focus_state["focusEvents"] >= 1
+        assert focus_state["mouseenterEvents"] >= 1
+        assert focus_state["exitPointerLockCalls"] == 0
+
+        # 2. TWO consecutive NteBrowserInteraction.click(958, 934, down_time=0.02) calls
+        inter = NteBrowserInteraction(cap)
+        inter.click(958, 934, down_time=0.02)
+        inter.click(958, 934, down_time=0.02)
+
+        state = cap.evaluate_js("() => window.__welink")
+        assert isinstance(state, dict)
+        assert len(state["downs"]) == 2
+        assert len(state["ups"]) == 2
+
+        for idx in range(2):
+            down = state["downs"][idx]
+            up = state["ups"][idx]
+            prev_up_ts = state["ups"][idx - 1]["ts"] if idx > 0 else -1.0
+            assert down["clientX"] == 958 and down["clientY"] == 934
+            assert up["clientX"] == 958 and up["clientY"] == 934
+            # Hold duration >= 45ms between mousedown and mouseup
+            assert (up["ts"] - down["ts"]) >= 45.0, f"Click #{idx + 1} hold too short: {up['ts'] - down['ts']:.2f}ms"
+            # Must have at least one Welink-passing mousemove at (958, 934) with non-zero movementX/Y before mousedown
+            moves_for_click = [
+                m for m in state["movesPassed"]
+                if m["ts"] > prev_up_ts and m["ts"] <= down["ts"]
+            ]
+            target_moves = [
+                m for m in moves_for_click
+                if m["clientX"] == 958 and m["clientY"] == 934 and (m["movementX"] != 0 or m["movementY"] != 0)
+            ]
+            assert target_moves, f"Click #{idx + 1} did not pass Welink movementX/Y guard at (958, 934): {moves_for_click}"
+            last_target_move = target_moves[-1]
+            # Hover settle before mousedown
+            assert (down["ts"] - last_target_move["ts"]) >= 35.0, (
+                f"Click #{idx + 1} hover settle too short: {down['ts'] - last_target_move['ts']:.2f}ms"
+            )
+
+        # 3. WebUI remote_click at the exact same (958, 934) also passes Welink's guard & >=45ms hold
+        prev_up_ts = state["ups"][-1]["ts"]
+        assert cap.remote_click(958, 934, delay_ms=20) is True
+        state2 = cap.evaluate_js("() => window.__welink")
+        assert len(state2["downs"]) == 3 and len(state2["ups"]) == 3
+        r_down = state2["downs"][2]
+        r_up = state2["ups"][2]
+        assert (r_up["ts"] - r_down["ts"]) >= 45.0
+        r_target_moves = [
+            m for m in state2["movesPassed"]
+            if m["ts"] > prev_up_ts
+            and m["ts"] <= r_down["ts"]
+            and m["clientX"] == 958
+            and m["clientY"] == 934
+            and (m["movementX"] != 0 or m["movementY"] != 0)
+        ]
+        assert r_target_moves, "remote_click did not pass Welink movementX/Y guard at (958, 934)"
+        assert (r_down["ts"] - r_target_moves[-1]["ts"]) >= 30.0
+    finally:
+        if cap is not None:
+            try:
+                cap.close()
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+
 
 
 
