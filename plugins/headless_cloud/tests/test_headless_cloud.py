@@ -19,7 +19,7 @@ from plugins.headless_cloud.config_overlay import (
 )
 from plugins.headless_cloud.hooks import install_hooks, uninstall_hooks
 from plugins.headless_cloud.runtime import HeadlessRuntime
-from plugins.headless_cloud.server import HeadlessApiService, build_openapi_spec
+from plugins.headless_cloud.server import HeadlessApiService
 from plugins.headless_cloud.wanmei_cloud import WanmeiCloudManager, _extract_queue_info
 
 
@@ -2164,3 +2164,285 @@ def test_oknte_login_status_task_status_and_no_playtime_early_abort(tmp_path: Pa
     assert rt3._browser_capture is None
     assert rt3.get_task_status()["last_result"] == "no_playtime"
     assert rt3.get_task_status()["cloud_quota"]["exhausted"] is True
+
+
+def test_oknte_post_login_persistence_hydration_and_submit_verification(tmp_path: Path, monkeypatch):
+    """Regression tests for live oknte post-login session-loss fixes:
+    1. SPA hydration wait in enter_game(): waits for yh.wanmei.com/cloud/ JS/cookie hydration
+       instead of immediately raising CloudLoginRequiredError 33ms after domcontentloaded,
+       while still raising CloudLoginRequiredError once genuinely unauthenticated state settles.
+    2. Session-cookie persistence promotion: promotes non-persistent Wanmei cookies (expires <= 0)
+       to persistent cookies (expires = now + 30d), normalizes host-only id.wanmei.com SSO cookies
+       to .wanmei.com, ignores non-auth JSESSIONID/csrf cookies in get_auth_signals(), and runs
+       defensively on login_submit / wanmei_login_submit / login_status / stop_browser(purpose="login").
+    3. Strict login_submit() & login_status() verification: never reports false-positive logged_in=True
+       during mid-reload empty DOM or unhydrated pre-reload transition, and saves snapshot under the
+       active login browser's account_tag.
+    """
+    import threading
+    import time
+    import pytest
+    from plugins.headless_cloud import CloudLoginRequiredError
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+    from plugins.headless_cloud.wanmei_auth import WanmeiPassportClient
+
+    # ── 1. SPA hydration wait before declaring need_login ──
+    cap_hyd = _FakeCapture()
+    cap_hyd._last_navigated_at = time.monotonic()
+    cap_hyd.text = "异环官方云游戏 开始游戏"
+    cap_hyd.auth = {"has_token": False, "has_sdk_token": False, "has_wanmei_cookie": False, "cuid": "", "cookie_keys": [], "storage_keys": []}
+    cap_hyd.dom["login_after_visible"] = False
+    cap_hyd.dom["login_before_visible"] = True
+    cap_hyd.dom["pop_login_visible"] = False
+    cap_hyd.dom["has_show_logon"] = False
+    cap_hyd.dom["ready_state"] = "interactive"
+    cap_hyd.dom["wmpoplogin_ready"] = False
+
+    probe_count = 0
+    promoted_in_enter: list[dict[str, Any]] = []
+
+    def _promote_enter(**kw: Any) -> dict[str, Any]:
+        promoted_in_enter.append(dict(kw))
+        return {"ok": True, "promoted": 0, "names": []}
+
+    cap_hyd.promote_session_cookies = _promote_enter  # type: ignore[attr-defined]
+    orig_eval_hyd = cap_hyd.evaluate_js
+
+    def _hydrating_eval(script: str, arg: Any = None) -> Any:
+        nonlocal probe_count
+        if "login_after_visible" in script:
+            probe_count += 1
+            if probe_count >= 3:
+                cap_hyd.dom["login_after_visible"] = True
+                cap_hyd.dom["login_before_visible"] = False
+                cap_hyd.dom["has_show_logon"] = True
+                cap_hyd.dom["ready_state"] = "complete"
+                cap_hyd.dom["wmpoplogin_ready"] = True
+                cap_hyd.text = "UID 10086 免费时长 60分钟 进入游戏"
+            return dict(cap_hyd.dom)
+        if "start-game-btn" in script:
+            cap_hyd.has_stream = True
+            return True
+        if "dismiss_first_login" in script:
+            return ""
+        return orig_eval_hyd(script, arg)
+
+    cap_hyd.evaluate_js = _hydrating_eval  # type: ignore[method-assign]
+    store = PluginSettingsStore(path=tmp_path / "hyd_settings.json")
+    mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap_hyd,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+    res_enter = mgr.enter_game(timeout=5.0, poll_interval=0.05, hydration_timeout=1.5, account_tag="acc_hyd")
+    assert res_enter["ok"] is True and res_enter["state"] == "in_game"
+    assert probe_count >= 3
+    assert promoted_in_enter  # defensively ensured cookies persisted
+
+    # Genuinely unauthenticated page settles & raises CloudLoginRequiredError after >=2 checks
+    cap_unauth = _FakeCapture()
+    cap_unauth._last_navigated_at = time.monotonic()
+    cap_unauth.text = "异环官方云游戏 开始游戏"
+    cap_unauth.auth = {"has_token": False, "has_sdk_token": False, "has_wanmei_cookie": False, "cuid": "", "cookie_keys": [], "storage_keys": []}
+    cap_unauth.dom["login_after_visible"] = False
+    cap_unauth.dom["login_before_visible"] = True
+    cap_unauth.dom["pop_login_visible"] = False
+    cap_unauth.dom["has_show_logon"] = False
+    cap_unauth.dom["ready_state"] = "complete"
+    cap_unauth.dom["wmpoplogin_ready"] = True
+    unauth_probes = 0
+    orig_eval_unauth = cap_unauth.evaluate_js
+
+    def _counting_unauth_eval(script: str, arg: Any = None) -> Any:
+        nonlocal unauth_probes
+        if "login_after_visible" in script:
+            unauth_probes += 1
+        return orig_eval_unauth(script, arg)
+
+    cap_unauth.evaluate_js = _counting_unauth_eval  # type: ignore[method-assign]
+    mgr_unauth = WanmeiCloudManager(
+        capture_getter=lambda: cap_unauth,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+    with pytest.raises(CloudLoginRequiredError):
+        mgr_unauth.enter_game(timeout=5.0, poll_interval=0.05, hydration_timeout=0.25)
+    assert unauth_probes >= 2
+
+    # ── 2. Session-cookie persistence promotion & get_auth_signals hygiene ──
+    hb = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:9223", "capture": "screenshot"}, threading.Event())
+    try:
+        future_exp = time.time() + 10 * 86400.0
+        stored_cookies: list[dict[str, Any]] = [
+            {"name": "showLogon", "value": "dWlk|dQ==|dA==", "domain": "id.wanmei.com", "path": "/", "expires": -1, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+            {"name": "logon", "value": "secret-logon", "domain": ".wanmei.com", "path": "/", "expires": -1, "httpOnly": True, "secure": True, "sameSite": "None"},
+            {"name": "already_persisted", "value": "ok", "domain": ".wanmei.com", "path": "/", "expires": future_exp, "httpOnly": False, "secure": True},
+            {"name": "JSESSIONID", "value": "servlet-123", "domain": "id.wanmei.com", "path": "/", "expires": -1, "httpOnly": True, "secure": True},
+            {"name": "other_session", "value": "ignore-me", "domain": ".example.com", "path": "/", "expires": -1, "httpOnly": False, "secure": False},
+        ]
+        added_batches: list[list[dict[str, Any]]] = []
+
+        class _FakeContext:
+            async def cookies(self):
+                return [dict(c) for c in stored_cookies]
+
+            async def add_cookies(self, items):
+                added_batches.append([dict(i) for i in items])
+                for item in items:
+                    key = (item["name"], item["domain"], item.get("path", "/"))
+                    replaced = False
+                    for idx, cur in enumerate(stored_cookies):
+                        if (cur["name"], cur["domain"], cur.get("path", "/")) == key:
+                            stored_cookies[idx] = dict(item)
+                            replaced = True
+                            break
+                    if not replaced:
+                        stored_cookies.append(dict(item))
+
+        class _FakePage:
+            def is_closed(self) -> bool:
+                return False
+
+            async def evaluate(self, script, arg=None):
+                return {"keys": [], "has_sdk_token": False, "cuid": ""}
+
+            async def reload(self, **kw):
+                return None
+
+        hb.browser = _FakeContext()
+        hb.page = _FakePage()
+
+        # Promote session cookies on wanmei.com
+        now_before = time.time()
+        promo = hb.promote_session_cookies(domains=("wanmei.com",), ttl_days=30, settle_seconds=0.0)
+        assert promo["ok"] is True
+        assert "showLogon" in promo["names"]
+        assert "logon" in promo["names"]
+        assert "other_session" not in promo["names"]
+        assert "already_persisted" not in promo["names"]
+        assert len(added_batches) == 1
+        by_name = {c["name"]: c for c in added_batches[0]}
+        assert by_name["showLogon"]["domain"] == ".wanmei.com"
+        assert by_name["showLogon"]["expires"] > now_before + 29 * 86400
+        assert by_name["logon"]["domain"] == ".wanmei.com"
+        assert by_name["logon"]["expires"] > now_before + 29 * 86400
+
+        # Second promotion after host-only cookie is replaced -> no duplicate re-add for already-persistent cookies
+        stored_cookies[:] = [
+            c for c in stored_cookies
+            if not (c["name"] == "showLogon" and c["domain"] == "id.wanmei.com")
+        ]
+        promo2 = hb.promote_session_cookies(domains=("wanmei.com",), ttl_days=30, settle_seconds=0.0)
+        assert promo2["ok"] is True
+        assert promo2["promoted"] == 0
+
+        # get_auth_signals ignores JSESSIONID/csrf and recognizes showLogon/logon
+        stored_cookies[:] = [
+            {"name": "JSESSIONID", "value": "abc", "domain": "id.wanmei.com", "path": "/"},
+            {"name": "csrf_token", "value": "def", "domain": ".wanmei.com", "path": "/"},
+        ]
+        sig_no_auth = hb.get_auth_signals()
+        assert sig_no_auth["has_token"] is False
+        assert sig_no_auth["has_wanmei_cookie"] is False
+
+        stored_cookies.append({"name": "logon", "value": "real-token", "domain": ".wanmei.com", "path": "/"})
+        sig_with_logon = hb.get_auth_signals()
+        assert sig_with_logon["has_token"] is True
+        assert sig_with_logon["has_wanmei_cookie"] is True
+        assert "logon" in sig_with_logon["cookie_keys"]
+
+        # WanmeiPassportClient.export_playwright_cookies(persist_session_cookies=True) adds future expires
+        pclient = WanmeiPassportClient()
+        pclient.session.cookies.set("showLogon", "dWlk|dQ==|dA==", domain="id.wanmei.com", path="/", expires=0)
+        persisted_export = {c["name"]: c for c in pclient.export_playwright_cookies(persist_session_cookies=True, ttl_days=30)}
+        assert persisted_export["showLogon"]["domain"] == ".wanmei.com"
+        assert persisted_export["showLogon"]["expires"] > now_before + 29 * 86400
+    finally:
+        hb.browser = None
+        hb.page = None
+        hb.close()
+
+    # ── 3. login_submit() strict settled check + cookie promotion + runtime pre-stop promotion ──
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "rt_persist.json",
+        configs_dir=tmp_path / "rt_cfg",
+        logs_dir=tmp_path / "rt_logs",
+    )
+    rt.update_settings({"cloud": {"cdp_url": "http://127.0.0.1:9222", "login_cdp_url": "http://127.0.0.1:9223"}})
+
+    cap_login = _FakeCapture()
+    cap_login.account_tag = "oknte_real_account_3"
+    cap_login.text = ""
+    cap_login.auth = {"has_token": True, "has_sdk_token": False, "has_wanmei_cookie": False, "cuid": "", "cookie_keys": ["showLogon"], "storage_keys": []}
+    cap_login.dom["login_after_visible"] = False
+    cap_login.dom["login_before_visible"] = True
+    cap_login.dom["pop_login_visible"] = True
+    cap_login.dom["has_show_logon"] = False
+
+    submit_poll = 0
+    promote_calls: list[str] = []
+
+    def _promote_login(**kw: Any) -> dict[str, Any]:
+        promote_calls.append("promote")
+        return {"ok": True, "promoted": 2, "names": ["showLogon", "logon"]}
+
+    cap_login.promote_session_cookies = _promote_login  # type: ignore[attr-defined]
+    orig_eval_login = cap_login.evaluate_js
+
+    def _submit_eval(script: str, arg: Any = None) -> Any:
+        nonlocal submit_poll
+        if "login-submit" in script:
+            return True
+        if "login_after_visible" in script:
+            submit_poll += 1
+            # Poll 1-2: mid-reload empty DOM (must NOT falsely report logged_in!)
+            if submit_poll <= 2:
+                return {}
+            # Poll 3-4: pre-reload transient state where showLogon arrived but login_before_panel still visible
+            if submit_poll <= 4:
+                return {
+                    **cap_login.dom,
+                    "pop_login_visible": False,
+                    "login_before_visible": True,
+                    "login_after_visible": False,
+                    "has_show_logon": True,
+                }
+            # Poll 5+: settled authenticated lobby after window.location.reload()
+            cap_login.dom["pop_login_visible"] = False
+            cap_login.dom["login_before_visible"] = False
+            cap_login.dom["login_after_visible"] = True
+            cap_login.dom["has_show_logon"] = True
+            cap_login.dom["uid"] = "778899"
+            cap_login.text = "UID 778899 进入游戏 退出登录"
+            return dict(cap_login.dom)
+        return orig_eval_login(script, arg)
+
+    cap_login.evaluate_js = _submit_eval  # type: ignore[method-assign]
+    rt._login_browser_capture = cap_login  # type: ignore[assignment]
+
+    # Mid-reload empty DOM must classify as "loading", NEVER "logged_in_lobby"
+    st_mid = rt.login_cloud.inspect_state()
+    assert st_mid["state"] == "loading"
+    assert st_mid["logged_in"] is False
+
+    # POST /api/cloudgame/login/submit without explicit account_tag must wait until settled,
+    # promote cookies, and save snapshot under cap_login.account_tag ("oknte_real_account_3")
+    svc = HeadlessApiService(rt, access_token="")
+    code, resp = svc.handle_json("POST", "/api/cloudgame/login/submit", body={"timeout": 5.0, "poll_interval": 0.05})
+    assert code == 200
+    assert resp["success"] is True
+    assert resp["data"]["logged_in"] is True
+    assert resp["data"]["uid"] == "778899"
+    assert submit_poll >= 5
+    assert len(promote_calls) >= 1
+    assert (tmp_path / "rt_cfg" / "cloud_sessions" / "oknte_real_account_3.json").is_file()
+
+    # Stopping login browser defensively promotes session cookies one more time before close()
+    before_stop = len(promote_calls)
+    rt.stop_browser(purpose="login")
+    assert len(promote_calls) == before_stop + 1
+    assert cap_login.closed_count == 1
+    assert rt._login_browser_capture is None
+

@@ -604,6 +604,8 @@ class WanmeiCloudManager:
         self._last_login_stage: str = "idle"
         self._last_login_error: str = ""
         self._last_phone: str = ""
+        self._last_dom: dict[str, Any] = {}
+        self._last_auth: dict[str, Any] = {}
 
     def _capture(self) -> Any:
         return self._capture_getter()
@@ -891,6 +893,8 @@ class WanmeiCloudManager:
                 login_after_visible: isVis(afterPanel),
                 login_before_visible: isVis(beforePanel),
                 pop_login_visible: isVis(popLogin),
+                ready_state: String(document.readyState || ''),
+                wmpoplogin_ready: !!(wm),
                 phone_value: phoneInp ? String(phoneInp.value || '').trim() : '',
                 uid: uid && uid !== '--' ? uid : '',
                 has_show_logon: hasShowLogon,
@@ -1012,8 +1016,10 @@ class WanmeiCloudManager:
         quota_extra = dom.get("quota_extra") if isinstance(dom.get("quota_extra"), dict) else None
 
         uid = str(dom.get("uid") or "")
-        if uid:
-            with self._lock:
+        with self._lock:
+            self._last_dom = dict(dom) if isinstance(dom, dict) else {}
+            self._last_auth = dict(auth) if isinstance(auth, dict) else {}
+            if uid:
                 self.uid = uid
 
         # 1. Maintenance check (unless already streaming live game)
@@ -1043,6 +1049,16 @@ class WanmeiCloudManager:
                 self.url = url
                 self.detail = q_info["excerpt"][:120] or "云游戏排队中"
                 self.queue_info = q_info
+                self.last_checked_at = time.time()
+            return self.get_status()
+
+        # 3.5 Guard against mid-navigation / reloading empty DOM causing false-positive logged_in
+        if not dom and not text:
+            with self._lock:
+                self.state = "loading"
+                self.url = url
+                self.detail = "《异环云游戏》页面加载中"
+                self.queue_info = None
                 self.last_checked_at = time.time()
             return self.get_status()
 
@@ -1105,6 +1121,112 @@ class WanmeiCloudManager:
             self.queue_info = None
             self.last_checked_at = time.time()
         return self.get_status()
+
+    def _persist_wanmei_session_cookies(self, *, ttl_days: int = 30) -> dict[str, Any]:
+        """Promote non-persistent Wanmei session cookies so they survive Chromium restarts."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return {"ok": False, "promoted": 0, "names": []}
+        fn = getattr(cap, "promote_session_cookies", None)
+        if not callable(fn):
+            return {"ok": True, "promoted": 0, "names": []}
+        try:
+            res = fn(domains=("wanmei.com",), ttl_days=ttl_days)
+            return res if isinstance(res, dict) else {"ok": False, "promoted": 0, "names": []}
+        except Exception as exc:
+            logger.debug("Promoting Wanmei session cookies failed: %s", exc)
+            return {"ok": False, "promoted": 0, "names": []}
+
+    def _is_settled_logged_in(self, st: dict[str, Any], dom: dict[str, Any] | None = None) -> bool:
+        """Return True only when the page has genuinely settled into an authenticated Wanmei state."""
+        if not st.get("logged_in"):
+            return False
+        state = st.get("state")
+        if state in ("in_game", "in_queue"):
+            return True
+        if st.get("login_dialog_visible"):
+            return False
+        d = dom if isinstance(dom, dict) else self._last_dom
+        if not d:
+            return False
+        if d.get("pop_login_visible"):
+            return False
+        if d.get("login_after_visible") or d.get("game_loading_visible"):
+            return True
+        if d.get("has_show_logon") and not d.get("login_before_visible"):
+            return True
+        return False
+
+    def wait_for_auth_hydration(
+        self,
+        *,
+        timeout: float = 5.0,
+        poll_interval: float = 0.25,
+        stop_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Wait briefly for ``yh.wanmei.com/cloud/`` SPA & cookie auth hydration before declaring ``need_login``.
+
+        In raw HTML, ``.login-before-panel`` is visible by default while ``.login-after-panel``
+        starts with ``.hide`` until ``wmpoplogin0.0.2.js`` + ``index-min.js`` run after
+        ``domcontentloaded`` and toggle visibility based on ``showLogon``. Polling immediately
+        (e.g. 33ms after navigation) risks a false ``need_login`` before JS/cookies settle.
+        """
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self.inspect_state()
+
+        start_mono = time.monotonic()
+        max_wait = max(0.0, float(timeout))
+        deadline = start_mono + max_wait
+        step = max(0.05, min(0.5, float(poll_interval)))
+        nav_at = float(getattr(cap, "_last_navigated_at", 0.0) or 0.0)
+        anchor_mono = nav_at if (nav_at > 0.0 and (start_mono - nav_at) < max_wait) else start_mono
+        min_need_login_grace = min(max_wait, 2.0)
+
+        consecutive_need_login = 0
+        lobby_hydration_deadline: float | None = None
+        st = self.inspect_state()
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return st
+            state = st.get("state")
+            dom = dict(self._last_dom)
+
+            if state in ("in_game", "in_queue", "maintenance", "stopped"):
+                return st
+
+            if state == "logged_in_lobby":
+                if (
+                    dom.get("login_after_visible")
+                    or dom.get("game_loading_visible")
+                    or not dom.get("login_before_visible")
+                ):
+                    return st
+                # Logged in via cookie (has_show_logon), wait briefly for .login-after-panel hydration
+                now = time.monotonic()
+                if lobby_hydration_deadline is None:
+                    lobby_hydration_deadline = min(deadline, now + 1.5)
+                if now >= lobby_hydration_deadline:
+                    return st
+            elif state == "need_login":
+                consecutive_need_login += 1
+                now = time.monotonic()
+                elapsed = now - anchor_mono
+                pop_open = bool(dom.get("pop_login_visible"))
+                ready_state = str(dom.get("ready_state") or "")
+                wm_ready = bool(dom.get("wmpoplogin_ready"))
+                has_readiness_info = "ready_state" in dom
+                page_settled = pop_open or (not has_readiness_info) or (ready_state == "complete" and wm_ready)
+                if elapsed >= min_need_login_grace and consecutive_need_login >= 2 and page_settled:
+                    return st
+            else:
+                consecutive_need_login = 0
+
+            if time.monotonic() >= deadline:
+                return st
+            time.sleep(min(step, max(0.01, deadline - time.monotonic())))
+            st = self.inspect_state()
 
     # ── UI button click & popup helpers ──
 
@@ -1218,6 +1340,7 @@ class WanmeiCloudManager:
         stop_event: threading.Event | None = None,
         account_tag: str = "default",
         poll_interval: float = 1.5,
+        hydration_timeout: float = 5.0,
         on_quota: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         cap = self._capture()
@@ -1242,12 +1365,25 @@ class WanmeiCloudManager:
         deadline = time.monotonic() + max(10.0, max_wait)
         last_start_click = 0.0
         loading_since = time.monotonic()
+        cookies_persisted = False
+
+        # Wait for post-navigation SPA/cookie hydration before ever declaring need_login
+        hydrated_st = self.wait_for_auth_hydration(
+            timeout=min(max(0.0, float(hydration_timeout)), max(0.5, max_wait)),
+            poll_interval=min(0.25, max(0.05, float(poll_interval))),
+            stop_event=stop_event,
+        )
+        first_iter_st: dict[str, Any] | None = hydrated_st
 
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return {"ok": False, "state": self.state, "message": "已取消进入游戏"}
 
-            st = self.inspect_state()
+            if first_iter_st is not None:
+                st = first_iter_st
+                first_iter_st = None
+            else:
+                st = self.inspect_state()
             state = st.get("state")
 
             if state == "maintenance":
@@ -1259,11 +1395,34 @@ class WanmeiCloudManager:
                 )
 
             if state == "need_login":
-                raise CloudLoginRequiredError("《异环云游戏》登录态不存在或已过期，请先通过 Web 控制台完成手机号登录")
+                # If need_login appears mid-loop (not from initial hydration wait), re-confirm once
+                if st is not hydrated_st and time.monotonic() < deadline:
+                    time.sleep(min(0.6, max(0.05, float(poll_interval))))
+                    st = self.inspect_state()
+                    state = st.get("state")
+                if state == "need_login":
+                    dom = self._last_dom
+                    auth = self._last_auth
+                    logger.warning(
+                        "Wanmei cloud confirmed need_login: url=%s ready_state=%s wmpoplogin=%s "
+                        "has_show_logon=%s login_before=%s login_after=%s pop_login=%s cookie_keys=%s",
+                        st.get("url"),
+                        dom.get("ready_state"),
+                        dom.get("wmpoplogin_ready"),
+                        dom.get("has_show_logon"),
+                        dom.get("login_before_visible"),
+                        dom.get("login_after_visible"),
+                        dom.get("pop_login_visible"),
+                        auth.get("cookie_keys"),
+                    )
+                    raise CloudLoginRequiredError("《异环云游戏》登录态不存在或已过期，请先通过 Web 控制台完成手机号登录")
 
             _check_and_report_quota(st)
 
             if state == "in_game":
+                if not cookies_persisted:
+                    self._persist_wanmei_session_cookies()
+                    cookies_persisted = True
                 self.save_session_snapshot(account_tag=account_tag)
                 cap.focus_game_surface()
                 return {"ok": True, "state": "in_game", "message": "已成功进入《异环云游戏》"}
@@ -1273,6 +1432,9 @@ class WanmeiCloudManager:
                 continue
 
             if state == "logged_in_lobby":
+                if not cookies_persisted:
+                    self._persist_wanmei_session_cookies()
+                    cookies_persisted = True
                 if time.monotonic() - last_start_click >= 4.0:
                     clicked_dom = cap.evaluate_js(
                         """() => {
@@ -1478,7 +1640,23 @@ class WanmeiCloudManager:
         target_url = str(((self._settings_getter() or {}).get("cloud") or {}).get("url") or DEFAULT_CLOUD_URL)
         on_cloud_page = "yh.wanmei.com" in cur_url.lower()
 
-        inj = cap.inject_storage_session(cookies=cookies, reload=on_cloud_page)
+        # Ensure all Wanmei auth cookies have a future expires so Chromium persists them across restarts
+        persist_exp = time.time() + 30.0 * 86400.0
+        persistent_cookies: list[dict[str, Any]] = []
+        for raw_c in cookies or []:
+            if not isinstance(raw_c, dict):
+                continue
+            item = dict(raw_c)
+            raw_exp = item.get("expires")
+            try:
+                exp_val = float(raw_exp) if raw_exp is not None else -1.0
+            except (TypeError, ValueError):
+                exp_val = -1.0
+            if exp_val <= 0:
+                item["expires"] = persist_exp
+            persistent_cookies.append(item)
+
+        inj = cap.inject_storage_session(cookies=persistent_cookies, reload=on_cloud_page)
         if not inj.get("ok"):
             return self._login_result(
                 False,
@@ -1497,7 +1675,8 @@ class WanmeiCloudManager:
         st = self.login_status()
         while time.monotonic() < deadline:
             st = self.login_status()
-            if st.get("logged_in"):
+            if self._is_settled_logged_in(st, self._last_dom):
+                self._persist_wanmei_session_cookies()
                 self.save_session_snapshot(account_tag=account_tag)
                 self.passport_store.remove(session_id)
                 self._last_login_stage = "logged_in"
@@ -1961,19 +2140,24 @@ class WanmeiCloudManager:
 
         st = self.inspect_state()
         dom = self._probe_wanmei_dom()
+        if isinstance(dom, dict) and dom:
+            with self._lock:
+                self._last_dom = dict(dom)
         cap_info = self._find_captcha_details()
         captcha_box = cap_info["box"] if cap_info else None
         phone_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS)
         auth = cap.get_auth_signals()
 
-        logged_in = st.get("state") in ("logged_in_lobby", "in_queue", "in_game")
         captcha_verified = bool(dom.get("has_sec_code"))
         sms_countdown = int(dom.get("sms_countdown") or 0)
         dialog_visible = bool(dom.get("pop_login_visible") or phone_vis.get("found"))
+        raw_logged_in = st.get("state") in ("logged_in_lobby", "in_queue", "in_game")
+        logged_in = bool(raw_logged_in and not dialog_visible and self._is_settled_logged_in(st, dom))
         prompt_err = str(dom.get("prompt_text") or "").strip()
         err_msg = self._last_login_error or prompt_err
 
         if logged_in:
+            self._persist_wanmei_session_cookies()
             stage = "logged_in"
             message = "当前已处于登录状态"
         elif cap_info:
@@ -1986,6 +2170,9 @@ class WanmeiCloudManager:
                 if sms_countdown > 0
                 else "登录窗口已打开，请输入手机号"
             )
+        elif raw_logged_in:
+            stage = "loading"
+            message = "登录态正在同步中，请稍候"
         else:
             stage = "need_login"
             message = "当前未登录，请拉起登录窗口"
@@ -2589,11 +2776,19 @@ class WanmeiCloudManager:
             err = str(st.get("error_message") or "")
             if err and "已发送" not in err:
                 return {**st, "ok": False, "logged_in": False, "stage": "login_failed", "message": f"登录失败：{err}"}
-            if st.get("logged_in"):
+            if self._is_settled_logged_in(st, self._last_dom):
+                promo = self._persist_wanmei_session_cookies()
                 self.save_session_snapshot(account_tag=account_tag)
                 self._last_login_stage = "logged_in"
                 self._last_login_error = ""
-                return {**st, "ok": True, "logged_in": True, "stage": "logged_in", "message": "《异环云游戏》登录成功，登录态已持久化保存"}
+                return {
+                    **st,
+                    "ok": True,
+                    "logged_in": True,
+                    "stage": "logged_in",
+                    "persisted_cookies": list(promo.get("names") or []),
+                    "message": "《异环云游戏》登录成功，登录态已持久化保存",
+                }
             if time.monotonic() >= deadline:
                 break
             time.sleep(max(0.1, float(poll_interval)))

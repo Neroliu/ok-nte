@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import logging
 import os
 import re
@@ -302,6 +301,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._loopback_origins: set[str] = set()
         self._last_http_error: tuple[int, str, float] | None = None
         self._last_dialog_message: str = ""
+        self._last_navigated_at: float = 0.0
 
         # Win32-compat attributes expected by some ok-script helpers
         self.hwnd = 0
@@ -605,6 +605,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         nav_timeout = int(self.config.get("navigation_timeout", 60)) * 1000
         if self.page.url.rstrip("/") != url.rstrip("/"):
             await self.page.goto(url, timeout=nav_timeout, wait_until="domcontentloaded")
+        self._last_navigated_at = time.monotonic()
 
         if pointer_lock_mode is True:
             try:
@@ -1345,6 +1346,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         async def _act() -> bool:
             await self.page.reload(wait_until="domcontentloaded", timeout=30000)
+            self._last_navigated_at = time.monotonic()
             return True
 
         return bool(self._run_quietly(_act(), timeout=35.0))
@@ -1355,6 +1357,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         async def _act() -> bool:
             await self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            self._last_navigated_at = time.monotonic()
             return True
 
         return bool(self._run_quietly(_act(), timeout=35.0))
@@ -1454,6 +1457,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         empty = {
             "has_token": False,
             "has_sdk_token": False,
+            "has_wanmei_cookie": False,
             "cuid": "",
             "cookie_keys": [],
             "storage_keys": [],
@@ -1468,6 +1472,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 "jwt",
                 "oauth",
                 "showlogon",
+                "logon",
                 "wm_token",
                 "hg_token",
                 "u8_token",
@@ -1502,15 +1507,24 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 "startup_diagnostics",
                 "webp_support",
                 "debug-resize",
+                "jsessionid",
+                "phpsessid",
+                "sessionid",
+                "csrf",
+                "xsrf",
+                "captcha",
             )
 
             def _is_auth_key(key: Any) -> bool:
                 name = str(key).lower()
                 if name == "fp" or any(hint in name for hint in non_auth_hints):
                     return False
+                if name in ("logon", "showlogon"):
+                    return True
                 return any(hint in name for hint in auth_hints)
 
             cookie_keys: list[str] = []
+            has_wanmei_cookie = False
             try:
                 cookies = await self.browser.cookies()
             except Exception as e:
@@ -1520,11 +1534,14 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 try:
                     name = cookie.get("name")
                     value = cookie.get("value")
+                    domain = str(cookie.get("domain") or "").strip().lstrip(".").lower()
                 except Exception:
                     continue
                 if not name or value is None or str(value) == "":
                     continue
                 key = str(name)
+                if key.lower() in ("showlogon", "logon") and (domain == "wanmei.com" or domain.endswith(".wanmei.com")):
+                    has_wanmei_cookie = True
                 if _is_auth_key(key) and key not in cookie_keys:
                     cookie_keys.append(key)
 
@@ -1559,10 +1576,11 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                     if _is_auth_key(key) and key not in storage_keys:
                         storage_keys.append(key)
 
-            has_wm_auth = bool(has_sdk_token or cookie_keys or storage_keys)
+            has_wm_auth = bool(has_sdk_token or has_wanmei_cookie or cookie_keys or storage_keys)
             return {
                 "has_token": bool(has_wm_auth),
                 "has_sdk_token": bool(has_sdk_token),
+                "has_wanmei_cookie": bool(has_wanmei_cookie),
                 "cuid": cuid,
                 "cookie_keys": cookie_keys,
                 "storage_keys": storage_keys,
@@ -1717,20 +1735,157 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         res = self._run_quietly(_act(), timeout=12.0)
         return res if isinstance(res, dict) else dict(empty)
 
+    def promote_session_cookies(
+        self,
+        *,
+        domains: tuple[str, ...] = ("wanmei.com",),
+        ttl_days: int = 30,
+        normalize_sso_names: tuple[str, ...] = ("showlogon", "logon"),
+        settle_seconds: float = 0.15,
+    ) -> dict[str, Any]:
+        """Promote non-persistent session cookies (``expires <= 0``) to persistent cookies.
+
+        Wanmei Passport (``id.wanmei.com/shortMessageLogon``) issues ``showLogon`` / ``logon``
+        without an ``Expires``/``Max-Age`` attribute, so Chromium discards them when the login
+        browser process exits and a fresh task Chromium launches on the same user-data-dir.
+        Re-writing them with an explicit future ``expires`` causes Chromium to persist them in
+        the profile's ``Cookies`` SQLite DB across restarts.
+        """
+        empty = {"ok": False, "promoted": 0, "names": []}
+        if self.browser is None or not self.connected():
+            return empty
+
+        norm_domains = tuple(str(d).strip().lstrip(".").lower() for d in (domains or ()) if str(d).strip())
+        norm_sso = {str(n).strip().lower() for n in (normalize_sso_names or ()) if str(n).strip()}
+        ttl_sec = max(86400.0, float(max(1, int(ttl_days))) * 86400.0)
+        settle = max(0.0, min(2.0, float(settle_seconds)))
+
+        async def _act() -> dict[str, Any]:
+            try:
+                cookies = await self.browser.cookies()
+            except Exception as exc:
+                logger.debug("Reading cookies for session promotion failed: %s", exc)
+                return dict(empty)
+
+            now = time.time()
+            target_exp = now + ttl_sec
+            to_promote: list[dict[str, Any]] = []
+            seen: set[tuple[str, str, str]] = set()
+
+            for c in cookies or []:
+                if not isinstance(c, dict):
+                    continue
+                name = str(c.get("name") or "").strip()
+                value = c.get("value")
+                domain = str(c.get("domain") or "").strip()
+                if not name or value is None or str(value) == "" or not domain:
+                    continue
+                host = domain.lstrip(".").lower()
+                if norm_domains and not any(host == d or host.endswith("." + d) for d in norm_domains):
+                    continue
+
+                raw_exp = c.get("expires")
+                try:
+                    exp_val = float(raw_exp) if raw_exp is not None else -1.0
+                except (TypeError, ValueError):
+                    exp_val = -1.0
+
+                is_session = exp_val <= 0
+                is_host_only_sso = name.lower() in norm_sso and host != "wanmei.com" and host.endswith(".wanmei.com")
+                if not is_session and not is_host_only_sso:
+                    continue
+
+                eff_domain = ".wanmei.com" if (name.lower() in norm_sso and (host == "wanmei.com" or host.endswith(".wanmei.com"))) else domain
+                path = str(c.get("path") or "/") or "/"
+                dedup_key = (name, eff_domain, path)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
+                secure = bool(c.get("secure", False))
+                entry: dict[str, Any] = {
+                    "name": name,
+                    "value": str(value),
+                    "domain": eff_domain,
+                    "path": path,
+                    "expires": exp_val if exp_val > now else target_exp,
+                    "httpOnly": bool(c.get("httpOnly", False)),
+                    "secure": secure,
+                }
+                same_site = c.get("sameSite")
+                if same_site in ("Strict", "Lax", "None"):
+                    if same_site == "None" and not secure:
+                        same_site = "Lax"
+                    entry["sameSite"] = same_site
+                to_promote.append(entry)
+
+            if not to_promote:
+                return {"ok": True, "promoted": 0, "names": []}
+
+            promoted_names: list[str] = []
+            try:
+                await self.browser.add_cookies(to_promote)
+                promoted_names = [c["name"] for c in to_promote]
+            except Exception as batch_err:
+                logger.debug("Batch add_cookies promotion failed (%s); falling back per-cookie", batch_err)
+                for item in to_promote:
+                    try:
+                        await self.browser.add_cookies([item])
+                        promoted_names.append(item["name"])
+                    except Exception as item_err:
+                        logger.debug("Promoting cookie %s failed: %s", item.get("name"), item_err)
+
+            if promoted_names:
+                try:
+                    await self.browser.cookies()
+                except Exception:
+                    pass
+                if settle > 0:
+                    await asyncio.sleep(settle)
+                logger.info(
+                    "Promoted %d Wanmei session cookie(s) to persistent (%dd): %s",
+                    len(promoted_names),
+                    int(ttl_days),
+                    ", ".join(promoted_names),
+                )
+            return {"ok": bool(promoted_names), "promoted": len(promoted_names), "names": promoted_names}
+
+        res = self._run_quietly(_act(), timeout=10.0)
+        return res if isinstance(res, dict) else dict(empty)
+
     def inject_storage_session(
         self,
         local_storage: dict[str, Any] | None = None,
         cookies: list[dict[str, Any]] | None = None,
         *,
         reload: bool = True,
+        persist_session_cookies: bool = False,
+        persist_ttl_days: int = 30,
     ) -> dict[str, Any]:
         """Inject cookies and/or localStorage entries into the cloud game browser context."""
         if not self.connected():
             return {"ok": False, "reloaded": False}
 
+        prepared_cookies: list[dict[str, Any]] = []
+        if cookies:
+            target_exp = time.time() + max(1, int(persist_ttl_days)) * 86400.0
+            for raw_c in cookies:
+                if not isinstance(raw_c, dict):
+                    continue
+                item = dict(raw_c)
+                if persist_session_cookies:
+                    raw_exp = item.get("expires")
+                    try:
+                        exp_val = float(raw_exp) if raw_exp is not None else -1.0
+                    except (TypeError, ValueError):
+                        exp_val = -1.0
+                    if exp_val <= 0:
+                        item["expires"] = target_exp
+                prepared_cookies.append(item)
+
         async def _act() -> dict[str, Any]:
-            if cookies and self.browser is not None:
-                await self.browser.add_cookies(cookies)
+            if prepared_cookies and self.browser is not None:
+                await self.browser.add_cookies(prepared_cookies)
             if local_storage:
                 await self.page.evaluate(
                     """(entries) => {
@@ -1743,6 +1898,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             reloaded = False
             if reload:
                 await self.page.reload(wait_until="domcontentloaded", timeout=30000)
+                self._last_navigated_at = time.monotonic()
                 reloaded = True
             return {"ok": True, "reloaded": reloaded}
 

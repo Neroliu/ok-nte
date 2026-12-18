@@ -251,15 +251,23 @@ class WanmeiPassportClient:
             "uid": self._extract_uid_from_cookies(cookies),
         }
 
-    def export_playwright_cookies(self) -> list[dict[str, Any]]:
+    def export_playwright_cookies(
+        self,
+        *,
+        persist_session_cookies: bool = False,
+        ttl_days: int = 30,
+    ) -> list[dict[str, Any]]:
         """Convert session cookies into Playwright ``BrowserContext.add_cookies`` dicts.
 
         Ensures Wanmei Passport SSO cookies (``showLogon``, ``logon``) use ``.wanmei.com``
         when issued as host-only ``id.wanmei.com`` so ``https://yh.wanmei.com/cloud/``
-        receives them reliably after injection.
+        receives them reliably after injection. When ``persist_session_cookies=True``,
+        non-persistent session cookies (``expires is None`` or ``<= 0``) receive a future
+        ``expires`` timestamp so Chromium keeps them across browser restarts.
         """
         out: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
+        fallback_exp = time.time() + max(1, int(ttl_days)) * 86400.0 if persist_session_cookies else 0.0
         for c in self.session.cookies:
             name = str(c.name)
             domain = (c.domain or "").strip() or ".wanmei.com"
@@ -278,13 +286,17 @@ class WanmeiPassportClient:
                 "secure": bool(c.secure),
                 "httpOnly": bool(getattr(c, "_rest", {}).get("HttpOnly") or getattr(c, "_rest", {}).get("httponly")),
             }
+            exp_set = False
             if c.expires is not None:
                 try:
                     exp = float(c.expires)
                     if exp > 0:
                         entry["expires"] = exp
+                        exp_set = True
                 except (TypeError, ValueError):
                     pass
+            if not exp_set and persist_session_cookies and fallback_exp > 0:
+                entry["expires"] = fallback_exp
             out.append(entry)
         return out
 

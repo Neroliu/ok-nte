@@ -458,10 +458,21 @@ class HeadlessRuntime:
             self._trim_process_memory()
             logger.info("Released in-process OK-NTE runtime to reclaim memory.")
 
+    @staticmethod
+    def _promote_capture_session_cookies(cap: Any) -> None:
+        if cap is None:
+            return
+        try:
+            if cap.connected() and callable(getattr(cap, "promote_session_cookies", None)):
+                cap.promote_session_cookies(domains=("wanmei.com",), ttl_days=30)
+        except Exception as e:
+            logger.debug("Pre-close session cookie promotion skipped: %s", e)
+
     def _stop_login_browser_locked(self) -> None:
         if self._login_browser_capture is not None:
             login_cap = self._login_browser_capture
             self._login_browser_capture = None
+            self._promote_capture_session_cookies(login_cap)
             try:
                 login_cap.close()
             except Exception as e:
@@ -488,6 +499,8 @@ class HeadlessRuntime:
                 if self._browser_capture is not None:
                     task_cap = self._browser_capture
                     self._browser_capture = None
+                    if str(purpose or "all").strip().lower() == "login":
+                        self._promote_capture_session_cookies(task_cap)
                     try:
                         task_cap.close()
                     except Exception as e:

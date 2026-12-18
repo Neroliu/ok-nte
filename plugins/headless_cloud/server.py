@@ -290,8 +290,11 @@ class HeadlessApiService:
                 res = self.runtime.login_cloud.sms_send_code(str(payload.get("phone", "")))
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/sms/verify":
-                tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
-                    "account_tag", "default"
+                login_cap = self.runtime.get_login_capture()
+                tag = (
+                    payload.get("account_tag")
+                    or (getattr(login_cap, "account_tag", None) if login_cap is not None else None)
+                    or (self.runtime.settings_store.get().get("cloud") or {}).get("account_tag", "default")
                 )
                 res = self.runtime.login_cloud.sms_verify_code(
                     str(payload.get("code", "")),
@@ -346,8 +349,11 @@ class HeadlessApiService:
                 res = self.runtime.login_cloud.login_input_code(str(payload.get("code", "")))
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/submit":
-                tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
-                    "account_tag", "default"
+                login_cap = self.runtime.get_login_capture()
+                tag = (
+                    payload.get("account_tag")
+                    or (getattr(login_cap, "account_tag", None) if login_cap is not None else None)
+                    or (self.runtime.settings_store.get().get("cloud") or {}).get("account_tag", "default")
                 )
                 res = self.runtime.login_cloud.login_submit(
                     account_tag=tag,
@@ -372,8 +378,11 @@ class HeadlessApiService:
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/wanmei/submit":
-                tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
-                    "account_tag", "default"
+                login_cap = self.runtime.get_login_capture()
+                tag = (
+                    payload.get("account_tag")
+                    or (getattr(login_cap, "account_tag", None) if login_cap is not None else None)
+                    or (self.runtime.settings_store.get().get("cloud") or {}).get("account_tag", "default")
                 )
                 auto_start = bool(payload.get("auto_start", True))
                 res = self.runtime.login_cloud.wanmei_login_submit(
@@ -405,6 +414,7 @@ class HeadlessApiService:
                     local_storage=payload.get("local_storage"),
                     cookies=payload.get("cookies"),
                     reload=bool(payload.get("reload", True)),
+                    persist_session_cookies=True,
                 )
                 st = self.runtime.login_cloud.login_status()
                 ok = bool(inj.get("ok")) and bool(st.get("logged_in"))
