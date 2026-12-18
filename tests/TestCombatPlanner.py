@@ -10,6 +10,7 @@ from src.char.Akane import Akane
 from src.char.BaseChar import BaseChar
 from src.char.Blackbird import Blackbird
 from src.char.Nanally import Nanally
+from src.char.Nitsa import Nitsa
 from src.char.Sakiri import Sakiri
 from src.char.Support import Support
 from src.combat.BaseCombatTask import BaseCombatTask
@@ -41,6 +42,7 @@ class FakeTask:
     def __init__(self):
         self.chars = []
         self.reaction_target = None
+        self._combat_session = None
 
     def time_elapsed_accounting_for_freeze(self, start, intro_motion_freeze=False):
         return 999
@@ -5738,6 +5740,300 @@ class TestBuiltinPlannerRegistration(_PlannerTestCase):
         self.assertTrue(result.success)
         self.assertEqual(result.slot, ActionSlot.SKILL)
 
+    def _make_blackbird_for_ult_test(self, task, index=0):
+        task.wait_until = Mock(return_value=False)
+        blackbird = Blackbird(task, index)
+        blackbird.skill_available = Mock(return_value=False)
+        blackbird.ultimate_available = Mock(return_value=True)
+        blackbird.is_cycle_full = Mock(return_value=False)
+        blackbird.continues_normal_attack = Mock()
+        blackbird.perform_in_ult = Mock()
+        return blackbird
+
+    def _make_nitsa_for_ult_test(self, task, index=1, *, burst_elapsed=3.0):
+        nitsa = Nitsa(task, index)
+        nitsa._test_skill_charges = 1
+        nitsa.skill_available = lambda: nitsa._test_skill_charges > 0
+        nitsa.ultimate_available = Mock(return_value=False)
+        nitsa.is_cycle_full = Mock(return_value=False)
+        nitsa.continues_normal_attack = Mock()
+        nitsa.sleep = Mock()
+        nitsa.heavy_attack = Mock()
+        timer = SimpleNamespace(
+            expired=Mock(return_value=False),
+            elapsed=Mock(return_value=burst_elapsed),
+        )
+        nitsa.clock = SimpleNamespace(
+            UNSET=clock.UNSET,
+            timer=Mock(return_value=timer),
+        )
+        return nitsa
+
+    def test_blackbird_ends_ult_on_entry_without_reservation(self):
+        task = FakeTask()
+        blackbird = self._make_blackbird_for_ult_test(task, 0)
+        other = FakeChar(1, "other")
+        task.chars = [blackbird, other]
+        blackbird.in_ult = True
+        planner = CombatPlanner(task)
+        planner.reset(task.chars)
+
+        with planner._frame(blackbird, "read"):
+            plan = blackbird.combat_plan()
+        self.assertTrue(any(claim.reason == "in ultimate" for claim in plan.claims))
+
+        def fake_click_ultimate(char, *args, **kwargs):
+            char.last_ultimate_time = clock.TimePoint(1.0)
+            blackbird.ultimate_available.return_value = False
+            return True
+
+        with (
+            patch.object(BaseChar, "click_skill", autospec=True, return_value=False),
+            patch.object(
+                BaseChar, "click_ultimate", autospec=True, side_effect=fake_click_ultimate
+            ) as ult,
+        ):
+            planner.perform_current_char(blackbird)
+
+        self.assertFalse(blackbird.in_ult)
+        self.assertEqual(ult.call_count, 1)
+
+    def test_nitsa_holds_blackbird_in_ult_until_burst_finishes(self):
+        task = FakeTask()
+        blackbird = self._make_blackbird_for_ult_test(task, 0)
+        nitsa = self._make_nitsa_for_ult_test(task, 1, burst_elapsed=3.0)
+        task.chars = [blackbird, nitsa]
+        planner = CombatPlanner(task)
+        planner.reset(task.chars)
+        ult_casts = iter([1.0, 2.0, 3.0, 4.0])
+
+        def fake_click_skill(char, *args, **kwargs):
+            if char is nitsa and nitsa._test_skill_charges > 0:
+                nitsa._test_skill_charges -= 1
+                return True
+            return False
+
+        def fake_click_ultimate(char, *args, **kwargs):
+            char.last_ultimate_time = clock.TimePoint(next(ult_casts))
+            if char is blackbird and blackbird.in_ult:
+                blackbird.ultimate_available.return_value = False
+            return True
+
+        with (
+            patch.object(BaseChar, "click_skill", autospec=True, side_effect=fake_click_skill),
+            patch.object(
+                BaseChar, "click_ultimate", autospec=True, side_effect=fake_click_ultimate
+            ) as ult,
+        ):
+            # Cycle 1: Blackbird enters in_ult; no reservation yet so 1st-stage ult is unrestricted.
+            blackbird.in_ult = False
+            planner.perform_current_char(blackbird)
+            self.assertTrue(blackbird.in_ult)
+            blackbird.perform_in_ult.assert_called_once()
+            self.assertEqual(ult.call_count, 1)
+
+            # Nitsa enters without bursting: publishes reserve on Blackbird.END_ULT_SLOT.
+            nitsa._test_skill_charges = 0
+            planner.perform_current_char(nitsa)
+            self.assertFalse(
+                planner.context_for(nitsa).is_slot_available(blackbird, slot=Blackbird.END_ULT_SLOT)
+            )
+            # Entering again without bursting does not fail or clear the reservation.
+            planner.perform_current_char(nitsa)
+            self.assertFalse(
+                planner.context_for(nitsa).is_slot_available(blackbird, slot=Blackbird.END_ULT_SLOT)
+            )
+
+            # While reserved, Blackbird has no claim and neither skill nor end_ultimate scores.
+            with planner._frame(blackbird, "read"):
+                plan = blackbird.combat_plan()
+            self.assertEqual(plan.claims, [])
+            blackbird.skill_available = Mock(return_value=True)
+            with planner._frame(blackbird, "read"):
+                self.assertIsNone(planner._best_scoring_action_for(blackbird))
+            decision = planner.decide_switch(nitsa)
+            self.assertNotIn("ultimate", decision.reason)
+            self.assertNotIn("skill", decision.reason)
+
+            planner.perform_current_char(blackbird)
+            self.assertTrue(blackbird.in_ult)
+            self.assertEqual(ult.call_count, 1)
+
+            # Nitsa enters and completes burst (timer.elapsed() > 2): releases the reservation.
+            nitsa._test_skill_charges = 1
+            planner.perform_current_char(nitsa)
+            self.assertTrue(
+                planner.context_for(nitsa).is_slot_available(blackbird, slot=Blackbird.END_ULT_SLOT)
+            )
+
+            # Re-entering before Blackbird ends Cycle 1 must not re-lock it.
+            nitsa._test_skill_charges = 0
+            planner.perform_current_char(nitsa)
+            self.assertTrue(
+                planner.context_for(nitsa).is_slot_available(blackbird, slot=Blackbird.END_ULT_SLOT)
+            )
+
+            # Blackbird enters and ends Cycle 1.
+            planner.perform_current_char(blackbird)
+            self.assertFalse(blackbird.in_ult)
+            self.assertEqual(ult.call_count, 2)
+
+            # Cycle 2: Blackbird starts a new ult with a new last_ultimate_time; Nitsa re-reserves.
+            blackbird.ultimate_available.return_value = True
+            planner.perform_current_char(blackbird)
+            self.assertTrue(blackbird.in_ult)
+            planner.perform_current_char(nitsa)
+            self.assertFalse(
+                planner.context_for(nitsa).is_slot_available(blackbird, slot=Blackbird.END_ULT_SLOT)
+            )
+            planner.perform_current_char(blackbird)
+            self.assertTrue(blackbird.in_ult)
+
+    def test_nitsa_death_releases_blackbird_ult_hold(self):
+        task = FakeTask()
+        blackbird = self._make_blackbird_for_ult_test(task, 0)
+        nitsa = self._make_nitsa_for_ult_test(task, 1)
+        task.chars = [blackbird, nitsa]
+        planner = CombatPlanner(task)
+        planner.reset(task.chars)
+
+        blackbird.in_ult = True
+        blackbird.last_ultimate_time = clock.TimePoint(1.0)
+        nitsa._test_skill_charges = 0
+
+        with (
+            patch.object(BaseChar, "click_skill", autospec=True, return_value=False),
+            patch.object(BaseChar, "click_ultimate", autospec=True, return_value=True) as ult,
+        ):
+            planner.perform_current_char(nitsa)
+            self.assertFalse(
+                planner.context_for(nitsa).is_slot_available(blackbird, slot=Blackbird.END_ULT_SLOT)
+            )
+            nitsa.is_dead = True
+            blackbird.ultimate_available.return_value = False
+            planner.perform_current_char(blackbird)
+        self.assertFalse(blackbird.in_ult)
+        self.assertEqual(ult.call_count, 1)
+
+    def test_teammate_route_can_end_blackbird_ult_while_reserved(self):
+        task = FakeTask()
+        blackbird = self._make_blackbird_for_ult_test(task, 0)
+        nitsa = self._make_nitsa_for_ult_test(task, 1)
+        task.chars = [blackbird, nitsa]
+        planner = CombatPlanner(task)
+        planner.reset(task.chars)
+
+        blackbird.in_ult = True
+        blackbird.last_ultimate_time = clock.TimePoint(1.0)
+        self._publish(
+            planner,
+            nitsa,
+            lambda context: context.reserve_actions(
+                [Planner.Reserve.action(blackbird, slot=Blackbird.END_ULT_SLOT)],
+                until=Planner.NEVER_EXPIRES,
+            ),
+        )
+        self._publish(
+            planner,
+            nitsa,
+            lambda context: context.request_route(
+                Planner.Route.optional(blackbird.end_ultimate),
+                reason="end Blackbird in_ult",
+            ),
+        )
+        decision = planner.decide_switch(nitsa)
+        self.assertEqual(decision.target, blackbird)
+
+        def fake_click_ultimate(char, *args, **kwargs):
+            blackbird.ultimate_available.return_value = False
+            return True
+
+        with (
+            patch.object(BaseChar, "click_skill", autospec=True, return_value=False),
+            patch.object(
+                BaseChar, "click_ultimate", autospec=True, side_effect=fake_click_ultimate
+            ) as ult,
+        ):
+            planner.perform_current_char(blackbird)
+        self.assertFalse(blackbird.in_ult)
+        self.assertEqual(ult.call_count, 1)
+
+    def test_custom_string_slot_supports_route_reserve_and_rejects_empty_slot(self):
+        task = FakeTask()
+        custom_slot = "custom_char_slot"
+        target = FakeChar(0, "target")
+        source = FakeChar(1, "source")
+
+        executed_slots = []
+
+        def custom_action(self):
+            executed_slots.append(custom_slot)
+            return ActionResult(slot=custom_slot, success=True)
+
+        target.custom_action = MethodType(custom_action, target)
+
+        def build_target_plan(context):
+            plan = CombatPlan()
+            plan.register(
+                target.custom_action,
+                name="",
+                slot=custom_slot,
+                tags={ActionTag.SKILL_ACTION},
+            )
+            return plan
+
+        target._plan_items = build_target_plan
+        task.chars = [target, source]
+        planner = CombatPlanner(task)
+        planner.reset(task.chars)
+
+        with planner._frame(target, "read"):
+            actions = planner._actions_for(target)
+        # Registered action defaults name to "<char>_<method>", while ActionResult without name formats slot.
+        self.assertEqual(actions[0].slot, custom_slot)
+        self.assertEqual(
+            ActionResult(slot=custom_slot).slot,
+            custom_slot,
+        )
+        from src.combat.planner.types import _Action, _display_result_name
+
+        self.assertEqual(
+            _Action(tags=set(), execute=lambda: True, slot=custom_slot).display_name(),
+            f"<{custom_slot}>",
+        )
+        self.assertEqual(_display_result_name(ActionResult(slot=custom_slot)), f"<{custom_slot}>")
+
+        with self.assertRaises(ValueError):
+            Planner.Reserve.action(target, slot="")
+        with self.assertRaises(ValueError):
+            CombatPlan().register(target.custom_action, slot="")
+
+        self._publish(
+            planner,
+            source,
+            lambda context: context.reserve_actions(
+                [Planner.Reserve.action(target, slot=custom_slot)],
+                until=Planner.NEVER_EXPIRES,
+            ),
+        )
+        self.assertFalse(planner.context_for(source).is_slot_available(target, slot=custom_slot))
+
+        self._publish(
+            planner,
+            source,
+            lambda context: context.request_route(
+                Planner.Route.action(target, slot=custom_slot),
+                reason="run custom slot",
+            ),
+        )
+        decision = planner.decide_switch(source)
+        self.assertEqual(decision.target, target)
+        result = planner.perform_current_char(target)
+        # Strict route runs the reserved custom slot once; post-route ordinary entry is still blocked by Reserve.
+        self.assertEqual(executed_slots, [custom_slot])
+        self.assertFalse(result.success)
+        self.assertEqual(result.slot, custom_slot)
+
 
 class TestSwitchDecisionExecution(_PlannerTestCase):
     def test_ordinary_decision_waits_by_default(self):
@@ -5873,6 +6169,138 @@ class TestSwitchDecisionExecution(_PlannerTestCase):
         self.assertEqual(target.calls, [])
         target.mark_dead.assert_called_once()
         task._set_current_char.assert_not_called()
+
+
+class TestOffFieldClaimEscalation(_PlannerTestCase):
+    def _setup_timed_planner(self, chars, *, combat_start=100.0, now=100.0):
+        task = FakeTask()
+        task.chars = list(chars)
+        task._combat_session = SimpleNamespace(combat_start=clock.TimePoint(combat_start))
+        task._now = clock.TimePoint(now)
+        task.time_elapsed_accounting_for_freeze = lambda start, intro_motion_freeze=False: (
+            10000 if not start or start < 0 else float(task._now - start)
+        )
+        planner = CombatPlanner(task)
+        planner.reset(chars)
+        return task, planner
+
+    def _score_breakdown_for(self, planner, char, current_char):
+        context = planner.context_for(current_char)
+        with planner._frame(current_char, "read"):
+            _, reason, expected, breakdown = planner._score_char(
+                char, context, current_char=(char == current_char)
+            )
+        return reason, expected, breakdown.format()
+
+    def test_off_field_claim_escalates_at_10_20_30_seconds(self):
+        current = FakeChar(0, "current")
+        teammate = FakeChar(1, "teammate")
+        teammate.last_switch_time = clock.TimePoint(100.0)
+        task, planner = self._setup_timed_planner(
+            [current, teammate], combat_start=100.0, now=109.9
+        )
+
+        _, _, breakdown = self._score_breakdown_for(planner, teammate, current)
+        self.assertNotIn("field_claim:", breakdown)
+
+        for elapsed, expected_tag in (
+            (10.0, "field_claim:low=+120"),
+            (20.0, "field_claim:normal=+240"),
+            (30.0, "field_claim:high=+420"),
+        ):
+            with self.subTest(elapsed=elapsed):
+                task._now = clock.TimePoint(100.0 + elapsed)
+                reason, _, breakdown = self._score_breakdown_for(planner, teammate, current)
+                self.assertIn(expected_tag, breakdown)
+                self.assertIn("off-field", reason)
+
+    def test_unset_and_stale_last_switch_time_use_combat_start(self):
+        current = FakeChar(0, "current")
+        unset_char = FakeChar(1, "unset_char")
+        stale_char = FakeChar(2, "stale_char")
+        stale_char.last_switch_time = clock.TimePoint(50.0)  # prior combat
+        stale_char.last_perform = clock.TimePoint(60.0)
+        unset_char.last_perform = clock.TimePoint(70.0)
+        task, planner = self._setup_timed_planner(
+            [current, unset_char, stale_char], combat_start=100.0, now=125.0
+        )
+
+        # Both clamp to combat_start=100.0 (25s); deterministic tie-break boosts only stale_char.
+        _, _, stale_breakdown = self._score_breakdown_for(planner, stale_char, current)
+        _, _, unset_breakdown = self._score_breakdown_for(planner, unset_char, current)
+        self.assertIn("field_claim:normal=+240", stale_breakdown)
+        self.assertNotIn("field_claim:", unset_breakdown)
+
+    def test_only_single_earliest_off_field_teammate_receives_claim(self):
+        current = FakeChar(0, "current")
+        earlier = FakeChar(1, "earlier")
+        later = FakeChar(2, "later")
+        earlier.last_switch_time = clock.TimePoint(105.0)  # 25s off-field
+        later.last_switch_time = clock.TimePoint(115.0)  # 15s off-field
+        _, planner = self._setup_timed_planner(
+            [current, earlier, later], combat_start=100.0, now=130.0
+        )
+
+        _, _, earlier_breakdown = self._score_breakdown_for(planner, earlier, current)
+        _, _, later_breakdown = self._score_breakdown_for(planner, later, current)
+        self.assertIn("field_claim:normal=+240", earlier_breakdown)
+        self.assertNotIn("field_claim:", later_breakdown)
+
+    def test_dead_teammate_and_current_char_do_not_consume_boost(self):
+        current = FakeChar(0, "current")
+        dead = FakeChar(1, "dead")
+        alive = FakeChar(2, "alive")
+        current.last_switch_time = clock.TimePoint(90.0)
+        dead.last_switch_time = clock.TimePoint(100.0)
+        dead.is_dead = True
+        alive.last_switch_time = clock.TimePoint(110.0)  # 20s off-field
+        _, planner = self._setup_timed_planner(
+            [current, dead, alive], combat_start=100.0, now=130.0
+        )
+
+        _, _, current_breakdown = self._score_breakdown_for(planner, current, current)
+        _, _, alive_breakdown = self._score_breakdown_for(planner, alive, current)
+        self.assertNotIn("field_claim:", current_breakdown)
+        self.assertIn("field_claim:normal=+240", alive_breakdown)
+
+    def test_off_field_claim_elevates_low_own_claim_without_overwriting_higher_or_equal(self):
+        current = FakeChar(0, "current")
+        own_entry = ExpectedEntry(slot=ActionSlot.ULTIMATE)
+        teammate = FakeChar(
+            1,
+            "teammate",
+            claims=[FieldClaim.low(reason="char low", expected_entry=own_entry)],
+        )
+        teammate.last_switch_time = clock.TimePoint(100.0)
+        task, planner = self._setup_timed_planner(
+            [current, teammate], combat_start=100.0, now=115.0
+        )
+
+        # At 15s (equal low level), character's own claim and expected_entry are preserved.
+        reason, expected, breakdown = self._score_breakdown_for(planner, teammate, current)
+        self.assertIn("field_claim:low=+120", breakdown)
+        self.assertEqual(reason, "field claim: char low")
+        self.assertEqual(expected, own_entry)
+
+        # At 25s (normal > low), off-field normal replaces low without summing scores.
+        task._now = clock.TimePoint(125.0)
+        reason, _, breakdown = self._score_breakdown_for(planner, teammate, current)
+        self.assertIn("field_claim:normal=+240", breakdown)
+        self.assertNotIn("field_claim:low", breakdown)
+        self.assertIn("off-field", reason)
+
+        # Character's own critical or strict claim remains dominant over off-field high.
+        teammate._claims = [FieldClaim.critical(reason="char critical", expected_entry=own_entry)]
+        task._now = clock.TimePoint(135.0)
+        reason, expected, breakdown = self._score_breakdown_for(planner, teammate, current)
+        self.assertIn("field_claim:critical=+700", breakdown)
+        self.assertEqual(reason, "field claim: char critical")
+        self.assertEqual(expected, own_entry)
+
+        teammate._claims = [FieldClaim.strict(reason="char strict")]
+        decision = planner.decide_switch(current)
+        self.assertTrue(decision.strict)
+        self.assertEqual(decision.reason, "strict field claim: char strict")
 
 
 if __name__ == "__main__":
