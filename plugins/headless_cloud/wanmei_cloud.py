@@ -615,6 +615,7 @@ class WanmeiCloudManager:
         self._last_phone: str = ""
         self._last_dom: dict[str, Any] = {}
         self._last_auth: dict[str, Any] = {}
+        self._ingame_metrics_logged: bool = False
 
     def _capture(self) -> Any:
         return self._capture_getter()
@@ -858,14 +859,27 @@ class WanmeiCloudManager:
                     present: true,
                     tag: String(welinkEl.tagName || '').toLowerCase(),
                     visible: isVis(welinkEl),
+                    left: Math.round(wr.left || 0),
+                    top: Math.round(wr.top || 0),
                     width: Math.round(wr.width || 0),
                     height: Math.round(wr.height || 0),
                     ready_state: typeof welinkEl.readyState === 'number' ? welinkEl.readyState : -1,
-                    video_width: typeof welinkEl.videoWidth === 'number' ? welinkEl.videoWidth : (welinkEl.width || 0),
-                    video_height: typeof welinkEl.videoHeight === 'number' ? welinkEl.videoHeight : (welinkEl.height || 0),
+                    video_width: typeof welinkEl.videoWidth === 'number' && welinkEl.videoWidth > 0 ? welinkEl.videoWidth : (welinkEl.width || 0),
+                    video_height: typeof welinkEl.videoHeight === 'number' && welinkEl.videoHeight > 0 ? welinkEl.videoHeight : (welinkEl.height || 0),
                     has_src_object: !!welinkEl.srcObject,
                 };
             }
+            const scr = window.screen || {};
+            const screenMetrics = {
+                width: Math.round(Number(scr.width || 0)),
+                height: Math.round(Number(scr.height || 0)),
+                avail_width: Math.round(Number(scr.availWidth || 0)),
+                avail_height: Math.round(Number(scr.availHeight || 0)),
+            };
+            const viewportMetrics = {
+                width: Math.round(Number(window.innerWidth || 0)),
+                height: Math.round(Number(window.innerHeight || 0)),
+            };
             const quotaExtra = { extra_text: '' };
             try {
                 const qSnippets = [];
@@ -953,6 +967,8 @@ class WanmeiCloudManager:
                 enter_popup_visible: isVis(enterPop),
                 game_loading_visible: isVis(gameLoading),
                 game_container_visible: isVis(gameContainer),
+                screen: screenMetrics,
+                viewport: viewportMetrics,
                 welink_video: welinkVideo,
                 queue: {
                     visible: queueVisible,
@@ -1044,6 +1060,7 @@ class WanmeiCloudManager:
                 self.queue_info = None
                 self.cloud_quota = default_cloud_quota()
                 self.last_checked_at = time.time()
+                self._ingame_metrics_logged = False
             return self.get_status()
 
         snap = self._collect_page_snapshot()
@@ -1069,6 +1086,7 @@ class WanmeiCloudManager:
         if not has_stream:
             maint = self._match_maintenance_text(text)
             if maint:
+                self._ingame_metrics_logged = False
                 self.check_web_maintenance(confirm=False)
                 return self.get_status()
 
@@ -1076,12 +1094,18 @@ class WanmeiCloudManager:
         if has_stream:
             self._update_cloud_quota(quota_source_text, extra=quota_extra, logged_in=True, in_game=True)
             with self._lock:
+                entered_in_game = self.state != "in_game"
                 self.state = "in_game"
                 self.url = url
                 self.detail = "已进入《异环云游戏》实时画面"
                 self.queue_info = None
                 self.last_checked_at = time.time()
+            if entered_in_game or not self._ingame_metrics_logged:
+                self._log_ingame_display_metrics(cap, dom)
+                self._ingame_metrics_logged = True
             return self.get_status()
+
+        self._ingame_metrics_logged = False
 
         # 3. Queue state
         q_info = _extract_queue_info(text, dom.get("queue"))
@@ -1448,6 +1472,152 @@ class WanmeiCloudManager:
     def _handle_wanmei_popups(self) -> bool:
         return bool(self._handle_wanmei_popups_detail().get("handled"))
 
+    def _log_ingame_display_metrics(
+        self,
+        cap: Any,
+        dom: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Log screen, viewport, and #WelinkGameVideo geometry on entering in_game.
+
+        Emits a WARNING if the video element is significantly letterboxed or pillarboxed
+        relative to the browser viewport (e.g. headless 800x600 screen causing 4:3 pillarbox).
+        """
+        metrics: dict[str, Any] = {}
+        d = dom if isinstance(dom, dict) else {}
+        if isinstance(d.get("screen"), dict) and isinstance(d.get("viewport"), dict):
+            scr = d["screen"]
+            vp = d["viewport"]
+            wv = d.get("welink_video") if isinstance(d.get("welink_video"), dict) else {}
+            metrics = {
+                "screen_width": int(scr.get("width") or 0),
+                "screen_height": int(scr.get("height") or 0),
+                "avail_width": int(scr.get("avail_width") or 0),
+                "avail_height": int(scr.get("avail_height") or 0),
+                "inner_width": int(vp.get("width") or 0),
+                "inner_height": int(vp.get("height") or 0),
+                "video": dict(wv),
+            }
+        elif cap is not None and cap.connected():
+            probe_script = """() => {
+                const scr = window.screen || {};
+                const el =
+                    document.querySelector('#gameVideo #WelinkGameVideo') ||
+                    document.querySelector('#game-video #WelinkGameVideo') ||
+                    document.getElementById('WelinkGameVideo') ||
+                    document.querySelector('#gameVideo video, #gameVideo canvas, #game-video video, #game-video canvas');
+                let video = { present: false };
+                if (el) {
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {};
+                    video = {
+                        present: true,
+                        tag: String(el.tagName || '').toLowerCase(),
+                        left: Math.round(Number(r.left || 0)),
+                        top: Math.round(Number(r.top || 0)),
+                        width: Math.round(Number(r.width || 0)),
+                        height: Math.round(Number(r.height || 0)),
+                        video_width: Math.round(Number(typeof el.videoWidth === 'number' && el.videoWidth > 0 ? el.videoWidth : (el.width || 0))),
+                        video_height: Math.round(Number(typeof el.videoHeight === 'number' && el.videoHeight > 0 ? el.videoHeight : (el.height || 0))),
+                    };
+                }
+                return {
+                    screen_width: Math.round(Number(scr.width || 0)),
+                    screen_height: Math.round(Number(scr.height || 0)),
+                    avail_width: Math.round(Number(scr.availWidth || 0)),
+                    avail_height: Math.round(Number(scr.availHeight || 0)),
+                    inner_width: Math.round(Number(window.innerWidth || 0)),
+                    inner_height: Math.round(Number(window.innerHeight || 0)),
+                    video,
+                };
+            }"""
+            try:
+                res = cap.evaluate_js(probe_script)
+                if isinstance(res, dict):
+                    metrics = res
+            except Exception as exc:
+                logger.debug("Probing in_game display metrics failed: %s", exc)
+
+        if not metrics:
+            return {}
+
+        sw = int(metrics.get("screen_width") or 0)
+        sh = int(metrics.get("screen_height") or 0)
+        aw = int(metrics.get("avail_width") or 0)
+        ah = int(metrics.get("avail_height") or 0)
+        iw = int(metrics.get("inner_width") or 0)
+        ih = int(metrics.get("inner_height") or 0)
+        vid = metrics.get("video") if isinstance(metrics.get("video"), dict) else {}
+        vid_present = bool(vid.get("present"))
+        vx = int(vid.get("left") or 0)
+        vy = int(vid.get("top") or 0)
+        vw = int(vid.get("width") or 0)
+        vh = int(vid.get("height") or 0)
+        ivw = int(vid.get("video_width") or 0)
+        ivh = int(vid.get("video_height") or 0)
+        vtag = str(vid.get("tag") or "unknown")
+
+        if vid_present:
+            logger.info(
+                "Wanmei in_game display metrics: window.screen=%dx%d (avail=%dx%d), "
+                "viewport=%dx%d, #WelinkGameVideo(%s) rect=(%d,%d,%dx%d) intrinsic=%dx%d",
+                sw,
+                sh,
+                aw,
+                ah,
+                iw,
+                ih,
+                vtag,
+                vx,
+                vy,
+                vw,
+                vh,
+                ivw,
+                ivh,
+            )
+            if iw > 0 and ih > 0 and vw > 0 and vh > 0:
+                w_ratio = vw / iw
+                h_ratio = vh / ih
+                reasons: list[str] = []
+                if w_ratio < 0.95:
+                    reasons.append(f"pillarboxed width={vw}/{iw} ({w_ratio:.1%})")
+                if h_ratio < 0.95:
+                    reasons.append(f"letterboxed height={vh}/{ih} ({h_ratio:.1%})")
+                if ivw > 0 and ivh > 0:
+                    vp_ar = iw / ih
+                    vid_ar = ivw / ivh
+                    ar_diff = abs(vid_ar - vp_ar) / vp_ar
+                    if ar_diff > 0.05:
+                        reasons.append(
+                            f"intrinsic aspect mismatch {ivw}x{ivh} ({vid_ar:.3f}) vs viewport {iw}x{ih} ({vp_ar:.3f})"
+                        )
+                if reasons:
+                    logger.warning(
+                        "Wanmei #WelinkGameVideo appears letterboxed/pillarboxed relative to viewport: %s "
+                        "(window.screen=%dx%d, viewport=%dx%d, rect=(%d,%d,%dx%d), intrinsic=%dx%d)",
+                        "; ".join(reasons),
+                        sw,
+                        sh,
+                        iw,
+                        ih,
+                        vx,
+                        vy,
+                        vw,
+                        vh,
+                        ivw,
+                        ivh,
+                    )
+        else:
+            logger.info(
+                "Wanmei in_game display metrics: window.screen=%dx%d (avail=%dx%d), "
+                "viewport=%dx%d, #WelinkGameVideo=not_found",
+                sw,
+                sh,
+                aw,
+                ah,
+                iw,
+                ih,
+            )
+        return metrics
+
     # ── Enter game & queue polling ──
 
     def enter_game(
@@ -1552,6 +1722,9 @@ class WanmeiCloudManager:
             _check_and_report_quota(st)
 
             if state == "in_game":
+                if not self._ingame_metrics_logged:
+                    self._log_ingame_display_metrics(cap, dom)
+                    self._ingame_metrics_logged = True
                 if not cookies_persisted:
                     self._persist_wanmei_session_cookies()
                     cookies_persisted = True

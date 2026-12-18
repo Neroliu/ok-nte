@@ -549,6 +549,49 @@ class HeadlessRuntime:
         self.stop_browser(purpose="task")
         return self.ensure_browser_started(purpose="task")
 
+    def _ensure_logging_handlers(self) -> None:
+        """Re-attach log_buffer and preserve a single stdout StreamHandler for headless_cloud.* logs.
+
+        ``ok.util.logger.config_logger()`` clears ``logging.getLogger().handlers = []`` when ``OK(...)``
+        initializes. Because ``ok`` logger keeps ``propagate=True``, attaching the console handler to
+        the ``headless_cloud`` parent logger (instead of root) keeps ``headless_cloud.*`` output visible
+        in stdout / ``process.log`` across repeated runs without duplicating ``ok`` log lines.
+        """
+        root_logger = logging.getLogger()
+        if self.log_buffer not in root_logger.handlers:
+            root_logger.addHandler(self.log_buffer)
+        ok_log = logging.getLogger("ok")
+        if self.log_buffer not in ok_log.handlers:
+            ok_log.addHandler(self.log_buffer)
+
+        hc_logger = logging.getLogger("headless_cloud")
+        tagged_console = [
+            h for h in hc_logger.handlers if getattr(h, "_headless_cloud_console", False)
+        ]
+        if tagged_console:
+            if sys.stdout is not None and getattr(tagged_console[0], "stream", None) is not sys.stdout:
+                try:
+                    tagged_console[0].setStream(sys.stdout)
+                except Exception:
+                    pass
+            return
+
+        has_root_stream = any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in root_logger.handlers
+        )
+        has_hc_stream = any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in hc_logger.handlers
+        )
+        if not has_hc_stream and not has_root_stream and sys.stdout is not None:
+            console_handler = logging.StreamHandler(sys.stdout)
+            console_handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+            )
+            setattr(console_handler, "_headless_cloud_console", True)
+            hc_logger.addHandler(console_handler)
+
     def ensure_ok_initialized(self) -> Any:
         """Lazily initialize ok-nte's OK engine using a zero-invasion runtime config copy."""
         if self._ok_instance is not None:
@@ -573,13 +616,8 @@ class HeadlessRuntime:
         headless_cfg["config_folder"] = str(self.configs_dir)
         headless_cfg["screenshots_folder"] = str(self.logs_dir / "screenshots")
         ok_inst = OK(headless_cfg)
-        # Re-attach log_buffer because ok.util.logger.config_logger clears root handlers
-        root_logger = logging.getLogger()
-        if self.log_buffer not in root_logger.handlers:
-            root_logger.addHandler(self.log_buffer)
-        ok_log = logging.getLogger("ok")
-        if self.log_buffer not in ok_log.handlers:
-            ok_log.addHandler(self.log_buffer)
+        # Re-attach log_buffer & preserve headless_cloud console handler after config_logger clears root
+        self._ensure_logging_handlers()
         dm = ok_inst.device_manager
         dm.update_browser_device()
         dm.config["preferred"] = "browser"

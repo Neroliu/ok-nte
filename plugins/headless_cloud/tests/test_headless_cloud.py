@@ -2897,5 +2897,370 @@ def test_runtime_services_and_globals_worker_thread_init():
     assert "main thread" in str(restored_errors[0])
 
 
+def test_build_chromium_launch_args_screen_info_flag():
+    from plugins.headless_cloud.headless_browser import build_chromium_launch_args
+
+    headless_args = build_chromium_launch_args(1920, 1080, headless=True)
+    assert "--screen-info={1920x1080}" in headless_args
+    assert "--window-size=1920,1080" in headless_args
+
+    custom_args = build_chromium_launch_args(2560, 1440, headless=True)
+    assert "--screen-info={2560x1440}" in custom_args
+
+    headed_args = build_chromium_launch_args(1920, 1080, headless=False)
+    assert "--screen-info={1920x1080}" not in headed_args
+
+
+def test_live_headless_chromium_cdp_screen_metrics_1920x1080(tmp_path: Path):
+    """Live headless Chromium + CDP Emulation.setDeviceMetricsOverride sets window.screen to 1920x1080."""
+    import socket
+    import subprocess
+    import threading
+    import time
+    import urllib.request
+    import pytest
+    from playwright.sync_api import sync_playwright
+
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    with sync_playwright() as pw:
+        exe = Path(pw.chromium.executable_path)
+    if not exe.is_file():
+        pytest.skip(f"Playwright Chromium not installed at {exe}")
+
+    # Pick an ephemeral free localhost port for shared CDP Chromium (launched WITHOUT --screen-info,
+    # reproducing headless Chromium's default 800x600 screen before CDP Emulation override).
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        cdp_port = int(s.getsockname()[1])
+
+    cdp_profile = tmp_path / "shared_cdp_profile"
+    cdp_profile.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [
+            str(exe),
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            f"--remote-debugging-port={cdp_port}",
+            f"--user-data-dir={cdp_profile}",
+            "--window-size=1920,1080",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    cap = None
+    standalone_cap = None
+    try:
+        cdp_ready = False
+        for _ in range(80):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        cdp_ready = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert cdp_ready, f"Shared headless Chromium did not expose CDP on port {cdp_port}"
+
+        exit_event = threading.Event()
+        cap = HeadlessBrowserCaptureMethod(
+            {
+                "url": "data:text/html,<!doctype html><html><body>screen-test-1</body></html>",
+                "resolution": (1920, 1080),
+                "headless": True,
+                "capture": "screenshot",
+                "cdp_url": f"http://127.0.0.1:{cdp_port}",
+                "audio_capture": False,
+            },
+            exit_event,
+        )
+        cap.start_browser()
+        assert cap.connected() is True
+
+        metrics_js = (
+            "() => ({width: window.screen.width, height: window.screen.height, "
+            "availWidth: window.screen.availWidth, availHeight: window.screen.availHeight, "
+            "innerWidth: window.innerWidth, innerHeight: window.innerHeight})"
+        )
+        m1 = cap.evaluate_js(metrics_js)
+        assert m1 == {
+            "width": 1920,
+            "height": 1080,
+            "availWidth": 1920,
+            "availHeight": 1080,
+            "innerWidth": 1920,
+            "innerHeight": 1080,
+        }
+
+        # Verify screen override persists across subsequent navigation
+        assert cap.goto_url("data:text/html,<!doctype html><html><body>screen-test-2</body></html>") is True
+        m2 = cap.evaluate_js(metrics_js)
+        assert m2["width"] == 1920
+        assert m2["height"] == 1080
+        assert m2["availWidth"] == 1920
+        assert m2["availHeight"] == 1080
+
+        # Also verify standalone headless launch (with --screen-info={1920x1080} + CDP override)
+        standalone_cap = HeadlessBrowserCaptureMethod(
+            {
+                "url": "data:text/html,<!doctype html><html><body>standalone-screen</body></html>",
+                "resolution": (1920, 1080),
+                "headless": True,
+                "capture": "screenshot",
+                "profile_root": str(tmp_path / "standalone_profiles"),
+                "account_tag": "screen_standalone",
+                "executable_path": str(exe),
+                "cdp_url": "",
+                "audio_capture": False,
+            },
+            threading.Event(),
+        )
+        standalone_cap.start_browser()
+        assert standalone_cap.connected() is True
+        m3 = standalone_cap.evaluate_js(metrics_js)
+        assert m3["width"] == 1920
+        assert m3["height"] == 1080
+        assert m3["availWidth"] == 1920
+        assert m3["availHeight"] == 1080
+    finally:
+        if standalone_cap is not None:
+            standalone_cap.close()
+        if cap is not None:
+            cap.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def test_webrtc_frame_handles_concurrent_close_without_attribute_error():
+    """_webrtc_frame() and _install_tap_async() safely return None when self._webrtc becomes None concurrently."""
+    import asyncio
+    import threading
+    import time
+    import types
+
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    class _FakeReceiver:
+        def __init__(self) -> None:
+            self.url = "ws://127.0.0.1:12345/token"
+            self.disconnected = False
+            self.requested = False
+
+        def disconnect(self) -> None:
+            self.disconnected = True
+
+        def request(self) -> None:
+            self.requested = True
+            return None
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.main_frame = types.SimpleNamespace(url="https://yh.wanmei.com/cloud/")
+            self.frames = [self.main_frame]
+
+        def is_closed(self) -> bool:
+            return False
+
+    # Case 1: self._webrtc is set to None concurrently during _install_tap_async (non-ok result)
+    hb = HeadlessBrowserCaptureMethod.__new__(HeadlessBrowserCaptureMethod)
+    hb.exit_event = threading.Event()
+    hb.page = _FakePage()
+    hb._size = (1920, 1080)
+    hb._webrtc = _FakeReceiver()
+    hb._next_tap_check = 0.0
+    hb._tap_offset = (0.0, 0.0)
+
+    def _run_quietly_clears_webrtc_err(coro, timeout=12.0):
+        coro.close()
+        hb._webrtc = None
+        return ("error", None)
+
+    hb._run_quietly = _run_quietly_clears_webrtc_err  # type: ignore[method-assign]
+    assert hb._webrtc_frame() is None
+
+    # Case 2: self._webrtc is set to None concurrently during _install_tap_async (ok result before request())
+    hb._webrtc = _FakeReceiver()
+    hb._next_tap_check = 0.0
+
+    def _run_quietly_clears_webrtc_ok(coro, timeout=12.0):
+        coro.close()
+        hb._webrtc = None
+        return ("ok", (0.0, 0.0))
+
+    hb._run_quietly = _run_quietly_clears_webrtc_ok  # type: ignore[method-assign]
+    assert hb._webrtc_frame() is None
+
+    # Case 3: exit_event set while _webrtc is None (should not instantiate or call request())
+    hb._webrtc = None
+    hb._next_tap_check = time.monotonic() + 60.0
+    hb.exit_event.set()
+    assert hb._webrtc_frame() is None
+
+    # Case 4: _install_tap_async when self._webrtc is None
+    hb.exit_event.clear()
+    hb._webrtc = None
+    assert asyncio.run(hb._install_tap_async()) == ("no-video", None)
+
+
+def test_headless_cloud_logger_preserves_console_handler_across_ok_resets(tmp_path: Path, monkeypatch):
+    """headless_cloud logger keeps a single stdout StreamHandler across repeated OK(...) handler resets."""
+    import io
+    import logging
+    import sys
+    import types
+
+    root_logger = logging.getLogger()
+    ok_logger = logging.getLogger("ok")
+    hc_logger = logging.getLogger("headless_cloud")
+    child_logger = logging.getLogger("headless_cloud.wanmei")
+
+    orig_root_handlers = list(root_logger.handlers)
+    orig_root_level = root_logger.level
+    orig_ok_handlers = list(ok_logger.handlers)
+    orig_hc_handlers = list(hc_logger.handlers)
+    orig_hc_level = hc_logger.level
+
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf)
+
+    try:
+        root_logger.handlers = []
+        hc_logger.handlers = []
+        root_logger.setLevel(logging.INFO)
+        hc_logger.setLevel(logging.NOTSET)
+
+        rt = HeadlessRuntime(
+            settings_path=tmp_path / "headless_cloud.json",
+            configs_dir=tmp_path / "configs",
+            logs_dir=tmp_path / "logs",
+        )
+
+        # Fake OK class that mimics ok.util.logger.config_logger wiping root_logger.handlers = []
+        class _FakeOK:
+            def __init__(self, _cfg: dict[str, Any]) -> None:
+                logging.getLogger().handlers = []
+                self.device_manager = types.SimpleNamespace(
+                    update_browser_device=lambda: None,
+                    config={},
+                    capture_method=None,
+                    interaction=None,
+                    device_dict={"browser": {"connected": False}},
+                )
+
+            def quit(self) -> None:
+                pass
+
+        fake_ok_mod = types.ModuleType("ok")
+        fake_ok_mod.OK = _FakeOK  # type: ignore[attr-defined]
+        fake_ok_mod.og = types.SimpleNamespace()  # type: ignore[attr-defined]
+        fake_src_cfg_mod = types.ModuleType("src.config")
+        fake_src_cfg_mod.config = {"window_title": "NTE", "supported_resolution": {"ratio": "16:9"}}  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "ok", fake_ok_mod)
+        monkeypatch.setitem(sys.modules, "src.config", fake_src_cfg_mod)
+        monkeypatch.setattr(rt, "bootstrap", lambda: {})
+        monkeypatch.setattr("plugins.headless_cloud.runtime.install_non_gui_upstream_patches", lambda: None)
+
+        # Run 1: OK(...) wipes root handlers -> _ensure_logging_handlers restores log_buffer + stdout handler
+        rt.ensure_ok_initialized()
+        hc_stream_handlers_1 = [
+            h for h in hc_logger.handlers if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        ]
+        assert len(hc_stream_handlers_1) == 1
+        assert rt.log_buffer in root_logger.handlers
+
+        child_logger.info("run1-console-marker")
+        assert buf.getvalue().count("run1-console-marker") == 1
+        assert any("run1-console-marker" in e["message"] for e in rt.log_buffer.recent(20))
+
+        # Run 2: shutdown + re-init OK(...) wipes root handlers again -> STILL exactly 1 console handler (no dupes)
+        rt.shutdown_ok()
+        rt.ensure_ok_initialized()
+        hc_stream_handlers_2 = [
+            h for h in hc_logger.handlers if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        ]
+        assert len(hc_stream_handlers_2) == 1
+        assert hc_stream_handlers_2[0] is hc_stream_handlers_1[0]
+
+        child_logger.info("run2-console-marker")
+        assert buf.getvalue().count("run2-console-marker") == 1
+        assert any("run2-console-marker" in e["message"] for e in rt.log_buffer.recent(20))
+    finally:
+        root_logger.handlers = orig_root_handlers
+        root_logger.setLevel(orig_root_level)
+        ok_logger.handlers = orig_ok_handlers
+        hc_logger.handlers = orig_hc_handlers
+        hc_logger.setLevel(orig_hc_level)
+
+
+def test_wanmei_ingame_display_metrics_logging_and_pillarbox_warning(tmp_path: Path, caplog):
+    """WanmeiCloudManager logs display metrics on entering in_game and warns on letterbox/pillarbox."""
+    import logging
+
+    cap = _FakeCapture()
+    cap.has_stream = True
+    cap.dom["screen"] = {"width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1080}
+    cap.dom["viewport"] = {"width": 1920, "height": 1080}
+    cap.dom["welink_video"] = {
+        "present": True,
+        "tag": "video",
+        "visible": True,
+        "left": 0,
+        "top": 0,
+        "width": 1920,
+        "height": 1080,
+        "video_width": 1920,
+        "video_height": 1080,
+    }
+
+    mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=lambda: {"cloud": {"url": DEFAULT_CLOUD_URL}, "maintenance": {"enabled": False}},
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    with caplog.at_level(logging.INFO, logger="headless_cloud.wanmei"):
+        st = mgr.inspect_state()
+    assert st["state"] == "in_game"
+    assert any("window.screen=1920x1080" in r.message and "viewport=1920x1080" in r.message for r in caplog.records)
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+
+    # Reset out of in_game, then re-enter with 800x600 screen causing 1440x1080 pillarboxed video
+    caplog.clear()
+    cap.has_stream = False
+    assert mgr.inspect_state()["state"] == "logged_in_lobby"
+
+    cap.has_stream = True
+    cap.dom["screen"] = {"width": 800, "height": 600, "avail_width": 800, "avail_height": 600}
+    cap.dom["viewport"] = {"width": 1920, "height": 1080}
+    cap.dom["welink_video"] = {
+        "present": True,
+        "tag": "video",
+        "visible": True,
+        "left": 240,
+        "top": 0,
+        "width": 1440,
+        "height": 1080,
+        "video_width": 800,
+        "video_height": 600,
+    }
+    with caplog.at_level(logging.INFO, logger="headless_cloud.wanmei"):
+        res = mgr.enter_game(timeout=5.0, poll_interval=0.05, hydration_timeout=0.1)
+    assert res["ok"] is True
+    assert any("window.screen=800x600" in r.message and "rect=(240,0,1440x1080)" in r.message for r in caplog.records)
+    assert any(
+        r.levelno == logging.WARNING and "letterboxed/pillarboxed" in r.message
+        for r in caplog.records
+    )
+
+
+
 
 

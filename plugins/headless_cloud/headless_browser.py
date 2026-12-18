@@ -188,6 +188,8 @@ def build_chromium_launch_args(
         "--disable-features=CalculateNativeWinOcclusion",
         "--autoplay-policy=no-user-gesture-required",
     ]
+    if headless:
+        args.append(f"--screen-info={{{width}x{height}}}")
     if mute_audio:
         args.append("--mute-audio")
     if plat != "win32":
@@ -660,13 +662,23 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self.page.on("console", _on_console)
         self.page.on("pageerror", _on_pageerror)
 
-        # Open CDP session & enforce exact viewport metrics (important in headless Chromium)
+        # Open CDP session & enforce exact viewport + screen metrics (important in headless Chromium,
+        # which otherwise defaults window.screen to 800x600 when no X11 display exists)
         self._cdp_script_ids = []
         try:
             self._cdp = await self.browser.new_cdp_session(self.page)
             await self._cdp.send(
                 "Emulation.setDeviceMetricsOverride",
-                {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+                {
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                    "screenWidth": width,
+                    "screenHeight": height,
+                    "positionX": 0,
+                    "positionY": 0,
+                },
             )
         except Exception as e:
             logger.debug("CDP Emulation.setDeviceMetricsOverride skipped: %s", e)
@@ -929,12 +941,13 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         with self._audio_lock:
             self._audio_listeners.clear()
             self._audio_binding_page = None
-        if self._webrtc is not None:
+        webrtc = self._webrtc
+        self._webrtc = None
+        if webrtc is not None:
             try:
-                self._webrtc.close()
+                webrtc.close()
             except Exception:
                 pass
-            self._webrtc = None
 
         if self.loop.is_running():
             try:
@@ -1013,12 +1026,20 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         except ImportError:
             return None
 
-        if self._webrtc is None:
-            self._webrtc = WebRtcFrameReceiver()
+        if (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+            return None
+
+        webrtc = self._webrtc
+        if webrtc is None:
+            webrtc = WebRtcFrameReceiver()
+            self._webrtc = webrtc
 
         if time.monotonic() >= self._next_tap_check:
             self._next_tap_check = time.monotonic() + TAP_CHECK_INTERVAL
-            result, offset = self._run_quietly(self._install_tap_async()) or ("error", None)
+            result, offset = self._run_quietly(self._install_tap_async(webrtc)) or ("error", None)
+            webrtc = self._webrtc
+            if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+                return None
             if result != "ok":
                 if result == "ws-failed":
                     logger.warning(
@@ -1026,33 +1047,43 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                         TAP_RETRY_AFTER_FAILURE,
                     )
                     self._next_tap_check = time.monotonic() + TAP_RETRY_AFTER_FAILURE
-                self._webrtc.disconnect()
+                webrtc.disconnect()
                 return None
             self._tap_offset = offset or (0.0, 0.0)
 
-        message = self._webrtc.request()
+        webrtc = self._webrtc
+        if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+            return None
+
+        message = webrtc.request()
         if message is None:
             return None
         status, frame, content_rect, element_rect = parse_message(message)
         if status == STATUS_ENDED:
-            self._webrtc.disconnect()
+            webrtc.disconnect()
             self._next_tap_check = 0.0
         if frame is None:
             return None
         return place_in_viewport(frame, content_rect, element_rect, self._size, self._tap_offset)
 
-    async def _install_tap_async(self):
+    async def _install_tap_async(self, webrtc: Any = None):
         from ok.device.capture_methods.browser_webrtc import TAP_JS
 
         page = self.page
-        if page is None:
+        receiver = webrtc if webrtc is not None else self._webrtc
+        if page is None or receiver is None or (self.exit_event is not None and self.exit_event.is_set()):
+            return "no-video", None
+        ws_url = getattr(receiver, "url", None)
+        if not ws_url:
             return "no-video", None
         frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
         result = "no-video"
         for frame in frames:
+            if self._webrtc is None or (self.exit_event is not None and self.exit_event.is_set()):
+                return "closed", None
             try:
                 await self._allow_loopback_async(frame.url)
-                status = await frame.evaluate(TAP_JS, {"wsUrl": self._webrtc.url})
+                status = await frame.evaluate(TAP_JS, {"wsUrl": ws_url})
                 if status == "ws-failed":
                     result = status
                 if status != "ok":
@@ -1074,13 +1105,19 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         if origin in self._loopback_origins:
             return
         self._loopback_origins.add(origin)
+        browser = self.browser
+        if browser is None:
+            return
         try:
-            await self.browser.grant_permissions(["local-network-access"], origin=origin)
+            await browser.grant_permissions(["local-network-access"], origin=origin)
         except Exception:
             pass
 
     def _screenshot_frame(self):
-        data = self._run_quietly(self.page.screenshot(type="png", timeout=SCREENSHOT_TIMEOUT_MS))
+        page = self.page
+        if page is None or (self.exit_event is not None and self.exit_event.is_set()):
+            return None
+        data = self._run_quietly(page.screenshot(type="png", timeout=SCREENSHOT_TIMEOUT_MS))
         if not data:
             return None
         import cv2
@@ -1130,7 +1167,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         Static lobby background ``<video>`` elements (which lack a live ``MediaStream``
         ``srcObject``) are explicitly ignored.
         """
-        if self._frame_source == "WebRTC video" and self._webrtc is not None and self._webrtc.connected:
+        webrtc = self._webrtc
+        if self._frame_source == "WebRTC video" and webrtc is not None and webrtc.connected:
             return True
         if not self.connected():
             return False
