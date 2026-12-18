@@ -30,6 +30,13 @@ COMBAT_STALL_DIAG_COOLDOWN_SEC = 30.0
 COMBAT_STALL_GAP_RESET_SEC = 3.0
 MAX_COMBAT_STALL_SCREENSHOTS = 5
 
+OPENVINO_HEADLESS_SYNC_TIMEOUT_SEC = 6.0
+OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS = 5
+HEADLESS_TARGET_ROI_TOP = 0.02
+HEADLESS_TARGET_ENEMY_TIMEOUT_SEC = 6.0
+HEADLESS_COMBAT_UNCERTAIN_MIN_SEC = 2.5
+HEADLESS_COMBAT_UNCERTAIN_LATENCY_MULT = 1.8
+
 
 def _has_cloud_red_health_bar(task: Any) -> bool:
     """YUV420-compression-tolerant enemy red health bar detector for headless cloud streams.
@@ -836,15 +843,121 @@ def install_hooks(
             logger.debug("Skipping FindFeature LLM fallback hook: %s", e)
             installed["llm_wait_feature"] = False
 
-    # 7. Combat-entry resilience (cloud YUV420 fallback + OpenVINO locked-target signal)
-    #    and gated stall diagnostics for CombatCheck / BaseCombatTask.
+    # 7a. OpenVINO slow-CPU resilience: extend sync wait timeout (1.5s -> 6.0s) and avoid
+    #     permanently disabling the detector on a single transient CPU/WebRTC spike.
+    try:
+        from src.vision.openvino_detector import YOLO26OpenVINOAsyncDetector
+
+        def _headless_detect_sync(
+            self_det: Any,
+            image: Any,
+            box: Any = None,
+            threshold: float = 0.5,
+            label: Any = None,
+            mask_regions: Any = None,
+        ) -> Any:
+            if not self_det._openvino_available:
+                return False
+            done_event = threading.Event()
+            result_holder: dict[str, Any] = {"results": None}
+            _, submitted = self_det._detect(
+                image,
+                box=box,
+                threshold=threshold,
+                label=label,
+                force=True,
+                mask_regions=mask_regions,
+                done_event=done_event,
+                result_holder=result_holder,
+            )
+            if not submitted:
+                return None
+
+            timeout_sec = float(getattr(self_det, "_SYNC_WAIT_TIMEOUT", OPENVINO_HEADLESS_SYNC_TIMEOUT_SEC))
+            if done_event.wait(timeout=timeout_sec):
+                self_det._headless_sync_timeout_streak = 0
+                return result_holder["results"]
+
+            with self_det._state_lock:
+                # Re-check inside lock in case callback completed right as wait() expired.
+                if done_event.is_set() and result_holder["results"] is not None:
+                    self_det._headless_sync_timeout_streak = 0
+                    return result_holder["results"]
+
+                active_jobs = sum(self_det._active_request_jobs.values())
+                retired_count = self_det._get_active_retired_count()
+                request_active = self_det._request_has_active_jobs(self_det.infer_request)
+                streak = int(getattr(self_det, "_headless_sync_timeout_streak", 0)) + 1
+                self_det._headless_sync_timeout_streak = streak
+
+                self_det.job_id += 1
+                self_det._force_next_submit = False
+                if request_active:
+                    self_det._retire_request(self_det.infer_request, cancel=True)
+                    if streak < OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS:
+                        self_det.infer_request = self_det._create_infer_request()
+                self_det._cleanup_retired_infer_requests()
+
+                if streak < OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS:
+                    logger.warning(
+                        "OpenVINO detector %s sync inference timeout (%d/%d, timeout=%.1fs, "
+                        "request_active=%s, retired_requests=%d, active_jobs=%d); keeping detector enabled",
+                        getattr(self_det, "model_name", "unknown"),
+                        streak,
+                        OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS,
+                        timeout_sec,
+                        request_active,
+                        retired_count,
+                        active_jobs,
+                    )
+                    return None
+
+                message = (
+                    f"OpenVINO detector {getattr(self_det, 'model_name', 'unknown')} disabled after "
+                    f"{streak} consecutive sync timeouts ({timeout_sec:.1f}s)"
+                )
+                logger.error(
+                    "%s, request_active=%s, retired_requests=%d, active_jobs=%d",
+                    message,
+                    request_active,
+                    retired_count,
+                    active_jobs,
+                )
+                self_det._openvino_available = False
+                self_det._openvino_unavailable_reason = message
+                return False
+
+        _patch(YOLO26OpenVINOAsyncDetector, "_SYNC_WAIT_TIMEOUT", OPENVINO_HEADLESS_SYNC_TIMEOUT_SEC)
+        _patch(YOLO26OpenVINOAsyncDetector, "detect_sync", _headless_detect_sync)
+        installed["nte_openvino_slow_cpu_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping OpenVINO slow-CPU hook: %s", e)
+        installed["nte_openvino_slow_cpu_guard"] = False
+
+    # 7b. Combat-entry & active-combat resilience (cloud YUV420 fallback, expanded top ROI,
+    #     slow-CPU target_enemy timeout + walk-key safety, active-combat uncertain window)
+    #     and gated stall diagnostics for CombatCheck / BaseCombatTask.
     try:
         from src.combat.BaseCombatTask import BaseCombatTask
-        from src.combat.CombatCheck import CombatCheck
+        from src.combat.CombatCheck import CombatCheck, CombatDetectPhase
 
         orig_try_enter_combat = _ORIGINALS.get((CombatCheck, "_try_enter_combat"), CombatCheck._try_enter_combat)
+        orig_find_target = _ORIGINALS.get((CombatCheck, "find_target"), CombatCheck.find_target)
+        orig_target_enemy = _ORIGINALS.get((CombatCheck, "target_enemy"), CombatCheck.target_enemy)
+        orig_update_combat_detect_state = _ORIGINALS.get(
+            (CombatCheck, "_update_combat_detect_state"),
+            CombatCheck._update_combat_detect_state,
+        )
         orig_walk_until_combat = _ORIGINALS.get((BaseCombatTask, "walk_until_combat"), BaseCombatTask.walk_until_combat)
         diag_logs_dir = logs_dir
+
+        def _is_passive_autocombat_task(self_task: Any) -> bool:
+            try:
+                from src.tasks.trigger.AutoCombatTask import AutoCombatTask
+
+                return isinstance(self_task, AutoCombatTask)
+            except Exception:
+                return False
 
         def _maybe_log_combat_stall(self_task: Any, cap: Any, reason: str, *, force_after_walk: bool = False) -> None:
             now = time.monotonic()
@@ -866,6 +979,176 @@ def install_hooks(
             self_task._headless_combat_last_diag_at = now
             _emit_combat_stall_diagnostic(self_task, cap, reason=reason, logs_dir=diag_logs_dir)
 
+        def _headless_find_target(
+            self_task: Any,
+            sync: bool = False,
+            frame: Any = None,
+            force: bool = False,
+        ) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_find_target(self_task, sync=sync, frame=frame, force=force)
+
+            if frame is None:
+                frame = self_task.frame
+            box = self_task.box_of_screen(0.0840, HEADLESS_TARGET_ROI_TOP, 0.9030, 0.8694)
+            result = self_task.openvino_detect(
+                frame=frame,
+                sync=sync,
+                box=box,
+                threshold=0.65,
+                force=force,
+                mask_regions=self_task._TARGET_MASK_REGIONS,
+                model=self_task._TARGET_MODEL,
+                label="target",
+            )
+            if not result:
+                return result
+
+            max_conf = max(result, key=lambda x: x.confidence)
+            if max_conf.confidence > 0.8:
+                return max_conf
+
+            detect_frame = self_task.get_last_openvino_image(self_task._TARGET_MODEL)
+            if detect_frame is None:
+                return result
+
+            import cv2
+            from ok import Box
+            from src.utils import image_utils as iu
+
+            target = False
+            for det_box in result:
+                if not isinstance(det_box, Box):
+                    continue
+                cropped = det_box.crop_frame(detect_frame)
+                mask = iu.binarize_bgr_by_adaptive_brightness(cropped, offset=20, to_bgr=False)
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not contours:
+                    continue
+                cnt = max(contours, key=cv2.contourArea)
+                area = cv2.contourArea(cnt)
+                if area < 10:
+                    continue
+                _, _, w, h = cv2.boundingRect(cnt)
+                aspect_ratio = w / float(max(h, 1))
+                extent = area / float(max(w * h, 1))
+                if 0.75 < aspect_ratio < 1.33 and 0.35 < extent < 0.65:
+                    target = True
+                    break
+
+            if not target:
+                self_task.log_info("find_target is false cause contour analysis failed")
+            return target
+
+        def _headless_target_enemy(
+            self_task: Any,
+            wait: bool = True,
+            lv: bool = True,
+            turn: bool = False,
+        ) -> Any:
+            cap = _get_active_capture()
+            if not wait or cap is None or not cap.connected():
+                return orig_target_enemy(self_task, wait=wait, lv=lv, turn=turn)
+
+            orig_timeout = getattr(self_task, "target_enemy_time_out", 2)
+            walk_dir = getattr(self_task, "_headless_walk_direction", None)
+            paused_walk = False
+            if walk_dir:
+                try:
+                    self_task.send_key_up(walk_dir)
+                    paused_walk = True
+                except Exception:
+                    paused_walk = False
+
+            ret = None
+            raised = False
+            try:
+                self_task.target_enemy_time_out = max(float(orig_timeout), HEADLESS_TARGET_ENEMY_TIMEOUT_SEC)
+                ret = orig_target_enemy(self_task, wait=wait, lv=lv, turn=turn)
+
+                if not ret and not _is_passive_autocombat_task(self_task):
+                    target_model = getattr(self_task, "_TARGET_MODEL", "target")
+                    try:
+                        ov_avail = bool(self_task.openvino_available(target_model))
+                    except Exception:
+                        ov_avail = False
+                    if not ov_avail:
+                        try:
+                            if self_task.is_in_team() and (
+                                self_task.has_health_bar() or _has_cloud_red_health_bar(self_task)
+                            ):
+                                logger.info(
+                                    "Headless target_enemy fallback confirmed via visible enemy health bar "
+                                    "(task=%s, openvino_available=False)",
+                                    type(self_task).__name__,
+                                )
+                                ret = True
+                        except Exception as fb_err:
+                            logger.debug("Headless target_enemy health-bar fallback skipped: %s", fb_err)
+                return ret
+            except BaseException:
+                raised = True
+                raise
+            finally:
+                self_task.target_enemy_time_out = orig_timeout
+                if (
+                    not raised
+                    and paused_walk
+                    and not ret
+                    and getattr(self_task, "_headless_walk_direction", None) == walk_dir
+                ):
+                    try:
+                        self_task.send_key_down(walk_dir)
+                    except Exception:
+                        pass
+
+        def _headless_update_combat_detect_state(self_task: Any, combat_detect: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_update_combat_detect_state(self_task, combat_detect)
+
+            state = getattr(self_task, "combat_detect_state", None)
+            policy = getattr(self_task, "combat_detect_policy", None)
+            was_uncertain = state is not None and state.uncertain_until is not None
+            target_model = getattr(self_task, "_TARGET_MODEL", "target")
+
+            latency = 0.0
+            try:
+                from ok import og
+
+                app = getattr(og, "my_app", None)
+                detector = (
+                    app.get_openvino_detector(target_model, wait=False)
+                    if app is not None and callable(getattr(app, "get_openvino_detector", None))
+                    else None
+                )
+                latency = float(getattr(detector, "latency", 0.0) or 0.0)
+            except Exception:
+                latency = 0.0
+
+            min_uncertain = max(
+                HEADLESS_COMBAT_UNCERTAIN_MIN_SEC,
+                latency * HEADLESS_COMBAT_UNCERTAIN_LATENCY_MULT,
+            )
+            orig_uncertain = getattr(policy, "uncertain_seconds", None) if policy is not None else None
+            try:
+                if policy is not None and orig_uncertain is not None:
+                    policy.uncertain_seconds = max(float(orig_uncertain), min_uncertain)
+                phase = orig_update_combat_detect_state(self_task, combat_detect)
+            finally:
+                if policy is not None and orig_uncertain is not None:
+                    policy.uncertain_seconds = orig_uncertain
+
+            if not was_uncertain and phase is CombatDetectPhase.UNCERTAIN:
+                try:
+                    clear_fn = getattr(self_task, "openvino_clear_cache", None)
+                    if callable(clear_fn):
+                        clear_fn(target_model)
+                except Exception as clear_err:
+                    logger.debug("Skipping openvino_clear_cache on UNCERTAIN transition: %s", clear_err)
+            return phase
+
         def _headless_try_enter_combat(self_task: Any) -> Any:
             result = orig_try_enter_combat(self_task)
             if result:
@@ -878,12 +1161,7 @@ def install_hooks(
                 return result
 
             if result is None:
-                try:
-                    from src.tasks.trigger.AutoCombatTask import AutoCombatTask
-
-                    is_passive_trigger = isinstance(self_task, AutoCombatTask)
-                except Exception:
-                    is_passive_trigger = False
+                is_passive_trigger = _is_passive_autocombat_task(self_task)
 
                 if not is_passive_trigger:
                     fallback_source = ""
@@ -926,7 +1204,13 @@ def install_hooks(
             return result
 
         def _headless_walk_until_combat(self_task: Any, *args: Any, **kwargs: Any) -> Any:
-            ret = orig_walk_until_combat(self_task, *args, **kwargs)
+            direction = args[0] if args else kwargs.get("direction", "w")
+            self_task._headless_walk_direction = direction
+            try:
+                ret = orig_walk_until_combat(self_task, *args, **kwargs)
+            finally:
+                self_task._headless_walk_direction = None
+
             if not ret:
                 cap = _get_active_capture()
                 if cap is not None and cap.connected():
@@ -941,6 +1225,9 @@ def install_hooks(
                 self_task._headless_combat_last_fail_at = 0.0
             return ret
 
+        _patch(CombatCheck, "find_target", _headless_find_target)
+        _patch(CombatCheck, "target_enemy", _headless_target_enemy)
+        _patch(CombatCheck, "_update_combat_detect_state", _headless_update_combat_detect_state)
         _patch(CombatCheck, "_try_enter_combat", _headless_try_enter_combat)
         _patch(BaseCombatTask, "walk_until_combat", _headless_walk_until_combat)
         installed["nte_combat_cloud_guard"] = True

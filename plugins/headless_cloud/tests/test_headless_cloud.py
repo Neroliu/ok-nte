@@ -4046,6 +4046,361 @@ def test_combat_entry_cloud_fallback_and_stall_diagnostic_gating(tmp_path: Path,
         hooks.uninstall_hooks()
 
 
+def test_openvino_slow_cpu_resilience_and_combat_hooks_with_clean_uninstall():
+    """Verify OpenVINO slow-CPU timeout streak guard, expanded find_target top ROI,
+    target_enemy timeout/walk-key safety, active-combat uncertain window + cache clear,
+    and full restoration by uninstall_hooks().
+    """
+    import threading
+    import types
+    import numpy as np
+
+    from ok import Box, og
+    from plugins.headless_cloud import hooks
+    from plugins.headless_cloud.win32_compat import install_win32_compat
+
+    install_win32_compat()
+    from src.combat.BaseCombatTask import BaseCombatTask
+    from src.combat.CombatCheck import (
+        CombatCheck,
+        CombatDetectPhase,
+        CombatDetectPolicy,
+        CombatDetectResult,
+        CombatDetectState,
+    )
+    from src.tasks.trigger.AutoCombatTask import AutoCombatTask
+    from src.vision.openvino_detector import YOLO26OpenVINOAsyncDetector
+
+    orig_ov_timeout = YOLO26OpenVINOAsyncDetector._SYNC_WAIT_TIMEOUT
+    orig_ov_detect_sync = YOLO26OpenVINOAsyncDetector.detect_sync
+    orig_find_target = CombatCheck.find_target
+    orig_target_enemy = CombatCheck.target_enemy
+    orig_update_state = CombatCheck._update_combat_detect_state
+    orig_try_enter = CombatCheck._try_enter_combat
+    orig_walk_until = BaseCombatTask.walk_until_combat
+
+    class FakeCapture:
+        def __init__(self, is_connected: bool = True) -> None:
+            self._connected = is_connected
+
+        def connected(self) -> bool:
+            return self._connected
+
+    fake_cap = FakeCapture(True)
+    hooks.uninstall_hooks()
+    try:
+        installed = hooks.install_hooks(capture_getter=lambda: fake_cap)
+        assert installed.get("nte_openvino_slow_cpu_guard") is True
+        assert installed.get("nte_combat_cloud_guard") is True
+        assert YOLO26OpenVINOAsyncDetector._SYNC_WAIT_TIMEOUT == hooks.OPENVINO_HEADLESS_SYNC_TIMEOUT_SEC
+
+        # --- 1. OpenVINO detect_sync transient timeout resilience + safe request rotation ---
+        class FakeInferReq:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.cancelled = False
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        det = object.__new__(YOLO26OpenVINOAsyncDetector)
+        det.model_name = "target"
+        det._openvino_available = True
+        det._openvino_unavailable_reason = None
+        det._state_lock = threading.RLock()
+        det._retired_infer_requests = []
+        det._active_request_jobs = {}
+        det._active_requests = {}
+        det.job_id = 0
+        det._force_next_submit = False
+        det._SYNC_WAIT_TIMEOUT = 0.01  # fast timeout for unit test
+        req_counter = [0]
+
+        def _make_req():
+            req_counter[0] += 1
+            return FakeInferReq(req_counter[0])
+
+        det._create_infer_request = _make_req  # type: ignore[method-assign]
+        det.infer_request = _make_req()
+
+        behavior = {"complete": False, "results": [Box(872, 66, 19, 20, confidence=0.88, name="target")]}
+
+        def _fake_detect(
+            image,
+            box=None,
+            threshold=0.5,
+            label=None,
+            force=False,
+            mask_regions=None,
+            done_event=None,
+            result_holder=None,
+        ):
+            req_id = det._mark_request_job_started(det.infer_request)
+            if behavior["complete"]:
+                if result_holder is not None:
+                    result_holder["results"] = behavior["results"]
+                det._mark_request_job_finished(req_id)
+                if done_event is not None:
+                    done_event.set()
+            return None, True
+
+        det._detect = _fake_detect  # type: ignore[method-assign]
+
+        dummy_img = np.zeros((100, 100, 3), dtype=np.uint8)
+        # 4 transient timeouts -> returns None, rotates infer_request safely, keeps available=True
+        for i in range(1, hooks.OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS):
+            prev_req = det.infer_request
+            out = YOLO26OpenVINOAsyncDetector.detect_sync(det, dummy_img)
+            assert out is None
+            assert det._openvino_available is True
+            assert det._headless_sync_timeout_streak == i
+            assert prev_req.cancelled is True
+            assert det.infer_request is not prev_req
+
+        # One successful frame resets the timeout streak
+        behavior["complete"] = True
+        res = YOLO26OpenVINOAsyncDetector.detect_sync(det, dummy_img)
+        assert isinstance(res, list) and len(res) == 1
+        assert det._headless_sync_timeout_streak == 0
+        assert det._openvino_available is True
+
+        # Reaching MAX_CONSECUTIVE_SYNC_TIMEOUTS disables detector and returns False
+        behavior["complete"] = False
+        for i in range(1, hooks.OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS):
+            assert YOLO26OpenVINOAsyncDetector.detect_sync(det, dummy_img) is None
+            assert det._openvino_available is True
+        assert YOLO26OpenVINOAsyncDetector.detect_sync(det, dummy_img) is False
+        assert det._openvino_available is False
+
+        # --- 2. CombatCheck.find_target extends top ROI y1 to 0.02 while preserving mask_regions ---
+        captured_boxes: list[Box] = []
+
+        class FakeTargetTask:
+            _TARGET_MODEL = "target"
+            _TARGET_MASK_REGIONS = CombatCheck._TARGET_MASK_REGIONS
+
+            def __init__(self) -> None:
+                self.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+                self.width = 1920
+                self.height = 1080
+
+            def box_of_screen(self, x1, y1, x2, y2, name=None):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height), name=name)
+
+            def openvino_detect(self, *, frame, sync, box, threshold, force, mask_regions, model, label):
+                captured_boxes.append(box)
+                assert mask_regions == self._TARGET_MASK_REGIONS
+                assert model == "target" and label == "target"
+                return [Box(872, 66, 19, 20, confidence=0.833, name="target")]
+
+            def get_last_openvino_image(self, model):
+                return self.frame
+
+            def log_info(self, _msg):
+                pass
+
+        ft_task = FakeTargetTask()
+        found = CombatCheck.find_target(ft_task, sync=True)
+        assert isinstance(found, Box) and found.y == 66 and found.confidence == 0.833
+        assert len(captured_boxes) == 1
+        assert captured_boxes[0].y == int(hooks.HEADLESS_TARGET_ROI_TOP * 1080)
+
+        # --- 3. CombatCheck.target_enemy timeout boost, walk-key pause/resume, and health-bar fallback ---
+        class FakeClock:
+            def __init__(self) -> None:
+                self.t = 0.0
+
+            def now(self) -> float:
+                return self.t
+
+            def timer(self, timeout: float):
+                start = self.t
+                clock_ref = self
+
+                class _Timer:
+                    def expired(self_t) -> bool:
+                        return (clock_ref.t - start) >= timeout
+
+                return _Timer()
+
+        class FakeCombatWalkTask(BaseCombatTask):
+            _TARGET_MODEL = "target"
+
+            def __init__(self, *, detect_on_call: int, ov_avail: bool = True, frame: np.ndarray | None = None):
+                self.clock = FakeClock()
+                self.target_enemy_time_out = 2
+                self._detect_on_call = detect_on_call
+                self._detect_calls = 0
+                self._ov_avail = ov_avail
+                self._frame = frame if frame is not None else np.zeros((1080, 1920, 3), dtype=np.uint8)
+                self.events: list[tuple] = []
+                self.observed_timeouts: list[float] = []
+
+            @property
+            def frame(self):
+                return self._frame
+
+            @property
+            def width(self):
+                return self._frame.shape[1]
+
+            @property
+            def height(self):
+                return self._frame.shape[0]
+
+            def width_of_screen(self, ratio):
+                return int(self.width * ratio)
+
+            def height_of_screen(self, ratio):
+                return int(self.height * ratio)
+
+            def box_of_screen(self, x1, y1, x2, y2, name=None):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height), name=name)
+
+            def draw_boxes(self, *a, **kw):
+                pass
+
+            def is_in_team(self, frame=None):
+                return True
+
+            def is_boss(self):
+                return False
+
+            def openvino_available(self, model="target"):
+                return self._ov_avail
+
+            def has_health_bar(self):
+                return False
+
+            def combat_detect(self, lv=True, **kw):
+                self._detect_calls += 1
+                self.observed_timeouts.append(self.target_enemy_time_out)
+                # Simulate slow 1.5s inference on NAS CPU
+                self.clock.t += 1.5
+                return self._detect_calls >= self._detect_on_call
+
+            def wait_until(self, cond, time_out=0, **kw):
+                return cond()
+
+            def middle_click(self, after_sleep=0):
+                self.events.append(("middle_click",))
+
+            def send_key(self, key, **kw):
+                self.events.append(("key", key))
+
+            def send_key_down(self, key):
+                self.events.append(("down", key))
+
+            def send_key_up(self, key):
+                self.events.append(("up", key))
+
+            def sleep(self, sec):
+                self.clock.t += sec
+
+            def next_frame(self):
+                self.clock.t += 0.05
+
+            def in_combat(self):
+                return CombatCheck.target_enemy(self, wait=True, lv=False)
+
+        # 3a. Outside walk_until_combat: succeeds on 2nd 1.5s sync call (>2s original timeout!) and NEVER touches "w"
+        t_out = FakeCombatWalkTask(detect_on_call=2)
+        assert CombatCheck.target_enemy(t_out, wait=True, lv=False) is True
+        assert t_out.target_enemy_time_out == 2  # restored
+        assert t_out.observed_timeouts[0] >= hooks.HEADLESS_TARGET_ENEMY_TIMEOUT_SEC
+        assert ("up", "w") not in t_out.events and ("down", "w") not in t_out.events
+
+        # 3b. Inside walk_until_combat when target_enemy succeeds: pauses "w" and does NOT re-press "w"
+        t_walk_ok = FakeCombatWalkTask(detect_on_call=2)
+        assert BaseCombatTask.walk_until_combat(t_walk_ok, direction="w", time_out=10) is True
+        assert t_walk_ok._headless_walk_direction is None
+        down_indices = [i for i, e in enumerate(t_walk_ok.events) if e == ("down", "w")]
+        up_indices = [i for i, e in enumerate(t_walk_ok.events) if e == ("up", "w")]
+        mc_indices = [i for i, e in enumerate(t_walk_ok.events) if e == ("middle_click",)]
+        assert len(down_indices) == 1  # only initial walk_until_combat press, NOT re-pressed after success
+        assert up_indices[0] < mc_indices[-1]  # paused before target_enemy's middle_click
+
+        # 3c. Inside walk_until_combat when target_enemy fails: pauses "w" then re-presses "w"
+        t_walk_fail = FakeCombatWalkTask(detect_on_call=999)
+        t_walk_fail._headless_walk_direction = "w"
+        assert not CombatCheck.target_enemy(t_walk_fail, wait=True, lv=False)
+        assert t_walk_fail.events[0] == ("up", "w")
+        assert t_walk_fail.events[-1] == ("down", "w")
+
+        # 3d. Health-bar fallback in target_enemy when OpenVINO unavailable (non-passive only)
+        hp_frame = np.full((1080, 1920, 3), (35, 30, 45), dtype=np.uint8)
+        hp_frame[400:403, 900:990] = (45, 40, 200)
+        t_fb = FakeCombatWalkTask(detect_on_call=999, ov_avail=False, frame=hp_frame)
+        assert CombatCheck.target_enemy(t_fb, wait=True, lv=True) is True
+
+        class FakePassiveWalkTask(FakeCombatWalkTask, AutoCombatTask):
+            pass
+
+        t_passive = FakePassiveWalkTask(detect_on_call=999, ov_avail=False, frame=hp_frame)
+        assert not CombatCheck.target_enemy(t_passive, wait=True, lv=True)
+
+        # --- 4. Active-combat uncertain_seconds scaling + openvino_clear_cache on UNCERTAIN ---
+        class FakeActiveTask:
+            _TARGET_MODEL = "target"
+
+            def __init__(self) -> None:
+                self.clock = FakeClock()
+                self.clock.t = 100.0
+                self.combat_detect_policy = CombatDetectPolicy(miss_required=1, uncertain_seconds=0.5)
+                self.combat_detect_state = CombatDetectState()
+                self.middle_clicks = 0
+                self.clear_cache_calls: list[str] = []
+
+            def log_info(self, _msg):
+                pass
+
+            def middle_click(self):
+                self.middle_clicks += 1
+
+            def openvino_clear_cache(self, model):
+                self.clear_cache_calls.append(model)
+
+        prev_my_app = getattr(og, "my_app", None)
+        fake_ov_det = types.SimpleNamespace(latency=2.0)
+        og.my_app = types.SimpleNamespace(get_openvino_detector=lambda m, wait=False: fake_ov_det)
+        try:
+            active_task = FakeActiveTask()
+            miss = CombatDetectResult(False, "miss")
+            phase1 = CombatCheck._update_combat_detect_state(active_task, miss)
+            assert phase1 is CombatDetectPhase.UNCERTAIN
+            # Policy restored, uncertain_until used dynamic max(2.5, 2.0 * 1.8) = 3.6s
+            assert active_task.combat_detect_policy.uncertain_seconds == 0.5
+            assert active_task.combat_detect_state.uncertain_until is not None
+            assert active_task.combat_detect_state.uncertain_until >= 100.0 + 3.59
+            assert active_task.clear_cache_calls == ["target"]
+            assert active_task.middle_clicks == 1
+
+            # Subsequent poll while still uncertain must NOT re-clear cache or prematurely verify
+            active_task.clock.t = 102.0
+            phase2 = CombatCheck._update_combat_detect_state(active_task, miss)
+            assert phase2 is CombatDetectPhase.UNCERTAIN
+            assert active_task.clear_cache_calls == ["target"]
+
+            # After dynamic window expires, escalates to VERIFY_TARGET
+            active_task.clock.t = 104.0
+            phase3 = CombatCheck._update_combat_detect_state(active_task, miss)
+            assert phase3 is CombatDetectPhase.VERIFY_TARGET
+        finally:
+            og.my_app = prev_my_app
+    finally:
+        hooks.uninstall_hooks()
+
+    # Verify clean restoration of every patched attribute
+    assert YOLO26OpenVINOAsyncDetector._SYNC_WAIT_TIMEOUT == orig_ov_timeout
+    assert YOLO26OpenVINOAsyncDetector.detect_sync is orig_ov_detect_sync
+    assert CombatCheck.find_target is orig_find_target
+    assert CombatCheck.target_enemy is orig_target_enemy
+    assert CombatCheck._update_combat_detect_state is orig_update_state
+    assert CombatCheck._try_enter_combat is orig_try_enter
+    assert BaseCombatTask.walk_until_combat is orig_walk_until
+
+
+
 
 
 
