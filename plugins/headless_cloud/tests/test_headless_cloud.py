@@ -2574,3 +2574,246 @@ def test_oknte_chinese_task_catalog_and_routine_items_contract(tmp_path: Path):
     assert set(dummy_type["目标"]["options_available"]) == set(expected_weekly.keys())
 
 
+def test_wanmei_enter_game_no_suicide_loop_and_error_surfacing(tmp_path: Path):
+    """Regression: never re-click hidden .start-game-btn during Wanmei startup; surface real errors."""
+    import asyncio
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    # 1. Realistic Wanmei cloud flow:
+    #    .start-game-btn -> .loading-layer -> .nodelist-popup -> .consume-duration-popup
+    #    -> hidden .queue-popup (cloud/game/start in flight)
+    #    -> We()/Le() (.home-layer.hide, .game-container visible, .game-loading-layer visible) for many polls
+    #    -> onFirstFrame (has_stream=True)
+    #    MUST click .start-game-btn EXACTLY ONCE (never kill qn with qn.exitGame()).
+    cap = _FakeCapture()
+    cap.dom.update(
+        {
+            "home_layer_visible": True,
+            "loading_layer_visible": False,
+            "start_game_btn_visible": True,
+            "queue_popup_present": False,
+            "remind_popup_visible": False,
+            "remind_popup_text": "",
+            "game_loading_visible": False,
+            "game_container_visible": False,
+        }
+    )
+    phase = {"step": "lobby", "polls_in_loading": 0, "start_clicks": 0, "captured_start_js": ""}
+    orig_eval = cap.evaluate_js
+
+    def _wanmei_sim_eval(script: str, arg: Any = None):
+        if "login_after_visible" in script:
+            st = phase["step"]
+            if st == "pre_loading":
+                phase["polls_in_loading"] += 1
+                if phase["polls_in_loading"] >= 2:
+                    phase["step"] = "nodelist"
+                    cap.dom["loading_layer_visible"] = False
+                    cap.dom["node_popup_visible"] = True
+            elif st == "after_consume":
+                phase["polls_in_loading"] += 1
+                if phase["polls_in_loading"] == 1:
+                    cap.dom["queue_popup_present"] = True
+                elif phase["polls_in_loading"] >= 3:
+                    # We() + Le() ran: .home-layer has .hide, .game-container + .game-loading-layer visible
+                    phase["step"] = "game_starting"
+                    phase["polls_in_loading"] = 0
+                    cap.dom["queue_popup_present"] = False
+                    cap.dom["home_layer_visible"] = False
+                    cap.dom["login_after_visible"] = False
+                    cap.dom["start_game_btn_visible"] = False
+                    cap.dom["game_container_visible"] = True
+                    cap.dom["game_loading_visible"] = True
+            elif st == "game_starting":
+                phase["polls_in_loading"] += 1
+                # Stay in .game-loading-layer for 8 polls (well past click cooldown!)
+                if phase["polls_in_loading"] >= 8:
+                    cap.dom["game_loading_visible"] = False
+                    cap.has_stream = True
+                    phase["step"] = "in_game"
+            return dict(cap.dom)
+
+        if "dismiss_first_login" in script:
+            if phase["step"] == "nodelist":
+                phase["step"] = "consume"
+                cap.dom["node_popup_visible"] = False
+                cap.dom["consume_popup_visible"] = True
+                return {"action": "select_node_and_confirm", "message": ""}
+            if phase["step"] == "consume":
+                phase["step"] = "after_consume"
+                phase["polls_in_loading"] = 0
+                cap.dom["consume_popup_visible"] = False
+                return {"action": "confirm_consume_duration", "message": ""}
+            return {"action": "", "message": ""}
+
+        if "start-game-btn" in script:
+            phase["start_clicks"] += 1
+            phase["captured_start_js"] = script
+            phase["step"] = "pre_loading"
+            phase["polls_in_loading"] = 0
+            cap.dom["loading_layer_visible"] = True
+            return "clicked"
+
+        return orig_eval(script, arg)
+
+    cap.evaluate_js = _wanmei_sim_eval  # type: ignore[method-assign]
+    mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=lambda: {"cloud": {"queue_timeout": 30}},
+        logs_dir=tmp_path / "logs1",
+        sessions_dir=tmp_path / "sess1",
+    )
+    res = mgr.enter_game(timeout=15.0, poll_interval=0.05, hydration_timeout=0.2)
+    assert res["ok"] is True
+    assert res["state"] == "in_game"
+    assert phase["start_clicks"] == 1
+    assert "getBoundingClientRect" in phase["captured_start_js"]
+    assert ".home-layer" in phase["captured_start_js"]
+    assert ".game-loading-layer" in phase["captured_start_js"]
+    assert ".queue-popup" in phase["captured_start_js"]
+
+    # 2. Fatal browser/environment compatibility remind-popup fails fast with exact message
+    cap_env = _FakeCapture()
+    cap_env.dom.update(
+        {
+            "home_layer_visible": True,
+            "start_game_btn_visible": True,
+            "remind_popup_visible": True,
+            "remind_popup_text": "当前环境不满足云游戏运行要求。请更新或切换浏览器后再试。",
+            "prompt_text": "当前环境不满足云游戏运行要求。请更新或切换浏览器后再试。",
+        }
+    )
+    env_mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap_env,
+        settings_getter=lambda: {"cloud": {"queue_timeout": 15}},
+        logs_dir=tmp_path / "logs2",
+        sessions_dir=tmp_path / "sess2",
+    )
+    env_res = env_mgr.enter_game(timeout=10.0, poll_interval=0.05, hydration_timeout=0.1)
+    assert env_res["ok"] is False
+    assert "当前环境不满足云游戏运行要求" in env_res["message"]
+
+    # 3. Repeated transient remind-popup errors (e.g. 数据返回异常) fail fast after 5 occurrences
+    cap_err = _FakeCapture()
+    cap_err.dom.update(
+        {
+            "home_layer_visible": True,
+            "loading_layer_visible": False,
+            "start_game_btn_visible": True,
+            "queue_popup_present": False,
+            "remind_popup_visible": False,
+            "remind_popup_text": "",
+        }
+    )
+    cap_err.get_recent_console_errors = lambda limit=5: ["console.error: cloud/game/start 500"]  # type: ignore[attr-defined]
+    err_state = {"clicks": 0, "dismissed": 0}
+    orig_err_eval = cap_err.evaluate_js
+
+    def _err_sim_eval(script: str, arg: Any = None):
+        if "login_after_visible" in script:
+            return dict(cap_err.dom)
+        if "dismiss_first_login" in script:
+            if cap_err.dom.get("remind_popup_visible"):
+                err_state["dismissed"] += 1
+                cap_err.dom["remind_popup_visible"] = False
+                cap_err.dom["remind_popup_text"] = ""
+                return {"action": "dismiss_remind_popup", "message": "数据返回异常"}
+            return {"action": "", "message": ""}
+        if "start-game-btn" in script:
+            err_state["clicks"] += 1
+            cap_err.dom["remind_popup_visible"] = True
+            cap_err.dom["remind_popup_text"] = "数据返回异常"
+            return "clicked"
+        return orig_err_eval(script, arg)
+
+    cap_err.evaluate_js = _err_sim_eval  # type: ignore[method-assign]
+    err_mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap_err,
+        settings_getter=lambda: {"cloud": {"queue_timeout": 15}},
+        logs_dir=tmp_path / "logs3",
+        sessions_dir=tmp_path / "sess3",
+    )
+    err_res = err_mgr.enter_game(timeout=15.0, poll_interval=0.05, hydration_timeout=0.1)
+    assert err_res["ok"] is False
+    assert "数据返回异常" in err_res["message"]
+    assert err_state["dismissed"] == 5
+
+    # 4. Repeated silent launch aborts (Zn() returning from .game-loading-layer to .home-layer)
+    #    surface a clear failure including recent console errors instead of looping forever.
+    cap_abort = _FakeCapture()
+    cap_abort.dom.update(
+        {
+            "home_layer_visible": True,
+            "loading_layer_visible": False,
+            "start_game_btn_visible": True,
+            "queue_popup_present": False,
+            "game_loading_visible": False,
+            "game_container_visible": False,
+        }
+    )
+    cap_abort.get_recent_console_errors = lambda limit=5: ["pageerror: WebRTC connect failed"]  # type: ignore[attr-defined]
+    ab_state = {"in_launch": False, "clicks": 0}
+    orig_ab_eval = cap_abort.evaluate_js
+
+    def _abort_sim_eval(script: str, arg: Any = None):
+        if "login_after_visible" in script:
+            if ab_state["in_launch"]:
+                # Next poll after entering game_loading_visible, simulate Zn() returning to lobby
+                ab_state["in_launch"] = False
+                res_dom = dict(cap_abort.dom)
+                cap_abort.dom["home_layer_visible"] = True
+                cap_abort.dom["login_after_visible"] = True
+                cap_abort.dom["start_game_btn_visible"] = True
+                cap_abort.dom["game_loading_visible"] = False
+                cap_abort.dom["game_container_visible"] = False
+                return res_dom
+            return dict(cap_abort.dom)
+        if "dismiss_first_login" in script:
+            return {"action": "", "message": ""}
+        if "start-game-btn" in script:
+            ab_state["clicks"] += 1
+            ab_state["in_launch"] = True
+            cap_abort.dom["home_layer_visible"] = False
+            cap_abort.dom["login_after_visible"] = False
+            cap_abort.dom["start_game_btn_visible"] = False
+            cap_abort.dom["game_loading_visible"] = True
+            cap_abort.dom["game_container_visible"] = True
+            return "clicked"
+        return orig_ab_eval(script, arg)
+
+    cap_abort.evaluate_js = _abort_sim_eval  # type: ignore[method-assign]
+    ab_mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap_abort,
+        settings_getter=lambda: {"cloud": {"queue_timeout": 15}},
+        logs_dir=tmp_path / "logs4",
+        sessions_dir=tmp_path / "sess4",
+    )
+    ab_res = ab_mgr.enter_game(timeout=15.0, poll_interval=0.05, hydration_timeout=0.1)
+    assert ab_res["ok"] is False
+    assert "WebRTC connect failed" in ab_res["message"]
+    assert ab_state["clicks"] == 5
+
+    # 5. HeadlessBrowserCaptureMethod._detect_live_game_stream_async includes canvas#WelinkGameVideo
+    #    and get_recent_console_errors() returns bounded errors.
+    captured_detect_scripts: list[str] = []
+
+    class _FakeFrame:
+        async def evaluate(self, script: str):
+            captured_detect_scripts.append(script)
+            return True
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.main_frame = _FakeFrame()
+            self.frames = [self.main_frame]
+
+    hb = HeadlessBrowserCaptureMethod.__new__(HeadlessBrowserCaptureMethod)
+    hb.page = _FakePage()
+    hb._console_errors = [f"err-{i}" for i in range(10)]
+    assert hb.get_recent_console_errors(limit=3) == ["err-7", "err-8", "err-9"]
+    assert asyncio.run(hb._detect_live_game_stream_async()) is True
+    assert captured_detect_scripts and "canvas#WelinkGameVideo" in captured_detect_scripts[0]
+    assert ".game-loading-layer" in captured_detect_scripts[0]
+
+
+

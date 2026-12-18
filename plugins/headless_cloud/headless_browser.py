@@ -302,6 +302,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._last_http_error: tuple[int, str, float] | None = None
         self._last_dialog_message: str = ""
         self._last_navigated_at: float = 0.0
+        self._console_errors: list[str] = []
 
         # Win32-compat attributes expected by some ok-script helpers
         self.hwnd = 0
@@ -368,6 +369,10 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     @property
     def last_http_error(self) -> tuple[int, str, float] | None:
         return self._last_http_error
+
+    def get_recent_console_errors(self, limit: int = 5) -> list[str]:
+        n = max(1, int(limit or 5))
+        return list(self._console_errors[-n:])
 
     def start_browser(self) -> None:
         if self.connected():
@@ -439,6 +444,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self.playwright = await async_playwright().start()
         self._loopback_origins = set()
         self._last_http_error = None
+        self._console_errors = []
         width, height = self._size
 
         if self.cdp_url:
@@ -555,6 +561,35 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 pass
 
         self.page.on("response", _on_response)
+
+        def _record_console_error(msg_text: str) -> None:
+            clean = re.sub(r"\s+", " ", str(msg_text or "")).strip()[:280]
+            if not clean:
+                return
+            if not self._console_errors or self._console_errors[-1] != clean:
+                self._console_errors.append(clean)
+                if len(self._console_errors) > 20:
+                    del self._console_errors[:-20]
+
+        def _on_console(msg: Any) -> None:
+            try:
+                if str(getattr(msg, "type", "") or "").lower() == "error":
+                    txt = str(getattr(msg, "text", "") or "")
+                    _record_console_error(f"console.error: {txt}")
+                    logger.debug("Browser console error: %s", txt[:240])
+            except Exception:
+                pass
+
+        def _on_pageerror(err: Any) -> None:
+            try:
+                txt = str(err or "")
+                _record_console_error(f"pageerror: {txt}")
+                logger.warning("Browser pageerror: %s", txt[:240])
+            except Exception:
+                pass
+
+        self.page.on("console", _on_console)
+        self.page.on("pageerror", _on_pageerror)
 
         # Open CDP session & enforce exact viewport metrics (important in headless Chromium)
         self._cdp_script_ids = []
@@ -1006,16 +1041,23 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             }
           };
 
-          // 0. Endfield Welink priority signal: #game-video #WelinkGameVideo / #game-video video
+          // 0. Welink priority signal: #gameVideo #WelinkGameVideo / #game-video #WelinkGameVideo
+          // Supports both <video> (WebRTC / WL_RTC MediaStreamTrackGenerator) and <canvas> (WL_RTC OffscreenCanvas / SRS)
           const gameWrap = document.getElementById('gameVideo') || document.getElementById('game-video');
           if (gameWrap) {
-            const wv = gameWrap.querySelector('#WelinkGameVideo') || gameWrap.querySelector('video');
+            const wv = gameWrap.querySelector('video#WelinkGameVideo') || gameWrap.querySelector('video');
             if (wv && isLargeVisible(wv, 320, 180) && wv.readyState >= 2 && wv.videoWidth >= 320 && !wv.ended) {
               const srcObj = wv.srcObject;
               if (srcObj && typeof srcObj.getVideoTracks === 'function') {
                 const tracks = srcObj.getVideoTracks();
                 if (tracks.some((t) => t && t.readyState === 'live')) return true;
               }
+            }
+            const wc = gameWrap.querySelector('canvas#WelinkGameVideo') || gameWrap.querySelector('canvas');
+            const loadingLayer = document.querySelector('.game-loading-layer');
+            const loadingHidden = !loadingLayer || !isLargeVisible(loadingLayer, 10, 10);
+            if (wc && loadingHidden && isLargeVisible(wc, 320, 180) && wc.width >= 320 && wc.height >= 180) {
+              return true;
             }
           }
 

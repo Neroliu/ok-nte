@@ -78,6 +78,15 @@ CONNECTION_ERROR_MARKERS = (
     "网络连接异常",
     "断开连接",
     "无启动参数",
+    "获取节点列表失败",
+    "数据返回异常",
+)
+
+FATAL_ENVIRONMENT_ERROR_MARKERS = (
+    "当前环境不满足云游戏运行要求",
+    "暂不支持当前浏览器",
+    "浏览器不支持",
+    "不支持WebRTC",
 )
 
 CAPTCHA_POPUP_SELECTORS = [
@@ -798,6 +807,9 @@ class WanmeiCloudManager:
             };
             const afterPanel = document.querySelector('.login-after-panel');
             const beforePanel = document.querySelector('.login-before-panel');
+            const homeLayer = document.querySelector('.home-layer');
+            const loadingLayer = document.querySelector('.loading-layer');
+            const startGameBtn = afterPanel ? afterPanel.querySelector('a[class*="start-game"]') : null;
             const popLogin = document.getElementById('pop-login');
             const uidSpan = document.querySelector('.login-after-panel .uid-panel span') || document.querySelector('.userInfo-panel [data-name="uid"]');
             const uid = uidSpan ? String(uidSpan.textContent || '').trim() : '';
@@ -809,6 +821,7 @@ class WanmeiCloudManager:
             const firstLogin = document.querySelector('.first-login-panel');
             const gameLoading = document.querySelector('.game-loading-layer');
             const gameContainer = document.querySelector('.game-container');
+            const welinkEl = document.querySelector('#gameVideo #WelinkGameVideo') || document.querySelector('#game-video #WelinkGameVideo');
             const phoneInp = document.getElementById('login-phone-input');
             const codeBtn = document.getElementById('phone-code-btn');
             const codeBtnText = codeBtn ? String(codeBtn.textContent || '').trim() : '';
@@ -830,8 +843,29 @@ class WanmeiCloudManager:
             }
             const hasShowLogon = document.cookie.includes('showLogon=');
             const clauseAgreed = !!document.querySelector('.contract-privacy.active');
-            const remindPop = document.querySelector('.remind-popup, #text-prompt');
-            const promptText = isVis(remindPop) ? String(remindPop.innerText || '').trim().slice(0, 160) : '';
+            const remindPop = document.querySelector('.remind-popup');
+            const textPrompt = document.getElementById('text-prompt');
+            const remindVisible = isVis(remindPop);
+            const remindScroll = remindPop ? remindPop.querySelector('.scroll-panel') : null;
+            const remindText = remindVisible ? String((remindScroll ? remindScroll.innerText : remindPop.innerText) || '').trim().slice(0, 240) : '';
+            const textPromptVisible = isVis(textPrompt);
+            const textPromptText = textPromptVisible ? String(textPrompt.innerText || '').trim().slice(0, 240) : '';
+            const promptText = remindText || textPromptText;
+            let welinkVideo = { present: false };
+            if (welinkEl) {
+                const wr = welinkEl.getBoundingClientRect();
+                welinkVideo = {
+                    present: true,
+                    tag: String(welinkEl.tagName || '').toLowerCase(),
+                    visible: isVis(welinkEl),
+                    width: Math.round(wr.width || 0),
+                    height: Math.round(wr.height || 0),
+                    ready_state: typeof welinkEl.readyState === 'number' ? welinkEl.readyState : -1,
+                    video_width: typeof welinkEl.videoWidth === 'number' ? welinkEl.videoWidth : (welinkEl.width || 0),
+                    video_height: typeof welinkEl.videoHeight === 'number' ? welinkEl.videoHeight : (welinkEl.height || 0),
+                    has_src_object: !!welinkEl.srcObject,
+                };
+            }
             const quotaExtra = { extra_text: '' };
             try {
                 const qSnippets = [];
@@ -904,13 +938,22 @@ class WanmeiCloudManager:
                 sms_countdown: smsCountdown,
                 code_btn_text: codeBtnText,
                 prompt_text: promptText,
+                remind_popup_visible: remindVisible,
+                remind_popup_text: remindText,
+                text_prompt_visible: textPromptVisible,
+                text_prompt_text: textPromptText,
                 quota_extra: quotaExtra,
+                home_layer_visible: homeLayer ? isVis(homeLayer) : null,
+                loading_layer_visible: isVis(loadingLayer),
+                start_game_btn_visible: startGameBtn ? isVis(startGameBtn) : false,
+                queue_popup_present: !!queuePop,
                 first_login_visible: isVis(firstLogin),
                 node_popup_visible: isVis(nodePop),
                 consume_popup_visible: isVis(consumePop),
                 enter_popup_visible: isVis(enterPop),
                 game_loading_visible: isVis(gameLoading),
                 game_container_visible: isVis(gameContainer),
+                welink_video: welinkVideo,
                 queue: {
                     visible: queueVisible,
                     rank: queuePop ? String((queuePop.querySelector('[data-name="rank"]') || {}).textContent || '').trim() : '',
@@ -1066,11 +1109,16 @@ class WanmeiCloudManager:
         pop_login_visible = bool(dom.get("pop_login_visible"))
         login_before_visible = bool(dom.get("login_before_visible"))
         is_logged_in_dom = bool(
-            (dom.get("login_after_visible") or dom.get("has_show_logon") or dom.get("game_loading_visible"))
+            (
+                dom.get("login_after_visible")
+                or dom.get("has_show_logon")
+                or dom.get("game_loading_visible")
+                or dom.get("game_container_visible")
+            )
             and not pop_login_visible
         )
 
-        if dom.get("game_loading_visible") and not pop_login_visible:
+        if (dom.get("game_loading_visible") or dom.get("game_container_visible")) and not pop_login_visible:
             self._update_cloud_quota(quota_source_text, extra=quota_extra, logged_in=True, in_game=False)
             with self._lock:
                 self.state = "logged_in_lobby"
@@ -1151,7 +1199,7 @@ class WanmeiCloudManager:
             return False
         if d.get("pop_login_visible"):
             return False
-        if d.get("login_after_visible") or d.get("game_loading_visible"):
+        if d.get("login_after_visible") or d.get("game_loading_visible") or d.get("game_container_visible"):
             return True
         if d.get("has_show_logon") and not d.get("login_before_visible"):
             return True
@@ -1200,6 +1248,7 @@ class WanmeiCloudManager:
                 if (
                     dom.get("login_after_visible")
                     or dom.get("game_loading_visible")
+                    or dom.get("game_container_visible")
                     or not dom.get("login_before_visible")
                 ):
                     return st
@@ -1272,10 +1321,50 @@ class WanmeiCloudManager:
                 return res
         return {"clicked": False, "label": ""}
 
-    def _handle_wanmei_popups(self) -> bool:
+    @staticmethod
+    def _is_wanmei_game_launching(dom: dict[str, Any] | None) -> bool:
+        """Return True once Wanmei has hidden ``.home-layer`` and entered ``.game-container`` / ``.game-loading-layer``."""
+        if not isinstance(dom, dict) or not dom:
+            return False
+        if dom.get("game_loading_visible") or dom.get("game_container_visible"):
+            return True
+        if dom.get("home_layer_visible") is False:
+            return True
+        return False
+
+    @classmethod
+    def _is_wanmei_game_starting(cls, dom: dict[str, Any] | None) -> bool:
+        """Return True while Wanmei's start/loading/queue/game-container flow is already active.
+
+        Re-clicking ``.start-game-btn`` while any of these indicators is active invokes ``Yn()``
+        step 0 (``qn && qn.exitGame && qn.exitGame()``), killing the in-progress cloud session.
+        """
+        if not isinstance(dom, dict) or not dom:
+            return False
+        if cls._is_wanmei_game_launching(dom):
+            return True
+        if dom.get("loading_layer_visible"):
+            return True
+        if dom.get("queue_popup_present"):
+            return True
+        return False
+
+    @staticmethod
+    def _recent_browser_errors(cap: Any, limit: int = 4) -> list[str]:
+        getter = getattr(cap, "get_recent_console_errors", None)
+        if callable(getter):
+            try:
+                errs = getter(limit=limit)
+                if isinstance(errs, list):
+                    return [str(e) for e in errs if e]
+            except Exception:
+                pass
+        return []
+
+    def _handle_wanmei_popups_detail(self) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
-            return False
+            return {"handled": False, "action": "", "message": ""}
 
         script = """() => {
             const isVis = (el) => {
@@ -1289,47 +1378,75 @@ class WanmeiCloudManager:
             const firstLogin = document.querySelector('.first-login-panel');
             if (isVis(firstLogin)) {
                 firstLogin.click();
-                return 'dismiss_first_login';
+                return { action: 'dismiss_first_login', message: '' };
             }
             const enterPop = document.querySelector('.enter-game-popup');
             if (isVis(enterPop)) {
                 const btn = enterPop.querySelector('.btn.confirm');
-                if (btn) { btn.click(); return 'confirm_enter_popup'; }
+                if (btn) { btn.click(); return { action: 'confirm_enter_popup', message: '' }; }
             }
             const nodePop = document.querySelector('.nodelist-popup');
             if (isVis(nodePop)) {
                 const item =
                     nodePop.querySelector('.scroll-panel .item-panel.speed-0') ||
                     nodePop.querySelector('.scroll-panel .item-panel.speed-1') ||
+                    nodePop.querySelector('.scroll-panel .item-panel.speed-2') ||
                     nodePop.querySelector('.scroll-panel .item-panel');
                 if (item) {
                     item.click();
                     const confirmBtn = nodePop.querySelector('.btn.confirm');
                     if (confirmBtn) confirmBtn.click();
-                    return 'select_node_and_confirm';
+                    return { action: 'select_node_and_confirm', message: '' };
                 }
             }
             const consumePop = document.querySelector('.consume-duration-popup');
             if (isVis(consumePop)) {
                 const btn = consumePop.querySelector('.btn.confirm, [data-btn="confirm"]');
-                if (btn) { btn.click(); return 'confirm_consume_duration'; }
+                if (btn) { btn.click(); return { action: 'confirm_consume_duration', message: '' }; }
             }
-            return '';
+            const remindPop = document.querySelector('.remind-popup');
+            if (isVis(remindPop)) {
+                const scroll = remindPop.querySelector('.scroll-panel');
+                const msg = String((scroll ? scroll.innerText : remindPop.innerText) || '').replace(/\\s+/g, ' ').trim();
+                const btn = remindPop.querySelector('.btn.confirm, [data-popup="close"]');
+                if (btn) {
+                    btn.click();
+                    return { action: 'dismiss_remind_popup', message: msg };
+                }
+                return { action: 'remind_popup_open', message: msg };
+            }
+            return { action: '', message: '' };
         }"""
         try:
-            action = cap.evaluate_js(script)
+            raw = cap.evaluate_js(script)
+            action = ""
+            message = ""
+            if isinstance(raw, dict):
+                action = str(raw.get("action") or "").strip()
+                message = str(raw.get("message") or "").strip()
+            elif isinstance(raw, str):
+                action = raw.strip()
             if action:
-                logger.info("Handled Wanmei cloud popup: %s", action)
-                return True
+                if action in ("dismiss_remind_popup", "remind_popup_open"):
+                    logger.warning("Wanmei cloud remind popup (%s): %s", action, message or "(empty)")
+                else:
+                    logger.info("Handled Wanmei cloud popup: %s", action)
+                return {"handled": True, "action": action, "message": message}
         except Exception:
             pass
 
         snap = self._collect_page_snapshot()
         text = snap.get("combined_text", "")
-        if any(m in text for m in CONNECTION_ERROR_MARKERS):
+        matched_err = next((m for m in CONNECTION_ERROR_MARKERS if m in text), "")
+        if matched_err:
             res = self._click_text_button(["重试连接", "重新连接", "确定", "知道了"])
-            return bool(res.get("clicked"))
-        return False
+            if res.get("clicked"):
+                logger.warning("Handled Wanmei cloud connection error (%s) via button %s", matched_err, res.get("label"))
+                return {"handled": True, "action": "dismiss_connection_error", "message": matched_err}
+        return {"handled": False, "action": "", "message": ""}
+
+    def _handle_wanmei_popups(self) -> bool:
+        return bool(self._handle_wanmei_popups_detail().get("handled"))
 
     # ── Enter game & queue polling ──
 
@@ -1360,12 +1477,26 @@ class WanmeiCloudManager:
             if q.get("exhausted") is True:
                 raise CloudPlaytimeExhaustedError(CLOUD_NO_PLAYTIME_MESSAGE, cloud_quota=q)
 
+        poll_s = max(0.05, float(poll_interval))
+        click_cooldown_s = 6.0 if poll_s >= 0.5 else max(0.15, poll_s * 4.0)
+        node_cooldown_s = 8.0 if poll_s >= 0.5 else max(0.2, poll_s * 5.0)
+        consume_cooldown_s = 15.0 if poll_s >= 0.5 else max(0.3, poll_s * 8.0)
+        error_cooldown_s = 3.0 if poll_s >= 0.5 else max(0.1, poll_s * 2.0)
+
         cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
         max_wait = float(timeout if timeout is not None else cloud_cfg.get("queue_timeout", 3600))
         deadline = time.monotonic() + max(10.0, max_wait)
         last_start_click = 0.0
+        start_cooldown_until = 0.0
         loading_since = time.monotonic()
         cookies_persisted = False
+        was_launching_game = False
+        starting_logged = False
+        starting_since = 0.0
+        last_starting_log = 0.0
+        consecutive_remind_errors = 0
+        last_remind_error = ""
+        start_abort_count = 0
 
         # Wait for post-navigation SPA/cookie hydration before ever declaring need_login
         hydrated_st = self.wait_for_auth_hydration(
@@ -1385,6 +1516,7 @@ class WanmeiCloudManager:
             else:
                 st = self.inspect_state()
             state = st.get("state")
+            dom = dict(self._last_dom)
 
             if state == "maintenance":
                 info = self.maintenance_info or {}
@@ -1400,8 +1532,8 @@ class WanmeiCloudManager:
                     time.sleep(min(0.6, max(0.05, float(poll_interval))))
                     st = self.inspect_state()
                     state = st.get("state")
+                    dom = dict(self._last_dom)
                 if state == "need_login":
-                    dom = self._last_dom
                     auth = self._last_auth
                     logger.warning(
                         "Wanmei cloud confirmed need_login: url=%s ready_state=%s wmpoplogin=%s "
@@ -1427,34 +1559,172 @@ class WanmeiCloudManager:
                 cap.focus_game_surface()
                 return {"ok": True, "state": "in_game", "message": "已成功进入《异环云游戏》"}
 
-            if self._handle_wanmei_popups():
-                time.sleep(min(1.0, max(0.05, float(poll_interval))))
+            # Fail fast on non-retryable browser/environment compatibility modals
+            remind_text = str(dom.get("remind_popup_text") or dom.get("prompt_text") or "").strip()
+            if remind_text:
+                if any(m in remind_text for m in FATAL_ENVIRONMENT_ERROR_MARKERS):
+                    logger.error("Wanmei cloud fatal environment error: %s", remind_text)
+                    return {
+                        "ok": False,
+                        "state": self.state,
+                        "message": f"《异环云游戏》浏览器环境不满足要求：{remind_text}",
+                    }
+                if "登录已失效" in remind_text or "请重新登录" in remind_text:
+                    raise CloudLoginRequiredError(f"《异环云游戏》登录态已失效：{remind_text}")
+
+            popup_res = self._handle_wanmei_popups_detail()
+            if popup_res.get("handled"):
+                action = str(popup_res.get("action") or "")
+                pop_msg = str(popup_res.get("message") or "").strip()
+                now_mono = time.monotonic()
+                if action == "confirm_consume_duration":
+                    # After confirming duration consumption, Wanmei calls durationInfo ->
+                    # getMediaCodecType() -> POST cloud/game/start -> We()/Le()/startGame().
+                    # Do NOT re-click .start-game-btn during this async launch window.
+                    last_start_click = now_mono
+                    start_cooldown_until = max(start_cooldown_until, now_mono + consume_cooldown_s)
+                elif action in ("select_node_and_confirm", "confirm_enter_popup"):
+                    last_start_click = now_mono
+                    start_cooldown_until = max(start_cooldown_until, now_mono + node_cooldown_s)
+                elif action in ("dismiss_remind_popup", "remind_popup_open", "dismiss_connection_error"):
+                    consecutive_remind_errors += 1
+                    if pop_msg:
+                        last_remind_error = pop_msg
+                    was_launching_game = False
+                    starting_logged = False
+                    recent_errs = self._recent_browser_errors(cap)
+                    if recent_errs:
+                        logger.warning(
+                            "Wanmei cloud error popup #%d (%s); recent browser console errors: %s",
+                            consecutive_remind_errors,
+                            last_remind_error or action,
+                            " | ".join(recent_errs),
+                        )
+                    if consecutive_remind_errors >= 5:
+                        err_summary = last_remind_error or "云游戏多次弹窗报错"
+                        return {
+                            "ok": False,
+                            "state": self.state,
+                            "message": f"《异环云游戏》启动失败：{err_summary}",
+                        }
+                    start_cooldown_until = max(start_cooldown_until, now_mono + error_cooldown_s)
+                time.sleep(min(1.0, poll_s))
                 continue
 
             if state == "logged_in_lobby":
                 if not cookies_persisted:
                     self._persist_wanmei_session_cookies()
                     cookies_persisted = True
-                if time.monotonic() - last_start_click >= 4.0:
-                    clicked_dom = cap.evaluate_js(
-                        """() => {
-                            const btn = document.querySelector('.login-after-panel .start-game-btn');
-                            if (!btn) return false;
-                            const st = window.getComputedStyle(btn);
-                            if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
-                            btn.click();
-                            return true;
-                        }"""
-                    )
-                    if clicked_dom:
-                        logger.info("Clicked Wanmei cloud .start-game-btn")
-                        last_start_click = time.monotonic()
-                    else:
-                        clicked = self._click_text_button(["进入游戏", "开始游戏", "立即体验"])
-                        if clicked.get("clicked"):
-                            logger.info("Clicked cloud game start button: %s", clicked.get("label"))
+
+                now_mono = time.monotonic()
+                is_launching = self._is_wanmei_game_launching(dom)
+                if self._is_wanmei_game_starting(dom):
+                    if is_launching:
+                        was_launching_game = True
+                        consecutive_remind_errors = 0
+                    if not starting_logged:
+                        starting_logged = True
+                        starting_since = now_mono
+                        last_starting_log = now_mono
+                        logger.info(
+                            "Wanmei cloud game startup in progress (game_loading=%s, game_container=%s, "
+                            "loading_layer=%s, queue_popup_present=%s); waiting for live stream",
+                            bool(dom.get("game_loading_visible")),
+                            bool(dom.get("game_container_visible")),
+                            bool(dom.get("loading_layer_visible")),
+                            bool(dom.get("queue_popup_present")),
+                        )
+                    elif now_mono - last_starting_log >= 15.0:
+                        last_starting_log = now_mono
+                        recent_errs = self._recent_browser_errors(cap)
+                        logger.info(
+                            "Still waiting for Wanmei cloud game stream (elapsed=%.0fs, game_loading=%s, "
+                            "game_container=%s, welink_video=%s, console_errors=%s)",
+                            now_mono - starting_since,
+                            bool(dom.get("game_loading_visible")),
+                            bool(dom.get("game_container_visible")),
+                            dom.get("welink_video"),
+                            recent_errs or [],
+                        )
+                else:
+                    starting_logged = False
+                    if was_launching_game:
+                        was_launching_game = False
+                        start_abort_count += 1
+                        recent_errs = self._recent_browser_errors(cap)
+                        logger.warning(
+                            "Wanmei cloud exited startup back to lobby (attempt %d/5, elapsed=%.1fs, "
+                            "prompt=%r, console_errors=%s)",
+                            start_abort_count,
+                            max(0.0, now_mono - starting_since),
+                            remind_text,
+                            recent_errs or [],
+                        )
+                        if start_abort_count >= 5:
+                            err_detail = (
+                                last_remind_error
+                                or remind_text
+                                or ("; ".join(recent_errs[-2:]) if recent_errs else "云游戏多次启动中断并返回大厅")
+                            )
+                            return {
+                                "ok": False,
+                                "state": self.state,
+                                "message": f"《异环云游戏》启动异常：{err_detail}",
+                            }
+                        start_cooldown_until = max(start_cooldown_until, now_mono + error_cooldown_s)
+
+                    if (
+                        now_mono >= start_cooldown_until
+                        and now_mono - last_start_click >= (4.0 if poll_s >= 0.5 else poll_s)
+                        and dom.get("start_game_btn_visible") is not False
+                    ):
+                        clicked_dom = cap.evaluate_js(
+                            """() => {
+                                const isVis = (el) => {
+                                    if (!el) return false;
+                                    if (el.classList && el.classList.contains('hide')) return false;
+                                    const st = window.getComputedStyle(el);
+                                    if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                                    const r = el.getBoundingClientRect();
+                                    return r.width > 10 && r.height > 10;
+                                };
+                                const home = document.querySelector('.home-layer');
+                                if (home && !isVis(home)) return 'skip_busy';
+                                if (
+                                    isVis(document.querySelector('.game-loading-layer')) ||
+                                    isVis(document.querySelector('.game-container')) ||
+                                    isVis(document.querySelector('.loading-layer')) ||
+                                    document.querySelector('.queue-popup') ||
+                                    isVis(document.querySelector('.nodelist-popup')) ||
+                                    isVis(document.querySelector('.consume-duration-popup')) ||
+                                    isVis(document.querySelector('.enter-game-popup')) ||
+                                    isVis(document.querySelector('.remind-popup'))
+                                ) {
+                                    return 'skip_busy';
+                                }
+                                const btn = document.querySelector('.login-after-panel .start-game-btn');
+                                if (!btn) return 'not_found';
+                                if (!isVis(btn)) return 'skip_busy';
+                                btn.click();
+                                return 'clicked';
+                            }"""
+                        )
+                        if clicked_dom is True or clicked_dom == "clicked":
+                            logger.info("Clicked Wanmei cloud .start-game-btn")
                             last_start_click = time.monotonic()
+                            start_cooldown_until = max(start_cooldown_until, last_start_click + click_cooldown_s)
+                        elif clicked_dom == "skip_busy":
+                            logger.debug("Skipped clicking .start-game-btn because Wanmei start flow is busy/hidden")
+                        else:
+                            clicked = self._click_text_button(["进入游戏", "开始游戏", "立即体验"])
+                            if clicked.get("clicked"):
+                                logger.info("Clicked cloud game start button: %s", clicked.get("label"))
+                                last_start_click = time.monotonic()
+                                start_cooldown_until = max(start_cooldown_until, last_start_click + click_cooldown_s)
             elif state == "in_queue":
+                was_launching_game = False
+                starting_logged = False
+                consecutive_remind_errors = 0
                 q = self.queue_info or {}
                 logger.info(
                     "Waiting in《异环云游戏》queue: rank=%s/%s eta=%s",
@@ -1467,7 +1737,7 @@ class WanmeiCloudManager:
                     self._click_text_button(["进入游戏", "开始游戏", "重新加载"])
                     loading_since = time.monotonic()
 
-            time.sleep(max(0.05, float(poll_interval)))
+            time.sleep(poll_s)
 
         return {"ok": False, "state": self.state, "message": f"等待进入《异环云游戏》超时 ({int(max_wait)}s)"}
 
