@@ -105,6 +105,12 @@ class WanmeiPassportClient:
         )
         self.public_key_pem: str = WANMEI_CLIENT_PUBLIC_KEY_PEM
 
+    def close(self) -> None:
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
     def _request_json(
         self,
         method: str,
@@ -331,11 +337,23 @@ class WanmeiPassportSessionStore:
         self._maxsize = max(1, int(maxsize))
         self._sessions: dict[str, WanmeiPassportSession] = {}
 
+    @staticmethod
+    def _close_session(sess: WanmeiPassportSession | None) -> None:
+        if sess is None:
+            return
+        client = getattr(sess, "client", None)
+        http_session = getattr(client, "session", None)
+        if http_session is not None:
+            try:
+                http_session.close()
+            except Exception:
+                pass
+
     def _cleanup_locked(self) -> None:
         now = time.time()
         stale = [sid for sid, sess in self._sessions.items() if now >= sess.expires_at]
         for sid in stale:
-            self._sessions.pop(sid, None)
+            self._close_session(self._sessions.pop(sid, None))
 
     def prepare(self, session_id: str = "") -> WanmeiPassportSession:
         with self._lock:
@@ -347,8 +365,12 @@ class WanmeiPassportSessionStore:
                 return existing
 
         client = WanmeiPassportClient()
-        area_codes = client.get_area_codes()
-        cap_ticket = client.get_cap_ticket()
+        try:
+            area_codes = client.get_area_codes()
+            cap_ticket = client.get_cap_ticket()
+        except BaseException:
+            client.close()
+            raise
         sid = secrets.token_urlsafe(16)
         now = time.time()
         sess = WanmeiPassportSession(
@@ -363,7 +385,7 @@ class WanmeiPassportSessionStore:
             self._cleanup_locked()
             while len(self._sessions) >= self._maxsize:
                 oldest = min(self._sessions, key=lambda k: self._sessions[k].created_at)
-                self._sessions.pop(oldest, None)
+                self._close_session(self._sessions.pop(oldest, None))
             self._sessions[sid] = sess
         return sess
 
@@ -374,10 +396,10 @@ class WanmeiPassportSessionStore:
             self._cleanup_locked()
             sess = self._sessions.get(session_id)
             if sess is None or sess.is_expired:
-                self._sessions.pop(session_id, None)
+                self._close_session(self._sessions.pop(session_id, None))
                 return None
             return sess
 
     def remove(self, session_id: str) -> None:
         with self._lock:
-            self._sessions.pop(session_id, None)
+            self._close_session(self._sessions.pop(session_id, None))

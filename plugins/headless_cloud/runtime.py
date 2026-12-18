@@ -156,6 +156,7 @@ class HeadlessRuntime:
         self._worker_preview_path: Path | None = None
         self._worker_cloud_status: dict[str, Any] | None = None
         self._ok_instance: Any = None
+        self._browser_lock = threading.RLock()
         self._browser_capture: HeadlessBrowserCaptureMethod | None = None
         self._login_browser_capture: HeadlessBrowserCaptureMethod | None = None
         self._hooks_installed = False
@@ -220,7 +221,14 @@ class HeadlessRuntime:
         return {}
 
     def _bind_browser_capture(self, capture: HeadlessBrowserCaptureMethod) -> None:
-        self._browser_capture = capture
+        with self._browser_lock:
+            old = self._browser_capture
+            if old is not None and old is not capture:
+                try:
+                    old.close()
+                except Exception as e:
+                    logger.debug("Error closing replaced browser capture: %s", e)
+            self._browser_capture = capture
 
     def get_settings_public(self) -> dict[str, Any]:
         return self.settings_store.get_public()
@@ -297,23 +305,39 @@ class HeadlessRuntime:
         effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
         login_cdp_url = str(cloud_cfg.get("login_cdp_url") or "").strip()
 
-        if self._login_browser_capture is not None:
-            if self._login_browser_capture.connected():
+        with self._browser_lock:
+            if self._login_browser_capture is not None:
                 if (
-                    getattr(self._login_browser_capture, "account_tag", None) == effective_tag
-                    and getattr(self._login_browser_capture, "cdp_url", "") == login_cdp_url
+                    self._login_browser_capture.connected()
+                    and getattr(self._login_browser_capture, "account_tag", None) == effective_tag
+                    and str(getattr(self._login_browser_capture, "cdp_url", "") or "").strip() == login_cdp_url
                 ):
-                    return self._login_cloud.inspect_state()
-                logger.info(
-                    "Switching login browser profile: %s -> %s",
-                    getattr(self._login_browser_capture, "account_tag", ""),
-                    effective_tag,
-                )
-            self.stop_login_browser()
+                    need_start = False
+                else:
+                    if self._login_browser_capture.connected():
+                        logger.info(
+                            "Switching login browser profile: %s -> %s",
+                            getattr(self._login_browser_capture, "account_tag", ""),
+                            effective_tag,
+                        )
+                    self.stop_login_browser()
+                    need_start = True
+            else:
+                need_start = True
 
-        browser_cfg = self._build_browser_cfg(cloud_cfg, account_tag=effective_tag, cdp_url=login_cdp_url)
-        self._login_browser_capture = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
-        self._login_browser_capture.start_browser()
+            if need_start:
+                browser_cfg = self._build_browser_cfg(cloud_cfg, account_tag=effective_tag, cdp_url=login_cdp_url)
+                cap = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
+                try:
+                    cap.start_browser()
+                except BaseException:
+                    try:
+                        cap.close()
+                    except Exception as close_err:
+                        logger.debug("Error closing failed login browser capture: %s", close_err)
+                    raise
+                self._login_browser_capture = cap
+
         return self._login_cloud.inspect_state()
 
     def ensure_browser_started(
@@ -336,44 +360,63 @@ class HeadlessRuntime:
         settings = self.settings_store.get()
         cloud_cfg = settings.get("cloud") or {}
         effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
+        effective_cdp = str(cloud_cfg.get("cdp_url") or "").strip()
 
-        if self._browser_capture is not None:
-            if self._browser_capture.connected():
-                if getattr(self._browser_capture, "account_tag", None) == effective_tag:
-                    return self.cloud.inspect_state()
-                logger.info(
-                    "Switching browser account profile: %s -> %s",
-                    getattr(self._browser_capture, "account_tag", ""),
-                    effective_tag,
-                )
-            # Close stale/disconnected or mismatched-account capture cleanly before re-creating
-            self.stop_browser(purpose="task")
-
-        browser_cfg = self._build_browser_cfg(
-            cloud_cfg,
-            account_tag=effective_tag,
-            cdp_url=str(cloud_cfg.get("cdp_url") or "").strip(),
-        )
-
-        if self._ok_instance is not None:
-            dm = self._ok_instance.device_manager
-            if isinstance(getattr(dm, "browser_config", None), dict):
-                merged_args = list(dm.browser_config.get("args") or [])
-                for arg in browser_cfg["args"]:
-                    if arg not in merged_args:
-                        merged_args.append(arg)
-                dm.browser_config.update(browser_cfg)
-                dm.browser_config["args"] = merged_args
+        with self._browser_lock:
+            if self._browser_capture is not None:
+                if (
+                    self._browser_capture.connected()
+                    and getattr(self._browser_capture, "account_tag", None) == effective_tag
+                    and str(getattr(self._browser_capture, "cdp_url", "") or "").strip() == effective_cdp
+                ):
+                    need_start = False
+                else:
+                    if self._browser_capture.connected():
+                        logger.info(
+                            "Switching browser account profile: %s -> %s",
+                            getattr(self._browser_capture, "account_tag", ""),
+                            effective_tag,
+                        )
+                    # Close stale/disconnected or mismatched-account capture cleanly before re-creating
+                    self.stop_browser(purpose="task")
+                    need_start = True
             else:
-                dm.browser_config = dict(browser_cfg)
-            dm.update_browser_device()
-            dm.config["preferred"] = "browser"
-            dm.do_start(notify=False)
-            if isinstance(dm.capture_method, HeadlessBrowserCaptureMethod):
-                self._browser_capture = dm.capture_method
-        else:
-            self._browser_capture = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
-            self._browser_capture.start_browser()
+                need_start = True
+
+            if need_start:
+                browser_cfg = self._build_browser_cfg(
+                    cloud_cfg,
+                    account_tag=effective_tag,
+                    cdp_url=effective_cdp,
+                )
+
+                if self._ok_instance is not None:
+                    dm = self._ok_instance.device_manager
+                    if isinstance(getattr(dm, "browser_config", None), dict):
+                        merged_args = list(dm.browser_config.get("args") or [])
+                        for arg in browser_cfg["args"]:
+                            if arg not in merged_args:
+                                merged_args.append(arg)
+                        dm.browser_config.update(browser_cfg)
+                        dm.browser_config["args"] = merged_args
+                    else:
+                        dm.browser_config = dict(browser_cfg)
+                    dm.update_browser_device()
+                    dm.config["preferred"] = "browser"
+                    dm.do_start(notify=False)
+                    if isinstance(dm.capture_method, HeadlessBrowserCaptureMethod):
+                        self._browser_capture = dm.capture_method
+                else:
+                    cap = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
+                    try:
+                        cap.start_browser()
+                    except BaseException:
+                        try:
+                            cap.close()
+                        except Exception as close_err:
+                            logger.debug("Error closing failed browser capture: %s", close_err)
+                        raise
+                    self._browser_capture = cap
 
         return self.cloud.inspect_state()
 
@@ -411,44 +454,58 @@ class HeadlessRuntime:
             self._trim_process_memory()
             logger.info("Released in-process OK-NTE runtime to reclaim memory.")
 
-    def stop_login_browser(self) -> None:
+    def _stop_login_browser_locked(self) -> None:
         if self._login_browser_capture is not None:
+            login_cap = self._login_browser_capture
+            self._login_browser_capture = None
             try:
-                self._login_browser_capture.close()
+                login_cap.close()
             except Exception as e:
                 logger.debug("Error closing login browser capture: %s", e)
-            self._login_browser_capture = None
+
+    def stop_login_browser(self) -> None:
+        with self._browser_lock:
+            self._stop_login_browser_locked()
+        self._trim_process_memory()
 
     def stop_browser(self, *, purpose: str = "all") -> None:
         p = str(purpose or "all").strip().lower()
-        if p == "login":
-            if self.has_dedicated_login_browser():
-                self.stop_login_browser()
-                return
-            # Single-browser fallback: never disrupt an actively running task
-            self.stop_login_browser()
-            if self.task_status.get("running") or self._is_worker_proc_alive():
-                return
-            p = "task"
+        with self._browser_lock:
+            if p == "login":
+                if self.has_dedicated_login_browser():
+                    self._stop_login_browser_locked()
+                else:
+                    # Single-browser fallback: never disrupt an actively running task
+                    self._stop_login_browser_locked()
+                    if not self.task_status.get("running") and not self._is_worker_proc_alive():
+                        p = "task"
 
-        if p in ("task", "all"):
-            if self._browser_capture is not None:
-                try:
-                    self._browser_capture.close()
-                except Exception as e:
-                    logger.debug("Error closing browser capture: %s", e)
-                self._browser_capture = None
-            if self._ok_instance is not None and getattr(self._ok_instance, "device_manager", None):
-                dm = self._ok_instance.device_manager
-                if dm.capture_method is not None:
+            if p in ("task", "all"):
+                if self._browser_capture is not None:
+                    task_cap = self._browser_capture
+                    self._browser_capture = None
                     try:
-                        dm.capture_method.close()
-                    except Exception:
-                        pass
-                    dm.capture_method = None
+                        task_cap.close()
+                    except Exception as e:
+                        logger.debug("Error closing browser capture: %s", e)
+                if self._ok_instance is not None and getattr(self._ok_instance, "device_manager", None):
+                    dm = self._ok_instance.device_manager
+                    if dm.capture_method is not None:
+                        try:
+                            dm.capture_method.close()
+                        except Exception:
+                            pass
+                        dm.capture_method = None
+                    interaction = getattr(dm, "interaction", None)
+                    if interaction is not None and hasattr(interaction, "capture"):
+                        try:
+                            interaction.capture = None
+                        except Exception:
+                            pass
 
-        if p == "all":
-            self.stop_login_browser()
+            if p == "all":
+                self._stop_login_browser_locked()
+        self._trim_process_memory()
 
     def restart_browser(self, *, purpose: str = "task") -> dict[str, Any]:
         p = str(purpose or "task").strip().lower()
