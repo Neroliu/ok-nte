@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -362,17 +363,32 @@ def install_hooks(
         logger.debug("Skipping OgMixin foreground hook: %s", e)
         installed["nte_foreground"] = False
 
-    # 4. RuntimeServices Linux sound loopback guard (avoid noise/crash on headless Linux without WASAPI)
+    # 4. RuntimeServices worker-thread construction & headless sound loopback guard
+    # Upstream RuntimeServices.__init__ enforces main-thread construction solely for Windows
+    # comtypes atexit cleanup, which breaks HeadlessRuntime's background HeadlessTaskWorker.
+    try:
+        import src.runtime.services as nte_services
+        from src.runtime.services import RuntimeServices
+
+        def _headless_runtime_services_init(self_rs: Any) -> None:
+            self_rs._stop_event = threading.Event()
+            self_rs._started = False
+            self_rs._openvino_futures = {}
+            self_rs._openvino_lock = threading.Lock()
+            self_rs._openvino_model_locks = {
+                model: threading.Lock() for model in nte_services._OPENVINO_MODELS
+            }
+
+        _patch(RuntimeServices, "__init__", _headless_runtime_services_init)
+        _patch(RuntimeServices, "_init_sound_context", lambda self_rs: None)
+        installed["nte_runtime_services_init"] = True
+        installed["nte_sound_noop"] = True
+    except Exception as e:
+        logger.debug("Skipping RuntimeServices hook: %s", e)
+        installed["nte_runtime_services_init"] = False
+        installed["nte_sound_noop"] = False
+
     if sys.platform != "win32":
-        try:
-            from src.runtime.services import RuntimeServices
-
-            _patch(RuntimeServices, "_init_sound_context", lambda self_rs: None)
-            installed["nte_sound_noop"] = True
-        except Exception as e:
-            logger.debug("Skipping RuntimeServices sound hook: %s", e)
-            installed["nte_sound_noop"] = False
-
         try:
             from src.game_window import GameWindowMonitor
 

@@ -2816,4 +2816,85 @@ def test_wanmei_enter_game_no_suicide_loop_and_error_surfacing(tmp_path: Path):
     assert ".game-loading-layer" in captured_detect_scripts[0]
 
 
+def test_runtime_services_and_globals_worker_thread_init():
+    import threading
+    from ok.util.handler import ExitEvent
+    import src.runtime.services as nte_services
+    from src.events import communicate
+    from src.globals import Globals
+    from src.runtime.services import RuntimeServices
+
+    worker_result: dict[str, Any] = {}
+    worker_errors: list[BaseException] = []
+    exit_event = ExitEvent()
+    globals_holder: list[Globals] = []
+
+    try:
+        res = install_hooks()
+        assert res["nte_runtime_services_init"] is True
+        assert res["nte_sound_noop"] is True
+
+        def _worker() -> None:
+            try:
+                assert threading.current_thread() is not threading.main_thread()
+                rs = RuntimeServices()
+                assert isinstance(rs._stop_event, threading.Event)
+                assert rs._stop_event.is_set() is False
+                assert rs._started is False
+                assert rs._openvino_futures == {}
+                assert set(rs._openvino_model_locks.keys()) == set(nte_services._OPENVINO_MODELS.keys())
+                assert rs.get_openvino_detector("target", wait=False) is None
+
+                rs.start(preload_models=())
+                assert rs._started is True
+                rs.stop()
+                assert rs._stop_event.is_set() is True
+
+                g = Globals(exit_event)
+                globals_holder.append(g)
+                assert isinstance(g._runtime_services, RuntimeServices)
+                assert set(g._runtime_services._openvino_model_locks.keys()) == set(
+                    nte_services._OPENVINO_MODELS.keys()
+                )
+                assert g._runtime_services._stop_event.is_set() is False
+                g.stop()
+                assert g._runtime_services._stop_event.is_set() is True
+                worker_result["ok"] = True
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        worker = threading.Thread(target=_worker, name="HeadlessTaskWorker")
+        worker.start()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive()
+        assert not worker_errors, f"Worker thread failed: {worker_errors[0]!r}"
+        assert worker_result.get("ok") is True
+    finally:
+        for g in globals_holder:
+            try:
+                communicate.start_success.disconnect(g._start_runtime_services)
+            except Exception:
+                pass
+        exit_event.set()
+        uninstall_hooks()
+
+    # Verify uninstall_hooks() restores the original main-thread guard cleanly.
+    restored_errors: list[BaseException] = []
+
+    def _post_uninstall_worker() -> None:
+        try:
+            RuntimeServices()
+        except BaseException as exc:
+            restored_errors.append(exc)
+
+    worker_after = threading.Thread(target=_post_uninstall_worker, name="HeadlessTaskWorker")
+    worker_after.start()
+    worker_after.join(timeout=10.0)
+    assert not worker_after.is_alive()
+    assert len(restored_errors) == 1
+    assert isinstance(restored_errors[0], RuntimeError)
+    assert "main thread" in str(restored_errors[0])
+
+
+
 
