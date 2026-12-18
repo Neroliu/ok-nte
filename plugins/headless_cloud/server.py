@@ -321,7 +321,7 @@ class HeadlessApiService:
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/code/send":
                 res = self.runtime.login_cloud.login_send_code(
-                    timeout=_parse_float_param(payload.get("timeout"), 4.0, name="timeout", min_val=0.5),
+                    timeout=_parse_float_param(payload.get("timeout"), 6.0, name="timeout", min_val=0.5),
                     poll_interval=_parse_float_param(payload.get("poll_interval"), 0.4, name="poll_interval", min_val=0.05),
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
@@ -363,6 +363,7 @@ class HeadlessApiService:
                     area_code_id=_parse_int_param(
                         payload.get("area_code_id") or payload.get("areaCodeId"), 1, name="area_code_id", min_val=1
                     ),
+                    app_id=str(payload.get("app_id") or payload.get("appId") or ""),
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/wanmei/submit":
@@ -379,6 +380,7 @@ class HeadlessApiService:
                     area_code_id=_parse_int_param(
                         payload.get("area_code_id") or payload.get("areaCodeId"), 1, name="area_code_id", min_val=1
                     ),
+                    app_id=str(payload.get("app_id") or payload.get("appId") or ""),
                     account_tag=tag,
                     browser_starter=(lambda t: self.runtime.ensure_login_browser_started(account_tag=t)) if auto_start else None,
                     timeout=_parse_float_param(payload.get("timeout"), 12.0, name="timeout", min_val=1.0),

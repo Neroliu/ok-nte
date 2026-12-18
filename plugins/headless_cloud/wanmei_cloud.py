@@ -28,6 +28,7 @@ from plugins.headless_cloud.config_overlay import DEFAULT_CLOUD_URL, DEFAULT_MAI
 from plugins.headless_cloud.headless_browser import sanitize_account_tag
 from plugins.headless_cloud.wanmei_auth import (
     WANMEI_CAP_APP_ID,
+    WANMEI_CAPTCHA_SCRIPT_URL,
     WanmeiAuthError,
     WanmeiPassportSessionStore,
     mask_phone,
@@ -78,9 +79,15 @@ CONNECTION_ERROR_MARKERS = (
 CAPTCHA_POPUP_SELECTORS = [
     ".sliderImgBox-sec",
     ".pickTextBox-sec",
+    "[id^='sliderImgBox_sec']",
+    "[id^='pickTextBox_sec']",
     "[class*='sliderImgBox']",
     "[class*='pickTextBox']",
+    "[class*='moveCaptcha']",
+    "[class*='slideCaptcha']",
     "[class*='wanmeiCaptcha']",
+    "[class*='wm-captcha']",
+    "[class*='wm_captcha']",
     ".geetest_panel .geetest_panel_box",
     ".geetest_box",
     "[class*='captcha-popup']",
@@ -402,6 +409,17 @@ class WanmeiCloudManager:
             if (mCd) smsCountdown = parseInt(mCd[1], 10) || 0;
             const wm = window.wmpoplogin || null;
             const hasSecCode = !!(wm && wm.secCode && wm.appId);
+            const testerBox = document.querySelector('#verify-bar .tester-box');
+            let verifyBarState = 'missing';
+            if (testerBox) {
+                const cls = String(testerBox.className || '');
+                if (cls.includes('done')) verifyBarState = 'done';
+                else if (cls.includes('fail')) verifyBarState = 'fail';
+                else if (cls.includes('testing')) verifyBarState = 'testing';
+                else if (cls.includes('prepared')) verifyBarState = 'prepared';
+                else if (cls.includes('loading')) verifyBarState = 'loading';
+                else verifyBarState = 'present';
+            }
             const hasShowLogon = document.cookie.includes('showLogon=');
             const clauseAgreed = !!document.querySelector('.contract-privacy.active');
             const remindPop = document.querySelector('.remind-popup, #text-prompt');
@@ -414,6 +432,7 @@ class WanmeiCloudManager:
                 uid: uid && uid !== '--' ? uid : '',
                 has_show_logon: hasShowLogon,
                 has_sec_code: hasSecCode,
+                verify_bar_state: verifyBarState,
                 clause_agreed: clauseAgreed,
                 sms_countdown: smsCountdown,
                 code_btn_text: codeBtnText,
@@ -468,7 +487,8 @@ class WanmeiCloudManager:
 
         dialog_msg = str(getattr(cap, "_last_dialog_message", "") or "").strip()
         if dialog_msg and "已发送" not in dialog_msg:
-            self._last_login_error = dialog_msg
+            if not (dom.get("has_sec_code") and "滑块" in dialog_msg):
+                self._last_login_error = dialog_msg
 
         return {
             "connected": True,
@@ -809,6 +829,7 @@ class WanmeiCloudManager:
             "已就绪，请完成官方智能验证并获取短信验证码",
             session_id=sess.session_id,
             app_id=WANMEI_CAP_APP_ID,
+            captcha_script_url=WANMEI_CAPTCHA_SCRIPT_URL,
             area_codes=sess.area_codes,
             cap_ticket=sess.cap_ticket,
             sms_countdown=sess.sms_countdown,
@@ -822,6 +843,7 @@ class WanmeiCloudManager:
         cap_ticket: str,
         sec_code: str,
         area_code_id: int = 1,
+        app_id: str = "",
     ) -> dict[str, Any]:
         """Send SMS via id.wanmei.com using human-verified WanmeiCaptcha (capTicket + secCode)."""
         sess = self.passport_store.get(session_id)
@@ -839,6 +861,7 @@ class WanmeiCloudManager:
                 cap_ticket=cap_ticket or sess.cap_ticket,
                 sec_code=sec_code,
                 area_code_id=int(area_code_id or 1),
+                app_id=str(app_id or WANMEI_CAP_APP_ID),
             )
         except WanmeiAuthError as exc:
             self._last_login_error = str(exc)
@@ -875,6 +898,7 @@ class WanmeiCloudManager:
         cap_ticket: str,
         sec_code: str,
         area_code_id: int = 1,
+        app_id: str = "",
         account_tag: str = "default",
         browser_starter: Callable[[str], Any] | None = None,
         timeout: float = 12.0,
@@ -896,6 +920,7 @@ class WanmeiCloudManager:
                 cap_ticket=cap_ticket or sess.cap_ticket,
                 sec_code=sec_code,
                 area_code_id=int(area_code_id or 1),
+                app_id=str(app_id or WANMEI_CAP_APP_ID),
             )
         except WanmeiAuthError as exc:
             self._last_login_error = str(exc)
@@ -1029,6 +1054,283 @@ class WanmeiCloudManager:
                 }
         return None
 
+    def _find_captcha_details(self) -> dict[str, Any] | None:
+        """Locate active Wanmei / GeeTest captcha popup, including position:fixed modals and slider geometry."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return None
+        script = """([selectors, minW, minH]) => {
+            const isVis = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 2 && r.height > 2;
+            };
+            const isBackdrop = (r) =>
+                r.width >= window.innerWidth * 0.88 && r.height >= window.innerHeight * 0.88;
+            const pickModalPanel = (root) => {
+                if (!root) return null;
+                const rr = root.getBoundingClientRect();
+                if (isVis(root) && rr.width >= minW && rr.height >= minH && !isBackdrop(rr)) {
+                    return { el: root, rect: rr };
+                }
+                let best = null;
+                let bestScore = 0;
+                const nodes = root.querySelectorAll('*');
+                for (const child of nodes) {
+                    if (!isVis(child)) continue;
+                    const cr = child.getBoundingClientRect();
+                    if (cr.width < Math.max(minW, 160) || cr.height < Math.max(minH, 100)) continue;
+                    if (isBackdrop(cr)) continue;
+                    if (cr.width > 720 || cr.height > 720) continue;
+                    const hasMedia = !!child.querySelector('canvas, img');
+                    const score = (hasMedia ? 1000000 : 0) + cr.width * cr.height;
+                    if (score > bestScore) {
+                        best = { el: child, rect: cr };
+                        bestScore = score;
+                    }
+                }
+                return best;
+            };
+
+            let matched = null;
+            let matchedSel = '';
+            for (const sel of selectors) {
+                const els = document.querySelectorAll(sel);
+                for (const el of els) {
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+                    const picked = pickModalPanel(el);
+                    if (picked) {
+                        matched = picked;
+                        matchedSel = sel;
+                        break;
+                    }
+                }
+                if (matched) break;
+            }
+
+            // Fallback: when WanmeiCaptcha .tester-box is in .testing state, detect detached fixed popup on body
+            if (!matched) {
+                const tester = document.querySelector('#verify-bar .tester-box.testing');
+                if (tester) {
+                    let best = null;
+                    let bestZ = -1;
+                    for (const el of document.querySelectorAll('body > div, body > section')) {
+                        if (!isVis(el) || el.id === 'pop-login') continue;
+                        const st = window.getComputedStyle(el);
+                        const pos = String(st.position || '');
+                        if (pos !== 'fixed' && pos !== 'absolute') continue;
+                        const z = parseInt(st.zIndex || '0', 10) || 0;
+                        const picked = pickModalPanel(el);
+                        if (!picked) continue;
+                        if (!picked.el.querySelector('canvas, img')) continue;
+                        if (z >= bestZ) {
+                            best = picked;
+                            bestZ = z;
+                        }
+                    }
+                    if (best) {
+                        matched = best;
+                        matchedSel = 'wanmei-fixed-popup';
+                    }
+                }
+            }
+
+            if (!matched) return null;
+
+            const panel = matched.el;
+            const pr = matched.rect;
+            const metaText = (
+                matchedSel + ' ' +
+                String(panel.id || '') + ' ' +
+                String(panel.className || '') + ' ' +
+                String(panel.textContent || '').slice(0, 200)
+            ).toLowerCase();
+
+            // Probe slider track & thumb inside the captcha popup
+            let trackRect = null;
+            let thumbRect = null;
+            let refreshRect = null;
+            const subNodes = Array.from(panel.querySelectorAll('*'));
+            for (const el of subNodes) {
+                if (!isVis(el)) continue;
+                const r = el.getBoundingClientRect();
+                const cls = (String(el.id || '') + ' ' + String(el.className || '') + ' ' + String(el.title || '')).toLowerCase();
+                if (!refreshRect && r.width <= 56 && r.height <= 56 && (
+                    cls.includes('refresh') || cls.includes('reload') || cls.includes('reset') || cls.includes('刷新')
+                )) {
+                    refreshRect = { x: r.left, y: r.top, width: r.width, height: r.height };
+                }
+                const inLowerHalf = (r.top + r.height / 2) >= (pr.top + pr.height * 0.55);
+                if (inLowerHalf && r.width >= pr.width * 0.55 && r.height >= 16 && r.height <= 72) {
+                    if (
+                        cls.includes('track') || cls.includes('bar') || cls.includes('rail') ||
+                        cls.includes('slide') || cls.includes('groove') || cls.includes('control') ||
+                        cls.includes('bg') || cls.includes('btn-box')
+                    ) {
+                        if (!trackRect || r.top > trackRect.y) {
+                            trackRect = { x: r.left, y: r.top, width: r.width, height: r.height };
+                        }
+                    }
+                }
+            }
+            for (const el of subNodes) {
+                if (!isVis(el)) continue;
+                const r = el.getBoundingClientRect();
+                const cls = (String(el.id || '') + ' ' + String(el.className || '')).toLowerCase();
+                const inLowerHalf = (r.top + r.height / 2) >= (pr.top + pr.height * 0.55);
+                if (!inLowerHalf) continue;
+                if (r.width >= 20 && r.width <= 84 && r.height >= 20 && r.height <= 84) {
+                    const nearLeft = r.left <= (trackRect ? trackRect.x + trackRect.width * 0.35 : pr.left + pr.width * 0.35);
+                    if (nearLeft && (
+                        cls.includes('btn') || cls.includes('thumb') || cls.includes('knob') ||
+                        cls.includes('handle') || cls.includes('slider') || cls.includes('drag') ||
+                        cls.includes('move') || cls.includes('block') || cls.includes('arrow')
+                    )) {
+                        if (!thumbRect || r.left < thumbRect.x) {
+                            thumbRect = { x: r.left, y: r.top, width: r.width, height: r.height };
+                        }
+                    }
+                }
+            }
+
+            let ctype = 'unknown';
+            if (metaText.includes('picktext') || metaText.includes('依次点击') || metaText.includes('点选')) {
+                ctype = 'clicks';
+            } else if (
+                metaText.includes('slider') || metaText.includes('move') ||
+                metaText.includes('滑块') || metaText.includes('拖动') || metaText.includes('拼图') ||
+                thumbRect || trackRect
+            ) {
+                ctype = 'slider';
+            }
+
+            return {
+                selector: matchedSel,
+                x: pr.left,
+                y: pr.top,
+                width: pr.width,
+                height: pr.height,
+                type: ctype,
+                thumb: thumbRect,
+                track: trackRect,
+                refresh_btn: refreshRect,
+            };
+        }"""
+        frames = cap.evaluate_all_frames(script, [CAPTCHA_POPUP_SELECTORS, 80.0, 60.0])
+        for item in frames:
+            res = item.get("result")
+            if not (isinstance(res, dict) and float(res.get("width", 0) or 0) >= 80.0 and float(res.get("height", 0) or 0) >= 60.0):
+                continue
+            ox, oy = item.get("offset") or [0.0, 0.0]
+            ox_f, oy_f = float(ox), float(oy)
+            bx = float(res["x"]) + ox_f
+            by = float(res["y"]) + oy_f
+            bw = float(res["width"])
+            bh = float(res["height"])
+            sel = str(res.get("selector") or "")
+            ctype = str(res.get("type") or "").strip().lower()
+            if not ctype:
+                low_sel = sel.lower()
+                if "picktext" in low_sel:
+                    ctype = "clicks"
+                elif "slider" in low_sel or "move" in low_sel:
+                    ctype = "slider"
+                else:
+                    ctype = "unknown"
+
+            def _shift_rect(raw_rect: Any) -> dict[str, float] | None:
+                if not isinstance(raw_rect, dict):
+                    return None
+                try:
+                    return {
+                        "x": float(raw_rect["x"]) + ox_f,
+                        "y": float(raw_rect["y"]) + oy_f,
+                        "width": float(raw_rect["width"]),
+                        "height": float(raw_rect["height"]),
+                    }
+                except (KeyError, TypeError, ValueError):
+                    return None
+
+            thumb = _shift_rect(res.get("thumb"))
+            track = _shift_rect(res.get("track"))
+            refresh_btn = _shift_rect(res.get("refresh_btn"))
+
+            slider_meta: dict[str, Any] | None = None
+            if ctype == "slider":
+                thumb_cx = (thumb["x"] + thumb["width"] / 2.0) if thumb else (bx + min(34.0, bw * 0.12))
+                thumb_cy = (thumb["y"] + thumb["height"] / 2.0) if thumb else (by + bh - min(24.0, bh * 0.12))
+                thumb_w = thumb["width"] if thumb else min(48.0, bw * 0.16)
+                track_left = track["x"] if track else (bx + 12.0)
+                track_right = (track["x"] + track["width"]) if track else (bx + bw - 12.0)
+                max_slide = max(20.0, (track_right - thumb_w / 2.0) - thumb_cx)
+                slider_meta = {
+                    "thumb": thumb,
+                    "track": track,
+                    "start_x": thumb_cx,
+                    "start_y": thumb_cy,
+                    "max_distance_px": max_slide,
+                    "thumb_x_ratio": round(max(0.0, min(1.0, (thumb_cx - bx) / max(1.0, bw))), 4),
+                    "thumb_y_ratio": round(max(0.0, min(1.0, (thumb_cy - by) / max(1.0, bh))), 4),
+                    "track_start_x_ratio": round(max(0.0, min(1.0, (track_left - bx) / max(1.0, bw))), 4),
+                    "track_end_x_ratio": round(max(0.0, min(1.0, (track_right - bx) / max(1.0, bw))), 4),
+                }
+
+            return {
+                "box": {
+                    "selector": sel,
+                    "frame_url": item.get("url", ""),
+                    "x": bx,
+                    "y": by,
+                    "width": bw,
+                    "height": bh,
+                },
+                "type": ctype,
+                "slider": slider_meta,
+                "refresh_btn": refresh_btn,
+            }
+        return None
+
+    @staticmethod
+    def _captcha_hint(cap_info: dict[str, Any] | None) -> str:
+        if not cap_info:
+            return ""
+        ctype = cap_info.get("type")
+        if ctype == "slider":
+            return "检测到完美滑块验证：请拖动下方滑块条或在验证图上拖动滑块至缺口处"
+        if ctype == "clicks":
+            return "检测到完美点选验证：请按提示依次点击目标位置后提交"
+        return "请完成完美人机验证（滑块/点选）"
+
+    @staticmethod
+    def _call_remote_drag(
+        cap: Any,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        duration_ms: int = 480,
+        steps: int = 20,
+        human_like: bool = True,
+    ) -> bool:
+        try:
+            return bool(
+                cap.remote_drag(
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms=duration_ms,
+                    steps=steps,
+                    human_like=human_like,
+                )
+            )
+        except TypeError:
+            return bool(cap.remote_drag(x1, y1, x2, y2, duration_ms=duration_ms, steps=steps))
+
     def _find_qrcode_element(self) -> dict[str, Any] | None:
         cap = self._capture()
         if cap is None or not cap.connected():
@@ -1142,7 +1444,8 @@ class WanmeiCloudManager:
 
         st = self.inspect_state()
         dom = self._probe_wanmei_dom()
-        captcha_box = self._find_visible_box(CAPTCHA_POPUP_SELECTORS, min_w=80, min_h=60)
+        cap_info = self._find_captcha_details()
+        captcha_box = cap_info["box"] if cap_info else None
         phone_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS)
         auth = cap.get_auth_signals()
 
@@ -1156,9 +1459,9 @@ class WanmeiCloudManager:
         if logged_in:
             stage = "logged_in"
             message = "当前已处于登录状态"
-        elif captcha_box:
+        elif cap_info:
             stage = "captcha_required"
-            message = "检测到人机验证，请人工完成验证后继续"
+            message = self._captcha_hint(cap_info)
         elif dialog_visible:
             stage = "code_sent" if sms_countdown > 0 else "login_dialog_open"
             message = (
@@ -1182,12 +1485,15 @@ class WanmeiCloudManager:
             has_sdk_token=bool(dom.get("has_show_logon") or auth.get("has_token")),
             login_dialog_visible=dialog_visible,
             captcha_verified=captcha_verified,
+            verify_bar_state=str(dom.get("verify_bar_state") or ""),
             qrcode_available=False,
-            captcha_required=bool(captcha_box),
+            captcha_required=bool(cap_info),
             captcha={
-                "active": bool(captcha_box),
+                "active": bool(cap_info),
                 "box": captcha_box,
-                "hint": "请完成完美人机验证（滑块/点选）" if captcha_box else "",
+                "type": cap_info["type"] if cap_info else "",
+                "hint": self._captcha_hint(cap_info),
+                "slider": cap_info.get("slider") if cap_info else None,
             },
             sms_countdown=sms_countdown,
             error_message=err_msg,
@@ -1312,7 +1618,7 @@ class WanmeiCloudManager:
         res_btn = self._click_text_button(["获取验证码", "发送验证码", "重新获取"])
         return bool(res_btn.get("clicked"))
 
-    def login_send_code(self, *, timeout: float = 5.0, poll_interval: float = 0.4) -> dict[str, Any]:
+    def login_send_code(self, *, timeout: float = 6.0, poll_interval: float = 0.4) -> dict[str, Any]:
         """Trigger Wanmei smart/slider captcha bar if needed, then click #phone-code-btn."""
         cap = self._capture()
         if cap is None or not cap.connected():
@@ -1334,32 +1640,94 @@ class WanmeiCloudManager:
 
         # Wanmei requires #verify-bar verification before #phone-code-btn succeeds
         dom = self._probe_wanmei_dom()
+        if int(dom.get("sms_countdown") or 0) > 0:
+            st_cd = self.login_status()
+            return {**st_cd, "ok": True, "stage": "code_sent", "message": "短信验证码已在倒计时中"}
+
         if not dom.get("has_sec_code"):
-            bar = self._find_visible_box(CAPTCHA_BAR_SELECTORS, min_w=40, min_h=20)
-            if bar is not None:
-                cap.remote_click(bar["x"] + bar["width"] / 2, bar["y"] + bar["height"] / 2)
-            else:
+            # If captcha popup is already open, surface it immediately without re-clicking
+            st_existing = self.login_status()
+            if st_existing.get("captcha_required"):
+                self._last_login_stage = "captcha_required"
+                return {
+                    **st_existing,
+                    "ok": True,
+                    "stage": "captcha_required",
+                    "message": self._captcha_hint(st_existing.get("captcha")) or "已触发人机验证，请人工完成滑块/点选后继续",
+                }
+
+            bar_state = str(dom.get("verify_bar_state") or "")
+            if bar_state == "loading":
+                wait_ready = time.monotonic() + min(2.5, max(0.5, float(timeout) * 0.4))
+                while time.monotonic() < wait_ready:
+                    time.sleep(0.2)
+                    dom = self._probe_wanmei_dom()
+                    bar_state = str(dom.get("verify_bar_state") or "")
+                    if dom.get("has_sec_code") or bar_state in ("prepared", "testing", "done", "fail"):
+                        break
+
+            if bar_state == "fail":
                 cap.evaluate_js(
                     """() => {
-                        const el = document.querySelector('#verify-bar .tester-preparebox, #verify-bar .tester-box, #verify-bar');
-                        if (el) { el.click(); return true; }
+                        const retry = document.querySelector('#verify-bar .tester-retry');
+                        if (retry) { retry.click(); return true; }
+                        if (window.wmpoplogin && typeof window.wmpoplogin.getCapTicket === 'function') {
+                            window.wmpoplogin.getCapTicket();
+                            return true;
+                        }
                         return false;
                     }"""
                 )
-            wait_cap = time.monotonic() + min(3.5, max(1.2, float(timeout) * 0.6))
-            while time.monotonic() < wait_cap:
-                st_mid = self.login_status()
-                if st_mid.get("captcha_required"):
+                time.sleep(0.6)
+                dom = self._probe_wanmei_dom()
+
+            if not dom.get("has_sec_code"):
+                bar = self._find_visible_box(CAPTCHA_BAR_SELECTORS, min_w=40, min_h=20)
+                if bar is not None:
+                    cap.remote_click(bar["x"] + bar["width"] / 2, bar["y"] + bar["height"] / 2)
+                else:
+                    cap.evaluate_js(
+                        """() => {
+                            const el = document.querySelector('#verify-bar .tester-preparebox, #verify-bar .tester-box, #verify-bar');
+                            if (el) { el.click(); return true; }
+                            return false;
+                        }"""
+                    )
+                wait_cap = time.monotonic() + max(1.0, float(timeout))
+                while time.monotonic() < wait_cap:
+                    st_mid = self.login_status()
+                    if st_mid.get("captcha_required"):
+                        self._last_login_stage = "captcha_required"
+                        return {
+                            **st_mid,
+                            "ok": True,
+                            "stage": "captcha_required",
+                            "message": st_mid.get("message") or "已触发人机验证，请人工完成滑块/点选后继续",
+                        }
+                    if st_mid.get("captcha_verified"):
+                        break
+                    time.sleep(max(0.05, min(0.25, float(poll_interval))))
+
+            # Critical guard: never blindly click #phone-code-btn while WanmeiCaptcha is unverified
+            # (clicking #phone-code-btn without secCode only fires alert("请完成滑块验证")).
+            dom = self._probe_wanmei_dom()
+            if not dom.get("has_sec_code"):
+                st_unverified = self.login_status()
+                if st_unverified.get("captcha_required"):
                     self._last_login_stage = "captcha_required"
                     return {
-                        **st_mid,
+                        **st_unverified,
                         "ok": True,
                         "stage": "captcha_required",
-                        "message": "已触发人机验证，请获取验证码图片并在人工完成拖拽/点选后继续",
+                        "message": st_unverified.get("message") or "已触发人机验证，请人工完成滑块/点选后继续",
                     }
-                if st_mid.get("captcha_verified"):
-                    break
-                time.sleep(0.25)
+                self._last_login_stage = "captcha_required"
+                return {
+                    **st_unverified,
+                    "ok": False,
+                    "stage": "captcha_not_ready",
+                    "message": "完美人机验证尚未就绪或未弹出滑块，请重试或优先切换「完美验证登录」",
+                }
 
         if not self._click_send_code_button(cap):
             st_cur = self.login_status()
@@ -1377,7 +1745,7 @@ class WanmeiCloudManager:
                     **st,
                     "ok": True,
                     "stage": "captcha_required",
-                    "message": "已触发人机验证，请人工完成拖拽/点选后继续",
+                    "message": st.get("message") or "已触发人机验证，请人工完成滑块/点选后继续",
                 }
             if int(st.get("sms_countdown") or 0) > 0:
                 self._last_login_stage = "code_sent"
@@ -1389,6 +1757,19 @@ class WanmeiCloudManager:
                 }
             err = str(st.get("error_message") or "")
             if err and "已发送" not in err:
+                if "滑块" in err:
+                    if hasattr(cap, "_last_dialog_message"):
+                        cap._last_dialog_message = ""
+                    self._last_login_error = ""
+                    st_retry = self.login_status()
+                    if st_retry.get("captcha_required"):
+                        self._last_login_stage = "captcha_required"
+                        return {
+                            **st_retry,
+                            "ok": True,
+                            "stage": "captcha_required",
+                            "message": st_retry.get("message") or "请先完成完美滑块验证",
+                        }
                 return {**st, "ok": False, "stage": "send_failed", "message": f"获取验证码失败：{err}"}
             if time.monotonic() >= deadline:
                 break
@@ -1431,9 +1812,10 @@ class WanmeiCloudManager:
         cap = self._capture()
         if cap is None or not cap.connected():
             return None
-        box = self._find_visible_box(CAPTCHA_POPUP_SELECTORS, min_w=80, min_h=60)
-        if box is None:
+        cap_info = self._find_captcha_details()
+        if cap_info is None:
             return None
+        box = cap_info["box"]
         png = cap.capture_clip_png(box["x"], box["y"], box["width"], box["height"])
         return png if png else cap.capture_png()
 
@@ -1444,63 +1826,144 @@ class WanmeiCloudManager:
         *,
         wait_after: float = 1.5,
     ) -> dict[str, Any]:
-        """Forward a human CAPTCHA drag/clicks/click/refresh action, then re-check state.
+        """Forward a human CAPTCHA slide/drag/clicks/click/refresh action, then re-check state.
 
+        Accepts both viewport/relative pixel coordinates (``x1, y1, x2, y2`` / ``x, y``) and
+        box-normalized ratio coordinates (``from_x_ratio, from_y_ratio, to_x_ratio, to_y_ratio``,
+        ``x_ratio, y_ratio``, ``distance_ratio``) used by ``CloudGameUID``.
         Never solves, guesses, or automates a challenge.
         """
         cap = self._capture()
         if cap is None or not cap.connected():
             return self._login_stopped("browser_not_running", "无头浏览器未启动")
 
+        if hasattr(cap, "_last_dialog_message"):
+            cap._last_dialog_message = ""
+        self._last_login_error = ""
+
         act = str(action or "").strip().lower()
         p = params if isinstance(params, dict) else {}
-        box = self._find_visible_box(CAPTCHA_POPUP_SELECTORS, min_w=80, min_h=60)
+        cap_info = self._find_captcha_details()
+        box = cap_info["box"] if cap_info else None
+        slider_meta = cap_info.get("slider") if cap_info else None
+        refresh_btn = cap_info.get("refresh_btn") if cap_info else None
         ox = float(box["x"]) if (box and p.get("relative_to_box")) else 0.0
         oy = float(box["y"]) if (box and p.get("relative_to_box")) else 0.0
 
         try:
             if act == "refresh":
-                cap.evaluate_js(
-                    """() => {
-                        if (window.wmpoplogin && typeof window.wmpoplogin.getCapTicket === 'function') {
-                            window.wmpoplogin.getCapTicket();
-                            return true;
-                        }
-                        return false;
-                    }"""
-                )
-                self._click_text_button(["请点击重试", "刷新", "换一张"])
+                refreshed = False
+                if refresh_btn is not None:
+                    refreshed = bool(
+                        cap.remote_click(
+                            refresh_btn["x"] + refresh_btn["width"] / 2.0,
+                            refresh_btn["y"] + refresh_btn["height"] / 2.0,
+                        )
+                    )
+                if not refreshed:
+                    cap.evaluate_js(
+                        """() => {
+                            if (window.wmpoplogin && typeof window.wmpoplogin.getCapTicket === 'function') {
+                                window.wmpoplogin.getCapTicket();
+                                return true;
+                            }
+                            return false;
+                        }"""
+                    )
+                    self._click_text_button(["请点击重试", "刷新", "换一张"])
             elif act == "click":
-                cap.remote_click(float(p["x"]) + ox, float(p["y"]) + oy)
+                if "x_ratio" in p and "y_ratio" in p:
+                    if box is None:
+                        return self._login_result(False, False, "no_captcha", "当前未检测到有效人机验证弹窗")
+                    px = float(box["x"]) + max(0.0, min(1.0, float(p["x_ratio"]))) * float(box["width"])
+                    py = float(box["y"]) + max(0.0, min(1.0, float(p["y_ratio"]))) * float(box["height"])
+                else:
+                    px = float(p["x"]) + ox
+                    py = float(p["y"]) + oy
+                cap.remote_click(px, py)
             elif act == "clicks":
                 points = p.get("points")
                 if not isinstance(points, (list, tuple)) or not points:
                     return self._login_result(False, False, "invalid_params", "clicks 操作需要非空 points 列表")
                 parsed: list[tuple[float, float]] = []
                 for pt in points:
-                    if isinstance(pt, dict):
-                        px, py = float(pt["x"]), float(pt["y"])
+                    if isinstance(pt, dict) and "x_ratio" in pt and "y_ratio" in pt:
+                        if box is None:
+                            return self._login_result(False, False, "no_captcha", "当前未检测到有效人机验证弹窗")
+                        px = float(box["x"]) + max(0.0, min(1.0, float(pt["x_ratio"]))) * float(box["width"])
+                        py = float(box["y"]) + max(0.0, min(1.0, float(pt["y_ratio"]))) * float(box["height"])
+                    elif isinstance(pt, dict):
+                        px, py = float(pt["x"]) + ox, float(pt["y"]) + oy
                     elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                        px, py = float(pt[0]), float(pt[1])
+                        px, py = float(pt[0]) + ox, float(pt[1]) + oy
                     else:
                         raise ValueError("point")
-                    parsed.append((px + ox, py + oy))
+                    parsed.append((px, py))
                 for idx, (px, py) in enumerate(parsed):
                     cap.remote_click(px, py)
                     if idx < len(parsed) - 1:
                         time.sleep(0.15)
+            elif act == "slide":
+                if box is None:
+                    return self._login_result(False, False, "no_captcha", "当前未检测到有效滑块验证弹窗")
+                sx = float(slider_meta["start_x"]) if slider_meta else (float(box["x"]) + min(34.0, float(box["width"]) * 0.12))
+                sy = float(slider_meta["start_y"]) if slider_meta else (float(box["y"]) + float(box["height"]) - min(24.0, float(box["height"]) * 0.12))
+                max_slide = float(slider_meta["max_distance_px"]) if slider_meta else max(20.0, float(box["width"]) - 56.0)
+                if "distance_ratio" in p:
+                    ratio = max(0.0, min(1.0, float(p["distance_ratio"])))
+                    dx = ratio * max_slide
+                elif "to_x_ratio" in p:
+                    target_x = float(box["x"]) + max(0.0, min(1.0, float(p["to_x_ratio"]))) * float(box["width"])
+                    dx = max(0.0, min(max_slide, target_x - sx))
+                elif "distance_px" in p:
+                    dx = max(0.0, min(max_slide, float(p["distance_px"])))
+                else:
+                    raise KeyError("distance_ratio")
+                self._call_remote_drag(
+                    cap,
+                    sx,
+                    sy,
+                    sx + dx,
+                    sy,
+                    duration_ms=int(float(p.get("duration_ms", 520) or 520)),
+                    steps=int(float(p.get("steps", 22) or 22)),
+                    human_like=True,
+                )
             elif act == "drag":
-                cap.remote_drag(
-                    float(p["x1"]) + ox,
-                    float(p["y1"]) + oy,
-                    float(p["x2"]) + ox,
-                    float(p["y2"]) + oy,
-                    duration_ms=int(float(p.get("duration_ms", 420) or 420)),
+                if "from_x_ratio" in p and "from_y_ratio" in p and "to_x_ratio" in p and "to_y_ratio" in p:
+                    if box is None:
+                        return self._login_result(False, False, "no_captcha", "当前未检测到有效人机验证弹窗")
+                    fx1 = float(box["x"]) + max(0.0, min(1.0, float(p["from_x_ratio"]))) * float(box["width"])
+                    fy1 = float(box["y"]) + max(0.0, min(1.0, float(p["from_y_ratio"]))) * float(box["height"])
+                    fx2 = float(box["x"]) + max(0.0, min(1.0, float(p["to_x_ratio"]))) * float(box["width"])
+                    fy2 = float(box["y"]) + max(0.0, min(1.0, float(p["to_y_ratio"]))) * float(box["height"])
+                    # If user dragged horizontally in the puzzle image above the slider track,
+                    # preserve their exact delta dx and anchor the mousedown onto the real slider thumb.
+                    if slider_meta is not None:
+                        thumb_y = float(slider_meta["start_y"])
+                        thumb_x = float(slider_meta["start_x"])
+                        max_slide = float(slider_meta["max_distance_px"])
+                        if abs(fy1 - thumb_y) > 36.0 and (fx2 - fx1) > 8.0:
+                            dx = max(0.0, min(max_slide, fx2 - fx1))
+                            fx1, fy1, fx2, fy2 = thumb_x, thumb_y, thumb_x + dx, thumb_y
+                else:
+                    fx1 = float(p["x1"]) + ox
+                    fy1 = float(p["y1"]) + oy
+                    fx2 = float(p["x2"]) + ox
+                    fy2 = float(p["y2"]) + oy
+                self._call_remote_drag(
+                    cap,
+                    fx1,
+                    fy1,
+                    fx2,
+                    fy2,
+                    duration_ms=int(float(p.get("duration_ms", 480) or 480)),
                     steps=int(float(p.get("steps", 20) or 20)),
+                    human_like=True,
                 )
             else:
                 return self._login_result(
-                    False, False, "invalid_action", "不支持的人机验证操作，仅支持 drag/clicks/click/refresh"
+                    False, False, "invalid_action", "不支持的人机验证操作，仅支持 slide/drag/clicks/click/refresh"
                 )
         except (KeyError, TypeError, ValueError):
             return self._login_result(False, False, "invalid_params", "人机验证操作参数无效")

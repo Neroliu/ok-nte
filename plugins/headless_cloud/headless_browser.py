@@ -1033,20 +1033,53 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         duration_ms: int = 350,
         steps: int = 16,
         button: str = "left",
+        human_like: bool = False,
     ) -> bool:
         if not self.connected():
             return False
 
         async def _act() -> bool:
+            import random
+
+            sx, sy = float(x1), float(y1)
+            ex, ey = float(x2), float(y2)
+            dx, dy = ex - sx, ey - sy
             n = max(4, min(60, int(steps)))
-            await self.page.mouse.move(float(x1), float(y1))
+            await self.page.mouse.move(sx, sy)
             await self.page.mouse.down(button=button)
-            sleep_s = max(0.005, (duration_ms / 1000.0) / n)
-            for i in range(1, n + 1):
-                ratio = i / n
-                await self.page.mouse.move(float(x1) + (float(x2) - float(x1)) * ratio,
-                                           float(y1) + (float(y2) - float(y1)) * ratio)
-                await asyncio.sleep(sleep_s)
+            if human_like and (abs(dx) >= 10.0 or abs(dy) >= 10.0):
+                # Smooth ease-out deceleration with subtle natural overshoot & settle
+                # strictly targeting the human-chosen (ex, ey) destination.
+                overshoot_x = random.uniform(2.0, 5.5) * (1.0 if dx >= 0 else -1.0) if abs(dx) >= 24.0 else 0.0
+                total_s = max(0.28, float(duration_ms) / 1000.0)
+                main_steps = max(8, min(32, n))
+                settle_steps = 3 if overshoot_x else 0
+                step_sleep = total_s / max(1, main_steps + settle_steps)
+                for i in range(1, main_steps + 1):
+                    t = i / main_steps
+                    ease = 1.0 - (1.0 - t) ** 2.4
+                    jitter_x = random.uniform(-0.6, 0.6) if i < main_steps else 0.0
+                    jitter_y = random.uniform(-1.1, 1.1) if i < main_steps else 0.0
+                    cx = sx + (dx + overshoot_x) * ease + jitter_x
+                    cy = sy + dy * ease + jitter_y
+                    await self.page.mouse.move(cx, cy)
+                    await asyncio.sleep(max(0.008, step_sleep * random.uniform(0.75, 1.3)))
+                if settle_steps:
+                    start_back_x = sx + dx + overshoot_x
+                    for j in range(1, settle_steps + 1):
+                        r = j / settle_steps
+                        cx = start_back_x + (ex - start_back_x) * r
+                        cy = ey + (random.uniform(-0.5, 0.5) if j < settle_steps else 0.0)
+                        await self.page.mouse.move(cx, cy)
+                        await asyncio.sleep(max(0.012, step_sleep * random.uniform(0.9, 1.4)))
+                await self.page.mouse.move(ex, ey)
+                await asyncio.sleep(random.uniform(0.04, 0.09))
+            else:
+                sleep_s = max(0.005, (duration_ms / 1000.0) / n)
+                for i in range(1, n + 1):
+                    ratio = i / n
+                    await self.page.mouse.move(sx + dx * ratio, sy + dy * ratio)
+                    await asyncio.sleep(sleep_s)
             await self.page.mouse.up(button=button)
             return True
 

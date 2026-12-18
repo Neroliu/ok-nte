@@ -1262,3 +1262,271 @@ def test_pickle_lock_safe_catalog_nonblocking_status_and_stop_cleanup(tmp_path: 
     assert rc != 0
     assert cleanup_events == ["stop_browser", "shutdown_ok"]
     assert rt3.get_task_status()["running"] is False
+
+
+def test_oknte_slider_captcha_alignment_and_ratio_interactions(tmp_path: Path, monkeypatch):
+    """Regression tests for OK-NTE slider captcha & NTEUID-aligned Wanmei Passport login:
+    1. wanmei/prepare returns captcha_script_url & wanmei/sms/send + submit forward app_id; zero/negative expires omitted
+    2. login_send_code never blindly clicks #phone-code-btn while has_sec_code=False (prevents '请完成滑块验证' alert loop)
+    3. _find_captcha_details exposes type/slider metadata; login_interact_captcha supports slide, ratio drag (with thumb snap),
+       ratio clicks/click, and popup refresh button
+    4. HeadlessBrowserCaptureMethod.remote_drag(human_like=True) smoothly reaches exact destination
+    """
+    import threading
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+    from plugins.headless_cloud.wanmei_auth import WANMEI_CAPTCHA_SCRIPT_URL, WanmeiPassportClient
+
+    # 1. Cookie export drops expires <= 0
+    client = WanmeiPassportClient()
+    client.session.cookies.set("showLogon", "dWlk|dQ==|dA==", domain="id.wanmei.com", path="/", expires=0)
+    client.session.cookies.set("logon", "tok", domain="id.wanmei.com", path="/", expires=1999999999)
+    exported = {c["name"]: c for c in client.export_playwright_cookies()}
+    assert "expires" not in exported["showLogon"]
+    assert exported["logon"]["expires"] == 1999999999.0
+
+    # Wanmei Passport prepare exposes captcha_script_url and forwards custom app_id
+    seen_app_ids: list[str] = []
+    monkeypatch.setattr(WanmeiPassportClient, "get_area_codes", lambda self: [{"areaCodeId": 1, "areaCode": "86", "areaName": "中国内地"}])
+    monkeypatch.setattr(WanmeiPassportClient, "get_cap_ticket", lambda self: "ticket-nte-align")
+
+    def _fake_send(self, *, phone, cap_ticket, sec_code, area_code_id=1, app_id="20047"):
+        seen_app_ids.append(str(app_id))
+        return {"code": 0}
+
+    monkeypatch.setattr(WanmeiPassportClient, "send_sms_code", _fake_send)
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "s.json",
+        configs_dir=tmp_path / "cfg",
+        logs_dir=tmp_path / "logs",
+    )
+    svc = HeadlessApiService(rt, access_token="tok")
+    hdr = "Bearer tok"
+    code, prep = svc.handle_json("POST", "/api/cloudgame/login/wanmei/prepare", body={}, auth_header=hdr)
+    assert code == 200 and prep["data"]["captcha_script_url"] == WANMEI_CAPTCHA_SCRIPT_URL
+    sid = prep["data"]["session_id"]
+
+    code, sent = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/wanmei/sms/send",
+        body={
+            "session_id": sid,
+            "phone": "13800138000",
+            "capTicket": "ticket-nte-align",
+            "secCode": "sec-ok",
+            "areaCodeId": 1,
+            "appId": "20047",
+        },
+        auth_header=hdr,
+    )
+    assert code == 200 and sent["data"]["stage"] == "code_sent"
+    assert seen_app_ids == ["20047"]
+
+    # 2 & 3. Browser fallback: rich slider popup detection + guard against premature #phone-code-btn click + ratio interactions
+    class _SliderFakeCapture(_FakeCapture):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dom["login_after_visible"] = False
+            self.dom["login_before_visible"] = True
+            self.dom["pop_login_visible"] = True
+            self.dom["has_show_logon"] = False
+            self.dom["has_sec_code"] = False
+            self.dom["verify_bar_state"] = "prepared"
+            self.dom["phone_value"] = "13800138000"
+            self.auth["has_token"] = False
+            self.text = "请输入手机号 获取验证码"
+            self.phone_code_clicks = 0
+            self.drag_calls: list[dict[str, Any]] = []
+            self.popup_mode = "none"  # "none" | "slider" | "clicks"
+            self.open_slider_on_bar_click = False
+
+        def remote_click(self, x: float, y: float, button: str = "left", delay_ms: int = 30) -> bool:
+            super().remote_click(x, y, button=button, delay_ms=delay_ms)
+            if self.open_slider_on_bar_click and self.popup_mode == "none":
+                self.popup_mode = "slider"
+            return True
+
+        def remote_drag(
+            self,
+            x1: float,
+            y1: float,
+            x2: float,
+            y2: float,
+            duration_ms: int = 350,
+            steps: int = 16,
+            button: str = "left",
+            human_like: bool = False,
+        ) -> bool:
+            self.drags.append((x1, y1, x2, y2))
+            self.drag_calls.append(
+                {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms, "steps": steps, "human_like": human_like}
+            )
+            return True
+
+        def evaluate_js(self, script: str, arg: Any = None) -> Any:
+            if "login_after_visible" not in script and "phone-code-btn" in script:
+                self.phone_code_clicks += 1
+                self.dom["sms_countdown"] = 60
+                return True
+            return super().evaluate_js(script, arg)
+
+        def evaluate_all_frames(self, script: str, arg: Any = None) -> list[dict[str, Any]]:
+            if "pickModalPanel" in script:
+                if self.popup_mode == "slider":
+                    return [
+                        {
+                            "url": self.url,
+                            "is_main": True,
+                            "offset": [0, 0],
+                            "result": {
+                                "selector": ".sliderImgBox-sec",
+                                "x": 400,
+                                "y": 200,
+                                "width": 300,
+                                "height": 220,
+                                "type": "slider",
+                                "track": {"x": 410, "y": 370, "width": 280, "height": 40},
+                                "thumb": {"x": 410, "y": 370, "width": 40, "height": 40},
+                                "refresh_btn": {"x": 665, "y": 210, "width": 24, "height": 24},
+                            },
+                        }
+                    ]
+                if self.popup_mode == "clicks":
+                    return [
+                        {
+                            "url": self.url,
+                            "is_main": True,
+                            "offset": [0, 0],
+                            "result": {
+                                "selector": ".pickTextBox-sec",
+                                "x": 500,
+                                "y": 250,
+                                "width": 300,
+                                "height": 200,
+                                "type": "clicks",
+                                "thumb": None,
+                                "track": None,
+                                "refresh_btn": None,
+                            },
+                        }
+                    ]
+                return [{"url": self.url, "is_main": True, "offset": [0, 0], "result": None}]
+            if "getBoundingClientRect" in script and isinstance(arg, list):
+                # #verify-bar box
+                return [
+                    {
+                        "url": self.url,
+                        "is_main": True,
+                        "offset": [0, 0],
+                        "result": {"selector": "#verify-bar", "x": 500, "y": 500, "width": 260, "height": 44},
+                    }
+                ]
+            return super().evaluate_all_frames(script, arg)
+
+    cap = _SliderFakeCapture()
+    store = PluginSettingsStore(path=tmp_path / "slider_cfg.json")
+    mgr = WanmeiCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs2",
+        sessions_dir=tmp_path / "sess2",
+    )
+
+    # 2a. When popup fails to appear and has_sec_code=False, login_send_code must NOT click #phone-code-btn
+    res_not_ready = mgr.login_send_code(timeout=0.15, poll_interval=0.05)
+    assert res_not_ready["ok"] is False
+    assert res_not_ready["stage"] == "captcha_not_ready"
+    assert cap.phone_code_clicks == 0
+
+    # 2b. When clicking #verify-bar opens slider popup, login_send_code returns captcha_required with slider metadata
+    cap.open_slider_on_bar_click = True
+    res_cap = mgr.login_send_code(timeout=1.0, poll_interval=0.05)
+    assert res_cap["ok"] is True
+    assert res_cap["stage"] == "captcha_required"
+    assert res_cap["captcha_required"] is True
+    assert res_cap["captcha"]["type"] == "slider"
+    assert res_cap["captcha"]["slider"]["start_x"] == 430.0
+    assert res_cap["captcha"]["slider"]["start_y"] == 390.0
+    assert res_cap["captcha"]["slider"]["max_distance_px"] == 240.0
+    assert cap.phone_code_clicks == 0
+
+    # 3a. action="slide" with distance_ratio=0.5 drags from thumb center (430, 390) by 120px with human_like=True
+    res_slide = mgr.login_interact_captcha("slide", {"distance_ratio": 0.5}, wait_after=0)
+    assert res_slide["stage"] == "captcha_still_required"
+    assert cap.drag_calls[-1]["x1"] == 430.0
+    assert cap.drag_calls[-1]["y1"] == 390.0
+    assert cap.drag_calls[-1]["x2"] == 550.0
+    assert cap.drag_calls[-1]["y2"] == 390.0
+    assert cap.drag_calls[-1]["human_like"] is True
+
+    # 3b. action="drag" with CloudGameUID ratio coords in upper puzzle image snaps to real slider thumb preserving dx
+    # from_x_ratio=0.1 -> 430, to_x_ratio=0.6 -> 580 (dx=150), from_y_ratio=0.3 -> 266 (above track y=390)
+    res_ratio_drag = mgr.login_interact_captcha(
+        "drag",
+        {"from_x_ratio": 0.1, "from_y_ratio": 0.3, "to_x_ratio": 0.6, "to_y_ratio": 0.3},
+        wait_after=0,
+    )
+    assert res_ratio_drag["stage"] == "captcha_still_required"
+    assert cap.drag_calls[-1]["x1"] == 430.0
+    assert cap.drag_calls[-1]["y1"] == 390.0
+    assert cap.drag_calls[-1]["x2"] == 580.0
+    assert cap.drag_calls[-1]["y2"] == 390.0
+
+    # 3c. action="refresh" clicks detected refresh_btn center (677, 222)
+    cap.clicks.clear()
+    res_ref = mgr.login_interact_captcha("refresh", {}, wait_after=0)
+    assert res_ref["ok"] is True and res_ref["stage"] == "captcha_refreshed"
+    assert cap.clicks == [(677.0, 222.0, "left")]
+
+    # 3d. action="clicks" with CloudGameUID x_ratio/y_ratio coords + auto-send SMS after verification passes
+    cap.popup_mode = "clicks"
+    cap.clicks.clear()
+
+    def _pass_on_second_click(x: float, y: float, button: str = "left", delay_ms: int = 30) -> bool:
+        _SliderFakeCapture.remote_click(cap, x, y, button=button, delay_ms=delay_ms)
+        if len(cap.clicks) >= 2:
+            cap.popup_mode = "none"
+            cap.dom["has_sec_code"] = True
+        return True
+
+    cap.remote_click = _pass_on_second_click  # type: ignore[method-assign]
+    res_clicks = mgr.login_interact_captcha(
+        "clicks",
+        {"points": [{"x_ratio": 0.2, "y_ratio": 0.5}, {"x_ratio": 0.8, "y_ratio": 0.25}]},
+        wait_after=0,
+    )
+    assert res_clicks["ok"] is True
+    assert res_clicks["stage"] == "captcha_passed_code_sent"
+    assert cap.clicks == [(560.0, 350.0, "left"), (740.0, 300.0, "left")]
+    assert cap.phone_code_clicks == 1
+
+    # 4. HeadlessBrowserCaptureMethod.remote_drag(human_like=True) reaches exact (x2, y2) before up()
+    hb = HeadlessBrowserCaptureMethod({"cdp_url": ""}, threading.Event())
+    try:
+        events: list[tuple[str, Any]] = []
+
+        class _FakeMouse:
+            async def move(self, x: float, y: float) -> None:
+                events.append(("move", (round(x, 2), round(y, 2))))
+
+            async def down(self, button: str = "left") -> None:
+                events.append(("down", button))
+
+            async def up(self, button: str = "left") -> None:
+                events.append(("up", button))
+
+        class _FakePage:
+            mouse = _FakeMouse()
+
+            def is_closed(self) -> bool:
+                return False
+
+        hb.page = _FakePage()
+        ok = hb.remote_drag(100.0, 200.0, 260.0, 200.0, duration_ms=100, steps=10, human_like=True)
+        assert ok is True
+        assert events[0] == ("move", (100.0, 200.0))
+        assert events[1] == ("down", "left")
+        assert events[-2] == ("move", (260.0, 200.0))
+        assert events[-1] == ("up", "left")
+        assert len([e for e in events if e[0] == "move"]) >= 12
+    finally:
+        hb.close()

@@ -28,6 +28,7 @@ WANMEI_CLOUD_ORIGIN = "https://yh.wanmei.com"
 WANMEI_CLOUD_REFERER = "https://yh.wanmei.com/cloud/"
 WANMEI_CAP_APP_ID = "20047"
 WANMEI_CHANNEL_ID = 6514
+WANMEI_CAPTCHA_SCRIPT_URL = "https://cstatic.games.wanmei.com/captchas/ai/js/wanmeiCaptcha.min.js"
 
 # Official RSA public key shipped in https://static.games.wanmei.com/public/loginPop/js/wmpoplogin0.0.2.js
 WANMEI_CLIENT_PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
@@ -273,7 +274,9 @@ class WanmeiPassportClient:
             }
             if c.expires is not None:
                 try:
-                    entry["expires"] = float(c.expires)
+                    exp = float(c.expires)
+                    if exp > 0:
+                        entry["expires"] = exp
                 except (TypeError, ValueError):
                     pass
             out.append(entry)
