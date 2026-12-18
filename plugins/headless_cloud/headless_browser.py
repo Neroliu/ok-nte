@@ -269,6 +269,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._size = (int(res[0]), int(res[1]))
         self.headless = bool(self.config.get("headless", True))
         self.mute_audio = bool(self.config.get("mute_audio", True))
+        self.audio_capture_enabled = bool(self.config.get("audio_capture", False))
         self.capture_mode = self.config.get("capture", "webrtc")
         self.account_tag = sanitize_account_tag(self.config.get("account_tag", "default"))
         self.profile_dir = resolve_profile_dir(
@@ -303,6 +304,10 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._last_dialog_message: str = ""
         self._last_navigated_at: float = 0.0
         self._console_errors: list[str] = []
+        self._audio_lock = threading.Lock()
+        self._audio_listeners: list[Any] = []
+        self._audio_binding_page: Any = None
+        self._audio_chunks_received: int = 0
 
         # Win32-compat attributes expected by some ok-script helpers
         self.hwnd = 0
@@ -373,6 +378,70 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     def get_recent_console_errors(self, limit: int = 5) -> list[str]:
         n = max(1, int(limit or 5))
         return list(self._console_errors[-n:])
+
+    # ── WebRTC / WebAudio PCM capture bridge ──
+
+    def add_audio_listener(self, callback: Any) -> None:
+        if not callable(callback):
+            return
+        with self._audio_lock:
+            if callback not in self._audio_listeners:
+                self._audio_listeners.append(callback)
+
+    def remove_audio_listener(self, callback: Any) -> None:
+        with self._audio_lock:
+            try:
+                self._audio_listeners.remove(callback)
+            except ValueError:
+                pass
+
+    def dispatch_audio_pcm(self, b64_data: str, sample_rate: int = 48000, *, fmt: str = "int16") -> bool:
+        """Decode browser-pushed base64 PCM once and fan out to registered listeners."""
+        with self._audio_lock:
+            listeners = list(self._audio_listeners)
+        if not listeners or not b64_data:
+            return False
+        from plugins.headless_cloud.browser_audio import CAPTURE_SAMPLE_RATE, decode_pcm_base64
+
+        try:
+            sr = int(sample_rate or CAPTURE_SAMPLE_RATE)
+        except (TypeError, ValueError):
+            sr = CAPTURE_SAMPLE_RATE
+        try:
+            pcm = decode_pcm_base64(b64_data, fmt=fmt, src_rate=sr, target_rate=CAPTURE_SAMPLE_RATE)
+        except Exception as exc:
+            logger.debug("Failed decoding browser audio PCM chunk: %s", exc)
+            return False
+        if pcm.size == 0:
+            return False
+        with self._audio_lock:
+            self._audio_chunks_received += 1
+        for cb in listeners:
+            try:
+                cb(pcm, CAPTURE_SAMPLE_RATE)
+            except Exception as exc:
+                logger.debug("Audio PCM listener raised: %s", exc)
+        return True
+
+    def get_audio_tap_status(self) -> dict[str, Any]:
+        with self._audio_lock:
+            listener_count = len(self._audio_listeners)
+            chunks_received = self._audio_chunks_received
+        base: dict[str, Any] = {
+            "enabled": bool(self.audio_capture_enabled),
+            "connected": self.connected(),
+            "listeners": listener_count,
+            "chunks_received": chunks_received,
+            "page_status": None,
+        }
+        if self.audio_capture_enabled and self.connected():
+            res = self.evaluate_js(
+                "() => (window.__oknteAudioTap && typeof window.__oknteAudioTap.status === 'function') "
+                "? window.__oknteAudioTap.status() : null"
+            )
+            if isinstance(res, dict):
+                base["page_status"] = res
+        return base
 
     def start_browser(self) -> None:
         if self.connected():
@@ -621,6 +690,23 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 logger.warning("ok.device.capture_methods.browser_webrtc unavailable; using screenshot capture.")
                 self.capture_mode = "screenshot"
 
+        if self.audio_capture_enabled:
+            from plugins.headless_cloud.browser_audio import AUDIO_PCM_BINDING_NAME, AUDIO_TAP_INIT_JS
+
+            if self._audio_binding_page is not self.page:
+                def _on_audio_pcm(_source: Any, b64_data: str = "", sample_rate: int = 48000) -> None:
+                    self.dispatch_audio_pcm(b64_data, sample_rate)
+
+                try:
+                    await self.page.expose_binding(AUDIO_PCM_BINDING_NAME, _on_audio_pcm)
+                    self._audio_binding_page = self.page
+                except Exception as exc:
+                    if "already registered" in str(exc).lower():
+                        self._audio_binding_page = self.page
+                    else:
+                        logger.warning("Failed to expose browser audio PCM binding: %s", exc)
+            init_scripts.append(f"({AUDIO_TAP_INIT_JS})()")
+
         if init_scripts:
             if not self._owns_browser and self._cdp is not None:
                 for src_js in init_scripts:
@@ -654,6 +740,17 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 await self.page.evaluate(PEER_CONNECTION_REGISTRY_JS)
             except Exception:
                 pass
+        if self.audio_capture_enabled:
+            try:
+                from plugins.headless_cloud.browser_audio import AUDIO_TAP_INIT_JS
+
+                for frame in [self.page.main_frame] + [f for f in self.page.frames if f != self.page.main_frame]:
+                    try:
+                        await frame.evaluate(AUDIO_TAP_INIT_JS)
+                    except Exception:
+                        continue
+            except Exception as exc:
+                logger.debug("Initial audio tap evaluation skipped: %s", exc)
 
         logger.info("Headless browser ready at %s (%dx%d)", self.page.url, width, height)
 
@@ -739,7 +836,19 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
             old_page = self.page
             self.page = None
+            self._audio_binding_page = None
             if old_page is not None:
+                if self.audio_capture_enabled:
+                    try:
+                        from plugins.headless_cloud.browser_audio import AUDIO_TAP_STOP_JS
+
+                        for frame in list(getattr(old_page, "frames", None) or []):
+                            try:
+                                await asyncio.wait_for(frame.evaluate(AUDIO_TAP_STOP_JS), timeout=0.8)
+                            except Exception:
+                                continue
+                    except Exception:
+                        pass
                 try:
                     open_count = (
                         len([p for p in list(self.browser.pages) if not p.is_closed()])
@@ -817,6 +926,9 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
     def close(self) -> None:
         logger.info("Closing HeadlessBrowserCaptureMethod")
+        with self._audio_lock:
+            self._audio_listeners.clear()
+            self._audio_binding_page = None
         if self._webrtc is not None:
             try:
                 self._webrtc.close()

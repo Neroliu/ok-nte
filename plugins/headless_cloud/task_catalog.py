@@ -13,6 +13,7 @@ import gettext
 import importlib
 import json
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -92,25 +93,46 @@ _ROUTINE_ITEM_DEFAULT_LIST: list[dict[str, Any]] = [
 _HIDDEN_TASKS = {"LauncherTask"}
 _ALWAYS_VISIBLE_TASKS = {"DailyRoutineTask"}
 
+_PILGRIMAGE_TASK_CLASS = "AnomalyPilgrimage"
+_PILGRIMAGE_ROUTINE_ID = "anomaly_pilgrimage"
+_DAILY_ROUTINE_CONFIGS_FILE = "DailyRoutineTaskConfigs.json"
+_PILGRIMAGE_CONF_TARGET = "目标"
+_PILGRIMAGE_CONF_START_DAY = "每周开始运行日"
+_PILGRIMAGE_CONF_START_DATE = "轮换起始日期"
+_PILGRIMAGE_DAILY_ONLY_KEYS = (_PILGRIMAGE_CONF_START_DAY, _PILGRIMAGE_CONF_START_DATE)
+_PILGRIMAGE_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_PILGRIMAGE_DAILY_DEFAULTS: dict[str, Any] = {
+    _PILGRIMAGE_CONF_START_DAY: "周五",
+    _PILGRIMAGE_CONF_START_DATE: "",
+}
+_PILGRIMAGE_DAILY_DESCRIPTIONS: dict[str, str] = {
+    _PILGRIMAGE_CONF_START_DAY: "仅在日常任务中启用异象巡礼时生效：每周从哪一天开始执行",
+    _PILGRIMAGE_CONF_START_DATE: "仅在日常任务中启用异象巡礼时生效：YYYY-MM-DD 起始轮换日期，留空不偏移",
+}
+_PILGRIMAGE_DAILY_TYPES: dict[str, dict[str, Any]] = {
+    _PILGRIMAGE_CONF_START_DAY: {"type": "drop_down", "options": list(_PILGRIMAGE_WEEKDAYS)},
+}
+
 _FALLBACK_CONFIG_TASKS: dict[str, list[tuple[str, str]]] = {
     "onetime": [
-        ("src.tasks.LauncherTask", "LauncherTask"),
+        ("src.tasks.onetime.LauncherTask", "LauncherTask"),
         ("src.tasks.daily.DailyRoutineTask", "DailyRoutineTask"),
-        ("src.tasks.FishingTask", "FishingTask"),
-        ("src.tasks.AnomalyTask", "AnomalyTask"),
-        ("src.tasks.AnomalyHunter", "AnomalyHunter"),
-        ("src.tasks.AnomalyPilgrimage", "AnomalyPilgrimage"),
-        ("src.tasks.RhythmTask", "RhythmTask"),
-        ("src.tasks.OwnerSelectionTask", "OwnerSelectionTask"),
-        ("src.tasks.AutoHeistTask", "AutoHeistTask"),
-        ("src.tasks.BagelAITools", "BagelAITools"),
-        ("src.tasks.WhirlwindTask", "WhirlwindTask"),
-        ("src.tasks.DSDFarmTask", "DSDFarmTask"),
-        ("src.tasks.VolleyballTask", "VolleyballTask"),
-        ("src.tasks.DartTask", "DartTask"),
-        ("src.tasks.AutoRewindCoinTask", "AutoRewindCoinTask"),
-        ("src.tasks.AutoShopExchangeTask", "AutoShopExchangeTask"),
-        ("src.tasks.FishFrenzyTask", "FishFrenzyTask"),
+        ("src.tasks.onetime.FishingTask", "FishingTask"),
+        ("src.tasks.onetime.AnomalyTask", "AnomalyTask"),
+        ("src.tasks.onetime.AnomalyHunter", "AnomalyHunter"),
+        ("src.tasks.onetime.AnomalyPilgrimage", "AnomalyPilgrimage"),
+        ("src.tasks.onetime.RhythmTask", "RhythmTask"),
+        ("src.tasks.onetime.OwnerSelectionTask", "OwnerSelectionTask"),
+        ("src.tasks.onetime.AutoHeistTask", "AutoHeistTask"),
+        ("src.tasks.onetime.BagelAITools", "BagelAITools"),
+        ("src.tasks.onetime.WhirlwindTask", "WhirlwindTask"),
+        ("src.tasks.onetime.DSDFarmTask", "DSDFarmTask"),
+        ("src.tasks.onetime.VolleyballTask", "VolleyballTask"),
+        ("src.tasks.onetime.DartTask", "DartTask"),
+        ("src.tasks.onetime.TracklessRealmTask", "TracklessRealmTask"),
+        ("src.tasks.onetime.AutoRewindCoinTask", "AutoRewindCoinTask"),
+        ("src.tasks.onetime.AutoShopExchangeTask", "AutoShopExchangeTask"),
+        ("src.tasks.onetime.FishFrenzyTask", "FishFrenzyTask"),
         ("src.tasks.daily.DailyClaimTask", "DailyClaimTask"),
         ("src.tasks.daily.GiftTask", "GiftTask"),
         ("src.tasks.daily.CoffeeTask", "CoffeeTask"),
@@ -506,10 +528,11 @@ class TaskCatalog:
         class_name: str,
         default_cfg: dict[str, Any],
         cfg_type: dict[str, Any],
+        cfg_desc: dict[str, Any] | None = None,
     ) -> None:
         """Ensure boss-item options populate from repo_root even when process cwd != repo_root."""
-        if class_name == "AnomalyPilgrimage":
-            target_spec = cfg_type.get("目标")
+        if class_name == _PILGRIMAGE_TASK_CLASS:
+            target_spec = cfg_type.get(_PILGRIMAGE_CONF_TARGET)
             existing = (
                 target_spec.get("options_available")
                 if isinstance(target_spec, dict)
@@ -520,9 +543,16 @@ class TaskCatalog:
                 if boss_opts:
                     merged_spec = dict(target_spec) if isinstance(target_spec, dict) else {"allow_duplication": True}
                     merged_spec["options_available"] = boss_opts
-                    cfg_type["目标"] = merged_spec
-            if "目标" not in default_cfg:
-                default_cfg["目标"] = []
+                    cfg_type[_PILGRIMAGE_CONF_TARGET] = merged_spec
+            if _PILGRIMAGE_CONF_TARGET not in default_cfg:
+                default_cfg[_PILGRIMAGE_CONF_TARGET] = []
+            for key, default_val in _PILGRIMAGE_DAILY_DEFAULTS.items():
+                default_cfg.setdefault(key, default_val)
+            for key, type_spec in _PILGRIMAGE_DAILY_TYPES.items():
+                cfg_type.setdefault(key, copy.deepcopy(type_spec))
+            if isinstance(cfg_desc, dict):
+                for key, desc_text in _PILGRIMAGE_DAILY_DESCRIPTIONS.items():
+                    cfg_desc.setdefault(key, desc_text)
         elif class_name == "AnomalyHunter":
             hunter_spec = cfg_type.get("追猎目标")
             existing = (
@@ -611,7 +641,9 @@ class TaskCatalog:
             logger.debug("Lightweight stub introspect failed for %s.%s, falling back to AST: %s", module_path, class_name, e)
             meta = _introspect_task_ast(self.repo_root, module_path, class_name)
 
-        self._apply_asset_option_fallbacks(class_name, meta["default_config"], meta["config_type"])
+        self._apply_asset_option_fallbacks(
+            class_name, meta["default_config"], meta["config_type"], meta["config_description"]
+        )
         self._schema_cache[class_name] = meta
         return meta
 
@@ -620,6 +652,9 @@ class TaskCatalog:
 
     def _task_config_file(self, class_name: str) -> Path:
         return self.configs_dir / f"{class_name}.json"
+
+    def _daily_routine_configs_file(self) -> Path:
+        return self.configs_dir / _DAILY_ROUTINE_CONFIGS_FILE
 
     def _read_json(self, path: Path) -> dict[str, Any]:
         if not path.is_file():
@@ -632,7 +667,86 @@ class TaskCatalog:
 
     def _write_json(self, path: Path, data: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _read_daily_pilgrimage_entry(self, *, ok_inst: Any = None) -> dict[str, Any]:
+        disk_all = self._read_json(self._daily_routine_configs_file())
+        disk_entry = disk_all.get(_PILGRIMAGE_ROUTINE_ID)
+        merged: dict[str, Any] = dict(disk_entry) if isinstance(disk_entry, dict) else {}
+        live_daily = self._live_task_map(ok_inst).get("DailyRoutineTask")
+        live_store = getattr(live_daily, "routine_task_configs", None)
+        if isinstance(live_store, Mapping):
+            live_entry = live_store.get(_PILGRIMAGE_ROUTINE_ID)
+            if isinstance(live_entry, Mapping):
+                for k, v in live_entry.items():
+                    if k not in merged:
+                        merged[k] = _safe_clone_meta(v)
+        return merged
+
+    def _sync_daily_pilgrimage_config(
+        self,
+        *,
+        targets: list[str],
+        start_day: str,
+        start_date: str,
+        ok_inst: Any = None,
+    ) -> dict[str, Any]:
+        """Atomically sync anomaly_pilgrimage fields into DailyRoutineTaskConfigs.json & live DailyRoutineTask."""
+        daily_path = self._daily_routine_configs_file()
+        existing_all = self._read_json(daily_path)
+        if not isinstance(existing_all, dict):
+            existing_all = {}
+        existing_entry = existing_all.get(_PILGRIMAGE_ROUTINE_ID)
+        updated_entry: dict[str, Any] = dict(existing_entry) if isinstance(existing_entry, dict) else {}
+        updated_entry[_PILGRIMAGE_CONF_TARGET] = list(targets)
+        updated_entry[_PILGRIMAGE_CONF_START_DAY] = (
+            start_day if start_day in _PILGRIMAGE_WEEKDAYS else _PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DAY]
+        )
+        updated_entry[_PILGRIMAGE_CONF_START_DATE] = str(start_date or "").strip()
+        existing_all[_PILGRIMAGE_ROUTINE_ID] = updated_entry
+        self._write_json(daily_path, existing_all)
+
+        live_daily = self._live_task_map(ok_inst).get("DailyRoutineTask")
+        live_store = getattr(live_daily, "routine_task_configs", None)
+        if isinstance(live_store, dict):
+            try:
+                live_store[_PILGRIMAGE_ROUTINE_ID] = copy.deepcopy(updated_entry)
+            except Exception as exc:
+                logger.debug("Failed syncing live DailyRoutineTask.routine_task_configs: %s", exc)
+        return updated_entry
+
+    def ensure_daily_pilgrimage_config_synced(self, *, ok_inst: Any = None) -> bool:
+        """Backfill DailyRoutineTaskConfigs['anomaly_pilgrimage']['目标'] from AnomalyPilgrimage.json if empty."""
+        standalone_cfg = self._read_json(self._task_config_file(_PILGRIMAGE_TASK_CLASS))
+        standalone_targets = standalone_cfg.get(_PILGRIMAGE_CONF_TARGET)
+        if not isinstance(standalone_targets, list) or not standalone_targets:
+            return False
+
+        daily_entry = self._read_daily_pilgrimage_entry(ok_inst=ok_inst)
+        daily_targets = daily_entry.get(_PILGRIMAGE_CONF_TARGET)
+        if isinstance(daily_targets, list) and len(daily_targets) > 0:
+            return False
+
+        start_day = str(
+            daily_entry.get(_PILGRIMAGE_CONF_START_DAY) or _PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DAY]
+        )
+        start_date = str(
+            daily_entry.get(_PILGRIMAGE_CONF_START_DATE, _PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DATE])
+            or ""
+        ).strip()
+        self._sync_daily_pilgrimage_config(
+            targets=[str(x) for x in standalone_targets if x is not None and str(x).strip()],
+            start_day=start_day,
+            start_date=start_date,
+            ok_inst=ok_inst,
+        )
+        logger.info(
+            "Backfilled DailyRoutineTaskConfigs['anomaly_pilgrimage']['目标'] from AnomalyPilgrimage.json (%d target(s)).",
+            len(standalone_targets),
+        )
+        return True
 
     def _live_task_map(self, ok_inst: Any) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -663,6 +777,9 @@ class TaskCatalog:
                         else bool(getattr(live_obj, "visible", cls_name not in _HIDDEN_TASKS))
                     )
                     default_cfg = dict(getattr(live_obj, "default_config", {}) or {})
+                    if cls_name == _PILGRIMAGE_TASK_CLASS:
+                        for dk, dv in _PILGRIMAGE_DAILY_DEFAULTS.items():
+                            default_cfg.setdefault(dk, dv)
                 else:
                     schema = self._introspect_task_schema(mod_path, cls_name)
                     raw_name = schema["name"]
@@ -807,13 +924,25 @@ class TaskCatalog:
             live_cfg = {}
 
         if isinstance(default_cfg, dict) and isinstance(cfg_type, dict):
-            self._apply_asset_option_fallbacks(cls_name, default_cfg, cfg_type)
+            self._apply_asset_option_fallbacks(
+                cls_name,
+                default_cfg,
+                cfg_type,
+                cfg_desc if isinstance(cfg_desc, dict) else None,
+            )
         disk_cfg = self._read_json(self._task_config_file(cls_name))
         merged = {
             **(default_cfg if isinstance(default_cfg, dict) else {}),
             **(live_cfg if isinstance(live_cfg, dict) else {}),
             **disk_cfg,
         }
+        if cls_name == _PILGRIMAGE_TASK_CLASS:
+            daily_entry = self._read_daily_pilgrimage_entry(ok_inst=ok_inst)
+            for dk in _PILGRIMAGE_DAILY_ONLY_KEYS:
+                if dk in daily_entry and daily_entry[dk] is not None:
+                    merged[dk] = _safe_clone_meta(daily_entry[dk])
+            if _PILGRIMAGE_CONF_TARGET not in disk_cfg and isinstance(daily_entry.get(_PILGRIMAGE_CONF_TARGET), list):
+                merged[_PILGRIMAGE_CONF_TARGET] = list(daily_entry[_PILGRIMAGE_CONF_TARGET])
         fields = self._build_fields(
             default_cfg if isinstance(default_cfg, dict) else {},
             merged,
@@ -839,6 +968,36 @@ class TaskCatalog:
                 v = self._normalize_routine_items_value(v)
             current[real_key] = v
 
+        if cls_name == _PILGRIMAGE_TASK_CLASS:
+            raw_targets = current.get(_PILGRIMAGE_CONF_TARGET)
+            targets = [str(x) for x in raw_targets if x is not None and str(x).strip()] if isinstance(raw_targets, list) else []
+            start_day = str(
+                current.get(_PILGRIMAGE_CONF_START_DAY) or _PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DAY]
+            )
+            if start_day not in _PILGRIMAGE_WEEKDAYS:
+                start_day = _PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DAY]
+            start_date = str(current.get(_PILGRIMAGE_CONF_START_DATE, "") or "").strip()
+
+            standalone_cfg = {
+                k: v for k, v in current.items() if k not in _PILGRIMAGE_DAILY_ONLY_KEYS
+            }
+            standalone_cfg[_PILGRIMAGE_CONF_TARGET] = list(targets)
+            self._write_json(self._task_config_file(cls_name), standalone_cfg)
+            self._sync_daily_pilgrimage_config(
+                targets=targets,
+                start_day=start_day,
+                start_date=start_date,
+                ok_inst=ok_inst,
+            )
+            live = self._live_task_map(ok_inst).get(cls_name)
+            if live is not None and hasattr(live, "config"):
+                try:
+                    for k, v in standalone_cfg.items():
+                        live.config[k] = v
+                except Exception:
+                    pass
+            return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
+
         self._write_json(self._task_config_file(cls_name), current)
         live = self._live_task_map(ok_inst).get(cls_name)
         if live is not None and hasattr(live, "config"):
@@ -853,6 +1012,26 @@ class TaskCatalog:
         detail = self.get_task_config_detail(task_id, ok_inst=ok_inst)
         cls_name = detail["class_name"]
         defaults = {f["key"]: _safe_clone_meta(f["default"]) for f in detail["fields"] if f["default"] is not None}
+        if cls_name == _PILGRIMAGE_TASK_CLASS:
+            standalone_defaults = {
+                k: v for k, v in defaults.items() if k not in _PILGRIMAGE_DAILY_ONLY_KEYS
+            }
+            standalone_defaults.setdefault(_PILGRIMAGE_CONF_TARGET, [])
+            self._write_json(self._task_config_file(cls_name), standalone_defaults)
+            self._sync_daily_pilgrimage_config(
+                targets=[],
+                start_day=_PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DAY],
+                start_date=_PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DATE],
+                ok_inst=ok_inst,
+            )
+            live = self._live_task_map(ok_inst).get(cls_name)
+            if live is not None and hasattr(live, "config"):
+                try:
+                    for k, v in standalone_defaults.items():
+                        live.config[k] = v
+                except Exception:
+                    pass
+            return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
         self._write_json(self._task_config_file(cls_name), defaults)
         live = self._live_task_map(ok_inst).get(cls_name)
         if live is not None and hasattr(live, "config"):

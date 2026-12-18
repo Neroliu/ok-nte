@@ -2832,7 +2832,8 @@ def test_runtime_services_and_globals_worker_thread_init():
     try:
         res = install_hooks()
         assert res["nte_runtime_services_init"] is True
-        assert res["nte_sound_noop"] is True
+        assert res["nte_sound_context"] is True
+        assert res["nte_sound_capture"] is True
 
         def _worker() -> None:
             try:

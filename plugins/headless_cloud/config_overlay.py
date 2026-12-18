@@ -45,6 +45,7 @@ DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
         "url": "",  # empty -> DEFAULT_CLOUD_URL
         "headless": True,
         "mute_audio": True,
+        "audio_capture": True,
         "resolution": [1920, 1080],
         "executable_path": "",
         "channels": ["msedge", "chrome", "chromium"],
@@ -255,6 +256,8 @@ class PluginSettingsStore:
             data["cloud"]["headless"] = _parse_bool(env["OKNTE_HEADLESS"])
         if env.get("OKNTE_MUTE_AUDIO") is not None:
             data["cloud"]["mute_audio"] = _parse_bool(env["OKNTE_MUTE_AUDIO"])
+        if env.get("OKNTE_AUDIO_CAPTURE") is not None:
+            data["cloud"]["audio_capture"] = _parse_bool(env["OKNTE_AUDIO_CAPTURE"])
         if "OKNTE_BROWSER_PATH" in env:
             data["cloud"]["executable_path"] = env["OKNTE_BROWSER_PATH"].strip()
         if "OKNTE_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
@@ -458,6 +461,7 @@ def build_headless_ok_config(
     browser_cfg["resolution"] = (w, h)
     browser_cfg["headless"] = bool(cloud.get("headless", True))
     browser_cfg["mute_audio"] = bool(cloud.get("mute_audio", True))
+    browser_cfg["audio_capture"] = bool(cloud.get("audio_capture", True))
     browser_cfg["capture"] = cloud.get("capture") or browser_cfg.get("capture", "webrtc")
     browser_cfg["fake_pointer_lock"] = bool(cloud.get("fake_pointer_lock", True))
     browser_cfg["account_tag"] = cloud.get("account_tag") or "default"

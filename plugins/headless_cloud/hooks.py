@@ -363,12 +363,82 @@ def install_hooks(
         logger.debug("Skipping OgMixin foreground hook: %s", e)
         installed["nte_foreground"] = False
 
-    # 4. RuntimeServices worker-thread construction & headless sound loopback guard
+    # 4. RuntimeServices worker-thread construction & headless WebRTC browser audio capture
     # Upstream RuntimeServices.__init__ enforces main-thread construction solely for Windows
     # comtypes atexit cleanup, which breaks HeadlessRuntime's background HeadlessTaskWorker.
     try:
+        import importlib.util
+
+        from plugins.headless_cloud.browser_audio import (
+            BrowserWebRTCAudioCaptureSource,
+            load_wav_mono_float32,
+        )
+
+        # 4a. Provide lightweight scipy/wave WAV loader when librosa is unavailable or stubbed.
+        librosa_mod = sys.modules.get("librosa")
+        try:
+            librosa_spec = importlib.util.find_spec("librosa")
+        except ValueError:
+            librosa_spec = None
+        is_real_librosa = librosa_spec is not None and bool(getattr(librosa_mod, "__file__", None) or getattr(librosa_spec, "origin", None))
+        if not is_real_librosa:
+            if librosa_mod is None:
+                import types
+
+                librosa_mod = types.ModuleType("librosa")
+                sys.modules["librosa"] = librosa_mod
+            if hasattr(librosa_mod, "load"):
+                _patch(librosa_mod, "load", load_wav_mono_float32)
+            else:
+                setattr(librosa_mod, "load", load_wav_mono_float32)
+            installed["nte_librosa_fallback"] = True
+        else:
+            installed["nte_librosa_fallback"] = False
+
+        # 4b. Route SoundListener audio capture to headless Chromium WebRTC/WebAudio PCM.
+        import src.sound_trigger.capture as sound_capture_mod
+        import src.sound_trigger.SoundListener as sound_listener_mod
+
+        def _headless_create_capture_source(
+            mode: str = sound_capture_mod.MODE_PROCESS,
+            *,
+            process_name: str | None = None,
+            hwnd: int | None = None,
+        ) -> Any:
+            if mode != sound_capture_mod.MODE_PROCESS:
+                raise ValueError(f"Unsupported audio capture mode: {mode}")
+            return BrowserWebRTCAudioCaptureSource(
+                capture_getter=_get_active_capture,
+                process_name=process_name or "headless-browser",
+                hwnd=hwnd,
+            )
+
+        _patch(sound_capture_mod, "create_capture_source", _headless_create_capture_source)
+        _patch(sound_listener_mod, "create_capture_source", _headless_create_capture_source)
+        installed["nte_sound_capture"] = True
+    except Exception as e:
+        logger.debug("Skipping browser sound capture hook: %s", e)
+        installed["nte_sound_capture"] = False
+        installed.setdefault("nte_librosa_fallback", False)
+
+    try:
+        from concurrent.futures import CancelledError
+
         import src.runtime.services as nte_services
         from src.runtime.services import RuntimeServices
+
+        repo_root = Path(__file__).resolve().parents[2]
+
+        def _resolve_sound_asset(filename: str) -> str:
+            try:
+                from ok import get_path_relative_to_exe
+
+                candidate = Path(get_path_relative_to_exe("assets", "sounds", filename))
+                if candidate.is_file():
+                    return str(candidate)
+            except Exception:
+                pass
+            return str(repo_root / "assets" / "sounds" / filename)
 
         def _headless_runtime_services_init(self_rs: Any) -> None:
             self_rs._stop_event = threading.Event()
@@ -379,24 +449,76 @@ def install_hooks(
                 model: threading.Lock() for model in nte_services._OPENVINO_MODELS
             }
 
+        def _headless_init_sound_context(self_rs: Any) -> None:
+            if self_rs._stop_event.is_set():
+                return
+            context = None
+            try:
+                from src.sound_trigger.SoundCombatContext import SoundCombatContext
+
+                if self_rs._stop_event.is_set():
+                    return
+                context = SoundCombatContext()
+                context.setup(
+                    task=None,
+                    sample_path=_resolve_sound_asset("dodge.wav"),
+                    counter_attack_sample_path=_resolve_sound_asset("counter.wav"),
+                    initialization_stop_event=self_rs._stop_event,
+                )
+                if self_rs._stop_event.is_set():
+                    return
+                if context.enter() and not self_rs._stop_event.is_set():
+                    logger.info("SoundCombatContext initialized globally (headless browser WebRTC audio)")
+                    self_rs._stop_event.wait()
+            except CancelledError:
+                logger.debug("Headless SoundCombatContext initialization cancelled during stop.")
+            except Exception:
+                if not self_rs._stop_event.is_set():
+                    logger.exception("Failed to initialize headless SoundCombatContext")
+            finally:
+                if context is not None:
+                    try:
+                        context.shutdown()
+                    except Exception:
+                        logger.exception("Failed to shut down headless SoundCombatContext")
+
         _patch(RuntimeServices, "__init__", _headless_runtime_services_init)
-        _patch(RuntimeServices, "_init_sound_context", lambda self_rs: None)
+        _patch(RuntimeServices, "_init_sound_context", _headless_init_sound_context)
         installed["nte_runtime_services_init"] = True
-        installed["nte_sound_noop"] = True
+        installed["nte_sound_context"] = True
     except Exception as e:
         logger.debug("Skipping RuntimeServices hook: %s", e)
         installed["nte_runtime_services_init"] = False
-        installed["nte_sound_noop"] = False
+        installed["nte_sound_context"] = False
 
-    if sys.platform != "win32":
-        try:
-            from src.game_window import GameWindowMonitor
+    try:
+        from src.game_window import GameWindow, GameWindowMonitor
 
-            _patch(GameWindowMonitor, "_watch_browser", lambda self_gwm, exit_event=None: None)
-            installed["nte_game_window_monitor"] = True
-        except Exception as e:
-            logger.debug("Skipping GameWindowMonitor hook: %s", e)
-            installed["nte_game_window_monitor"] = False
+        def _headless_watch_browser(self_gwm: Any, exit_event: Any = None) -> None:
+            lock = getattr(self_gwm, "_lock", None)
+            if lock is None:
+                return
+            window = GameWindow(exe="headless-browser", hwnd=0, foreground=True, _pid=os.getpid())
+            try:
+                while exit_event is None or not exit_event.is_set():
+                    with lock:
+                        if not getattr(self_gwm, "_browser_selected", False):
+                            self_gwm._worker = None
+                            return
+                    self_gwm._publish(window, browser=True)
+                    if exit_event is None:
+                        return
+                    exit_event.wait(0.5)
+            finally:
+                with lock:
+                    if getattr(self_gwm, "_worker", None) is threading.current_thread():
+                        self_gwm._worker = None
+
+        _patch(GameWindowMonitor, "_watch_browser", _headless_watch_browser)
+        installed["nte_game_window_monitor"] = True
+    except Exception as e:
+        logger.debug("Skipping GameWindowMonitor hook: %s", e)
+        installed["nte_game_window_monitor"] = False
 
     # 5. In-game OCR maintenance guard on OCR.ocr
     if maintenance_checker is not None:

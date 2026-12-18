@@ -269,15 +269,26 @@ class HeadlessRuntime:
     def get_login_capture(self) -> HeadlessBrowserCaptureMethod | None:
         return self._login_browser_capture if self.has_dedicated_login_browser() else self._browser_capture
 
-    def _build_browser_cfg(self, cloud_cfg: dict[str, Any], *, account_tag: str, cdp_url: str) -> dict[str, Any]:
+    def _build_browser_cfg(
+        self,
+        cloud_cfg: dict[str, Any],
+        *,
+        account_tag: str,
+        cdp_url: str,
+        audio_capture: bool | None = None,
+    ) -> dict[str, Any]:
         res = tuple(cloud_cfg.get("resolution") or (1920, 1080))
         if int(res[0]) < 1920 or int(res[1]) < 1080:
             res = (1920, 1080)
+        enable_audio = (
+            bool(cloud_cfg.get("audio_capture", True)) if audio_capture is None else bool(audio_capture)
+        )
         return {
             "url": cloud_cfg.get("url") or DEFAULT_CLOUD_URL,
             "resolution": (int(res[0]), int(res[1])),
             "headless": bool(cloud_cfg.get("headless", True)),
             "mute_audio": bool(cloud_cfg.get("mute_audio", True)),
+            "audio_capture": enable_audio,
             "capture": cloud_cfg.get("capture") or "webrtc",
             "fake_pointer_lock": bool(cloud_cfg.get("fake_pointer_lock", True)),
             "account_tag": account_tag,
@@ -330,7 +341,12 @@ class HeadlessRuntime:
                 need_start = True
 
             if need_start:
-                browser_cfg = self._build_browser_cfg(cloud_cfg, account_tag=effective_tag, cdp_url=login_cdp_url)
+                browser_cfg = self._build_browser_cfg(
+                    cloud_cfg,
+                    account_tag=effective_tag,
+                    cdp_url=login_cdp_url,
+                    audio_capture=False,
+                )
                 cap = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
                 try:
                     cap.start_browser()
@@ -1241,6 +1257,11 @@ class HeadlessRuntime:
 
     def _execute_single_ok_task(self, ok_inst: Any, task_selector: str | int) -> None:
         task_obj, is_trigger = ok_inst.get_task(task_selector)
+        if type(task_obj).__name__ == "DailyRoutineTask":
+            try:
+                self.catalog.ensure_daily_pilgrimage_config_synced(ok_inst=ok_inst)
+            except Exception as exc:
+                logger.debug("Pre-run DailyRoutineTask pilgrimage config backfill skipped: %s", exc)
         if hasattr(ok_inst, "exit_event") and ok_inst.exit_event.is_set():
             ok_inst.exit_event.clear()
 
@@ -1420,6 +1441,11 @@ class HeadlessRuntime:
         path = self._safe_config_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if name == "AnomalyPilgrimage":
+            try:
+                self.catalog.ensure_daily_pilgrimage_config_synced(ok_inst=self._ok_instance)
+            except Exception as exc:
+                logger.debug("Post-write AnomalyPilgrimage daily config sync skipped: %s", exc)
         return data
 
     # ── SRA/OKWW-aligned Operator remote call interface ──

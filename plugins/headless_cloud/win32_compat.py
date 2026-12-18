@@ -677,14 +677,23 @@ def install_win32_compat(force: bool = False) -> bool:
             super().__init__(winerror, *args)
             self.winerror = winerror
 
-    class _DummyGUID(_DummyBase):
-        pass
+    class _DummyGUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+        def __init__(self, name: Any = None, *args: Any, **kwargs: Any):
+            super().__init__()
+            self._name = name
 
     class _DummyCOMObject(_DummyBase):
         pass
 
-    class _DummyIUnknown(_DummyBase):
-        pass
+    class _DummyIUnknown(ctypes.Structure):
+        _fields_: list[tuple[str, Any]] = []
 
     stub_specs: dict[str, dict[str, Any]] = {
         "pywintypes": {"error": _Win32Error},
@@ -802,6 +811,7 @@ def install_win32_compat(force: bool = False) -> bool:
         },
         "comtypes": {
             "CLSCTX_ALL": 0,
+            "HRESULT": ctypes.c_long,
             "CoInitialize": lambda: None,
             "CoUninitialize": lambda: None,
             "COMMETHOD": _NoOpCallable("comtypes.COMMETHOD", ()),
@@ -824,8 +834,13 @@ def install_win32_compat(force: bool = False) -> bool:
             "OutputStream": _DummyBase,
         }
     if importlib.util.find_spec("librosa") is None and "librosa" not in sys.modules:
+        def _fallback_librosa_load(path: str, sr: int | None = 22050, mono: bool = True, **kwargs: Any) -> Any:
+            from plugins.headless_cloud.browser_audio import load_wav_mono_float32
+
+            return load_wav_mono_float32(path, sr=sr, mono=mono, **kwargs)
+
         stub_specs["librosa"] = {
-            "load": _NoOpCallable("librosa.load", ([], 0)),
+            "load": _fallback_librosa_load,
         }
 
     # On headless Linux without X11 DISPLAY (or whenever pynput/pyautogui are not installed),
