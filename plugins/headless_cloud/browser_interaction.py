@@ -12,6 +12,7 @@ logger = logging.getLogger("headless_cloud.browser_interaction")
 
 CLICK_HOVER_SETTLE_SEC = 0.05
 MIN_CLICK_HOLD_SEC = 0.05
+MIN_KEY_HOLD_SEC = 0.05
 MOUSE_DOWN_HOVER_SETTLE_SEC = 0.03
 SCROLL_HOVER_SETTLE_SEC = 0.02
 REPEAT_CLICK_DIAG_THRESHOLD = 5
@@ -48,6 +49,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         self.activated = True
         self._pressed_keys: dict[str, int] = {}
         self._mouse_button_down = False
+        self._pointer_initialized = False
         self._click_count: int = 0
         self._last_click_pos: tuple[int, int] | None = None
         self._repeat_click_count: int = 0
@@ -109,6 +111,15 @@ class NteBrowserInteraction(_OkBrowserInteraction):
     def _normalize_key(self, key: Any) -> str:
         k = str(key).lower()
         return "esc" if k in ("esc", "escape") else k
+
+    def send_key(self, key: Any, down_time: float = 0.02) -> None:
+        mapped_key = self._map_key(key)
+        hold_sec = max(MIN_KEY_HOLD_SEC, float(down_time or 0.0))
+
+        async def _act() -> None:
+            await self.capture.page.keyboard.press(mapped_key, delay=hold_sec * 1000.0)
+
+        self._run_action(_act())
 
     def send_key_down(self, key: Any, activate: bool = True) -> bool:
         mapped_key = self._map_key(key)
@@ -200,9 +211,21 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         except Exception as exc:
             logger.debug("Browser click diagnostic skipped (%s): %s", reason, exc)
 
+    async def _ensure_pointer_inside_surface(self) -> None:
+        if self._pointer_initialized:
+            return
+        vw = int(getattr(self.capture, "width", 0) or 1920)
+        vh = int(getattr(self.capture, "height", 0) or 1080)
+        cx = max(1, vw // 2)
+        cy = max(1, vh // 2)
+        await self._move_with_delta(float(cx), float(cy))
+        await asyncio.sleep(MOUSE_DOWN_HOVER_SETTLE_SEC)
+        self._pointer_initialized = True
+
     def move(self, x: int, y: int) -> None:
         async def _act() -> None:
             await self._move_with_delta(x, y)
+            self._pointer_initialized = True
 
         self._run_action(_act())
 
@@ -212,7 +235,10 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             if x != -1 and y != -1:
                 await self._move_with_delta(x, y)
+                self._pointer_initialized = True
                 await asyncio.sleep(SCROLL_HOVER_SETTLE_SEC)
+            else:
+                await self._ensure_pointer_inside_surface()
             await self.capture.page.mouse.wheel(0, pixel_amount)
 
         self._run_action(_act())
@@ -224,7 +250,10 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             if x != -1 and y != -1:
                 await self._move_with_delta(x, y)
+                self._pointer_initialized = True
                 await asyncio.sleep(MOUSE_DOWN_HOVER_SETTLE_SEC)
+            else:
+                await self._ensure_pointer_inside_surface()
             await self.capture.page.mouse.down(button=button)
 
         self._run_action(_act())
@@ -276,7 +305,10 @@ class NteBrowserInteraction(_OkBrowserInteraction):
             mouse = self.capture.page.mouse
             if x != -1 and y != -1:
                 await self._move_with_delta(x, y)
+                self._pointer_initialized = True
                 await asyncio.sleep(CLICK_HOVER_SETTLE_SEC)
+            else:
+                await self._ensure_pointer_inside_surface()
             await mouse.down(button=button)
             try:
                 await asyncio.sleep(hold_sec)

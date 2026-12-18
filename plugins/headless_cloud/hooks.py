@@ -10,6 +10,8 @@ import logging
 import os
 import sys
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,6 +24,200 @@ logger = logging.getLogger("headless_cloud.hooks")
 _ORIGINALS: dict[tuple[Any, str], Any] = {}
 _ACTIVE = False
 _ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None
+
+COMBAT_STALL_DIAG_THRESHOLD_SEC = 10.0
+COMBAT_STALL_DIAG_COOLDOWN_SEC = 30.0
+COMBAT_STALL_GAP_RESET_SEC = 3.0
+MAX_COMBAT_STALL_SCREENSHOTS = 5
+
+
+def _has_cloud_red_health_bar(task: Any) -> bool:
+    """YUV420-compression-tolerant enemy red health bar detector for headless cloud streams.
+
+    Only invoked as a fallback when upstream ``has_health_bar()`` returns False.
+    Enforces an elongated horizontal aspect ratio (width >= 6 * height) so red UI icons
+    or combat VFX blobs do not false-positive.
+    """
+    frame = getattr(task, "frame", None)
+    if frame is None:
+        return False
+    try:
+        from ok import find_color_rectangles
+        from src.utils import image_utils as iu
+
+        width = int(getattr(task, "width", 0) or frame.shape[1])
+        height = int(getattr(task, "height", 0) or frame.shape[0])
+        if width <= 0 or height <= 0:
+            return False
+
+        min_height = max(2, int(task.height_of_screen(4 / 1440)) - 1)
+        min_width = max(55, int(task.width_of_screen(80 / 2560)))
+        max_height = max(9, min_height * 4)
+        max_width = int(task.width_of_screen(200 / 2560))
+
+        cloud_hsv = iu.HSVRange((0, 150, 145), (179, 255, 255))
+        cloud_red = {"r": (185, 255), "g": (5, 95), "b": (5, 115)}
+        filtered = iu.filter_by_hsv(frame, cloud_hsv)
+        search_box = task.box_of_screen(0.0984, 0, 0.8961, 0.8944, name="cloud_health_bar")
+        boxes = find_color_rectangles(
+            filtered,
+            cloud_red,
+            min_width,
+            min_height,
+            max_width,
+            max_height,
+            box=search_box,
+        )
+        return any(getattr(b, "width", 0) >= max(1, getattr(b, "height", 1)) * 6 for b in (boxes or ()))
+    except Exception as exc:
+        logger.debug("Cloud health bar fallback check skipped: %s", exc)
+        return False
+
+
+def _save_combat_stall_screenshot(task: Any, cap: Any, logs_dir: str | Path | None) -> str:
+    """Save a bounded-count JPEG snapshot when combat entry stalls."""
+    try:
+        base_dir = Path(logs_dir).resolve() if logs_dir else Path("logs").resolve()
+        shot_dir = base_dir / "screenshots"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = shot_dir / f"combat_stall_{ts}.jpg"
+        saved = False
+
+        frame = getattr(task, "frame", None)
+        if frame is not None:
+            try:
+                import cv2
+
+                ok, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok:
+                    out_path.write_bytes(enc.tobytes())
+                    saved = True
+            except Exception:
+                saved = False
+        if not saved and cap is not None and callable(getattr(cap, "capture_jpeg", None)):
+            raw = cap.capture_jpeg(quality=80)
+            if raw:
+                out_path.write_bytes(raw)
+                saved = True
+        if not saved:
+            return ""
+
+        existing = sorted(
+            shot_dir.glob("combat_stall_*.jpg"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in existing[MAX_COMBAT_STALL_SCREENSHOTS:]:
+            try:
+                stale.unlink()
+            except Exception:
+                pass
+        return str(out_path)
+    except Exception as exc:
+        logger.debug("Failed saving combat stall screenshot: %s", exc)
+        return ""
+
+
+def _probe_dom_focus_state(cap: Any) -> dict[str, Any]:
+    if cap is None or not callable(getattr(cap, "evaluate_js", None)):
+        return {}
+    try:
+        info = cap.evaluate_js(
+            """() => {
+              const desc = (el) => {
+                if (!el) return 'null';
+                const tag = (el.tagName || '').toLowerCase();
+                const id = el.id ? '#' + el.id : '';
+                return `${tag}${id}` || 'unknown';
+              };
+              return {
+                active: desc(document.activeElement),
+                pointerLock: desc(document.pointerLockElement),
+                hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : null,
+              };
+            }"""
+        )
+        return info if isinstance(info, dict) else {}
+    except Exception:
+        return {}
+
+
+def _emit_combat_stall_diagnostic(
+    task: Any,
+    cap: Any,
+    *,
+    reason: str,
+    logs_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Emit one structured diagnostic line + bounded screenshot on combat-entry stall."""
+    def _safe(fn: Callable[[], Any], default: Any = None) -> Any:
+        try:
+            return fn()
+        except Exception as exc:
+            return f"err:{type(exc).__name__}"
+
+    target_model = getattr(task, "_TARGET_MODEL", "target")
+    ov_avail = _safe(lambda: task.openvino_available(target_model), None)
+    lv_hits = _safe(lambda: len(task.find_lv() or []), -1)
+    boss_hit = _safe(lambda: bool(task.is_boss()), False)
+    hp_hit = _safe(lambda: bool(task.has_health_bar()), False)
+    cloud_hp_hit = _safe(lambda: bool(_has_cloud_red_health_bar(task)), False)
+    target_hit = (
+        _safe(lambda: bool(task.find_target(sync=True)), False)
+        if ov_avail is True
+        else False
+    )
+    in_team = _safe(lambda: bool(task.is_in_team()), False)
+    sound_active = _safe(
+        lambda: bool(getattr(__import__("src.sound_trigger.SoundCombatContext", fromlist=["SoundCombatContext"]).SoundCombatContext(), "_is_active", False)),
+        False,
+    )
+    dom = _probe_dom_focus_state(cap)
+    frame_source = getattr(cap, "frame_source", "unknown") if cap is not None else "none"
+    video_cs = getattr(cap, "video_color_space", None) if cap is not None else None
+    shot_path = _save_combat_stall_screenshot(task, cap, logs_dir)
+
+    diag = {
+        "reason": reason,
+        "task": type(task).__name__,
+        "is_in_team": in_team,
+        "is_boss": boss_hit,
+        "find_lv": lv_hits,
+        "has_health_bar": hp_hit,
+        "cloud_health_bar": cloud_hp_hit,
+        "find_target": target_hit,
+        "openvino_available": ov_avail,
+        "frame_source": frame_source,
+        "video_color_space": video_cs,
+        "sound_ctx_active": sound_active,
+        "activeElement": dom.get("active"),
+        "pointerLockElement": dom.get("pointerLock"),
+        "hasFocus": dom.get("hasFocus"),
+        "screenshot": shot_path,
+    }
+    logger.info(
+        "Combat stall diagnostic (%s) task=%s in_team=%s is_boss=%s find_lv=%s "
+        "has_health_bar=%s cloud_health_bar=%s find_target=%s openvino=%s "
+        "frame_source=%s video_cs=%s sound_active=%s active=%s pointerLock=%s hasFocus=%s shot=%s",
+        diag["reason"],
+        diag["task"],
+        diag["is_in_team"],
+        diag["is_boss"],
+        diag["find_lv"],
+        diag["has_health_bar"],
+        diag["cloud_health_bar"],
+        diag["find_target"],
+        diag["openvino_available"],
+        diag["frame_source"],
+        diag["video_color_space"],
+        diag["sound_ctx_active"],
+        diag["activeElement"],
+        diag["pointerLockElement"],
+        diag["hasFocus"],
+        diag["screenshot"] or "none",
+    )
+    return diag
 
 
 def _patch(obj: Any, attr: str, replacement: Any) -> None:
@@ -639,6 +835,118 @@ def install_hooks(
         except Exception as e:
             logger.debug("Skipping FindFeature LLM fallback hook: %s", e)
             installed["llm_wait_feature"] = False
+
+    # 7. Combat-entry resilience (cloud YUV420 fallback + OpenVINO locked-target signal)
+    #    and gated stall diagnostics for CombatCheck / BaseCombatTask.
+    try:
+        from src.combat.BaseCombatTask import BaseCombatTask
+        from src.combat.CombatCheck import CombatCheck
+
+        orig_try_enter_combat = _ORIGINALS.get((CombatCheck, "_try_enter_combat"), CombatCheck._try_enter_combat)
+        orig_walk_until_combat = _ORIGINALS.get((BaseCombatTask, "walk_until_combat"), BaseCombatTask.walk_until_combat)
+        diag_logs_dir = logs_dir
+
+        def _maybe_log_combat_stall(self_task: Any, cap: Any, reason: str, *, force_after_walk: bool = False) -> None:
+            now = time.monotonic()
+            last_diag = float(getattr(self_task, "_headless_combat_last_diag_at", 0.0) or 0.0)
+            if now - last_diag < COMBAT_STALL_DIAG_COOLDOWN_SEC:
+                return
+            if not force_after_walk:
+                last_fail = float(getattr(self_task, "_headless_combat_last_fail_at", 0.0) or 0.0)
+                stall_since = getattr(self_task, "_headless_combat_stall_since", None)
+                if stall_since is None or (now - last_fail) > COMBAT_STALL_GAP_RESET_SEC:
+                    self_task._headless_combat_stall_since = now
+                    self_task._headless_combat_last_fail_at = now
+                    return
+                self_task._headless_combat_last_fail_at = now
+                elapsed = now - float(stall_since)
+                if elapsed < COMBAT_STALL_DIAG_THRESHOLD_SEC:
+                    return
+                reason = f"{reason}({elapsed:.1f}s)"
+            self_task._headless_combat_last_diag_at = now
+            _emit_combat_stall_diagnostic(self_task, cap, reason=reason, logs_dir=diag_logs_dir)
+
+        def _headless_try_enter_combat(self_task: Any) -> Any:
+            result = orig_try_enter_combat(self_task)
+            if result:
+                self_task._headless_combat_stall_since = None
+                self_task._headless_combat_last_fail_at = 0.0
+                return result
+
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return result
+
+            if result is None:
+                try:
+                    from src.tasks.trigger.AutoCombatTask import AutoCombatTask
+
+                    is_passive_trigger = isinstance(self_task, AutoCombatTask)
+                except Exception:
+                    is_passive_trigger = False
+
+                if not is_passive_trigger:
+                    fallback_source = ""
+                    try:
+                        in_team_ok = bool(self_task.is_in_team())
+                    except Exception:
+                        in_team_ok = False
+                    if in_team_ok:
+                        if _has_cloud_red_health_bar(self_task):
+                            fallback_source = "cloud_health_bar"
+                        else:
+                            try:
+                                if self_task.openvino_available(self_task._TARGET_MODEL):
+                                    target_res = self_task.find_target(sync=False)
+                                    if target_res and (
+                                        target_res is True or float(getattr(target_res, "confidence", 0.0)) >= 0.75
+                                    ):
+                                        fallback_source = "openvino_target"
+                            except Exception as ov_err:
+                                logger.debug("Headless combat target fallback check failed: %s", ov_err)
+
+                    if fallback_source:
+                        logger.info(
+                            "Headless cloud combat-entry fallback triggered (task=%s, source=%s)",
+                            type(self_task).__name__,
+                            fallback_source,
+                        )
+                        skip_target = not self_task.openvino_available(self_task._TARGET_MODEL)
+                        if fallback_source == "cloud_health_bar":
+                            if not self_task.target_enemy(wait=True, lv=skip_target):
+                                _maybe_log_combat_stall(self_task, cap, "in_combat_stall")
+                                return False
+                        self_task._in_combat = self_task.load_chars()
+                        if self_task._in_combat:
+                            self_task._headless_combat_stall_since = None
+                            self_task._headless_combat_last_fail_at = 0.0
+                        return self_task._in_combat
+
+            _maybe_log_combat_stall(self_task, cap, "in_combat_stall")
+            return result
+
+        def _headless_walk_until_combat(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            ret = orig_walk_until_combat(self_task, *args, **kwargs)
+            if not ret:
+                cap = _get_active_capture()
+                if cap is not None and cap.connected():
+                    _maybe_log_combat_stall(
+                        self_task,
+                        cap,
+                        "walk_until_combat_timeout",
+                        force_after_walk=True,
+                    )
+            else:
+                self_task._headless_combat_stall_since = None
+                self_task._headless_combat_last_fail_at = 0.0
+            return ret
+
+        _patch(CombatCheck, "_try_enter_combat", _headless_try_enter_combat)
+        _patch(BaseCombatTask, "walk_until_combat", _headless_walk_until_combat)
+        installed["nte_combat_cloud_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping CombatCheck/BaseCombatTask headless cloud hook: %s", e)
+        installed["nte_combat_cloud_guard"] = False
 
     _ACTIVE = True
     return installed

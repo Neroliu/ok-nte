@@ -3635,6 +3635,418 @@ def test_live_headless_chromium_welink_click_movement_guard_and_focus(tmp_path: 
                 pass
 
 
+def test_webrtc_bt709_decode_preserves_combat_red_health_bar_and_lv_colors(caplog):
+    """BT.709 limited-range I420/NV12 decoding preserves enemy red HP bar & Lv colors vs BT.601."""
+    import logging
+    import struct
+    import cv2
+    import numpy as np
+
+    from ok import Box, find_color_rectangles
+    from plugins.headless_cloud.headless_browser import (
+        CS_FLAG_FULL_RANGE,
+        CS_MATRIX_BT709,
+        HeadlessBrowserCaptureMethod,
+        WEBRTC_FORMAT_I420,
+        WEBRTC_FORMAT_NV12,
+        WEBRTC_HEADER_SIZE,
+        WEBRTC_MAGIC,
+        WEBRTC_STATUS_FRAME,
+        parse_webrtc_message,
+    )
+    from plugins.headless_cloud.win32_compat import install_win32_compat
+
+    install_win32_compat()
+    from src.combat.CombatCheck import enemy_health_color_red, enemy_health_hsv
+    from src.utils import game_filters as gf
+    from src.utils import image_utils as iu
+
+    w, h = 1920, 1080
+    src_bgr = np.full((h, w, 3), (35, 30, 45), dtype=np.uint8)
+    # 4px-tall, 96px-wide enemy red health bar in exact RGB(220, 40, 40)
+    src_bgr[400:404, 900:996] = (40, 40, 220)
+    # Red Lv text patch RGB(255, 0, 0)
+    src_bgr[350:360, 900:910] = (0, 0, 255)
+
+    # Encode as standard WebRTC H.264 BT.709 limited-range I420
+    R = src_bgr[:, :, 2].astype(np.float32)
+    G = src_bgr[:, :, 1].astype(np.float32)
+    B = src_bgr[:, :, 0].astype(np.float32)
+    Y = np.clip(np.round(16.0 + 0.182586 * R + 0.614231 * G + 0.062007 * B), 16, 235).astype(np.uint8)
+    U = np.clip(np.round(128.0 - 0.100644 * R - 0.338572 * G + 0.439216 * B), 16, 240).astype(np.uint8)
+    V = np.clip(np.round(128.0 + 0.439216 * R - 0.398942 * G - 0.040300 * B), 16, 240).astype(np.uint8)
+    U2 = cv2.resize(U, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+    V2 = cv2.resize(V, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+
+    def _pack_i420(cs_flags: int) -> bytes:
+        y_bytes = Y.tobytes()
+        u_bytes = U2.tobytes()
+        v_bytes = V2.tobytes()
+        header = struct.pack(
+            "<12I8f",
+            WEBRTC_MAGIC,
+            WEBRTC_STATUS_FRAME,
+            w,
+            h,
+            WEBRTC_FORMAT_I420,
+            0,
+            w,
+            len(y_bytes),
+            w // 2,
+            len(y_bytes) + len(u_bytes),
+            w // 2,
+            cs_flags,
+            0.0, 0.0, float(w), float(h),
+            0.0, 0.0, float(w), float(h),
+        )
+        assert len(header) == WEBRTC_HEADER_SIZE
+        return header + y_bytes + u_bytes + v_bytes
+
+    def _pack_nv12(cs_flags: int) -> bytes:
+        y_bytes = Y.tobytes()
+        uv = np.empty((h // 2, w // 2, 2), dtype=np.uint8)
+        uv[:, :, 0] = U2
+        uv[:, :, 1] = V2
+        uv_bytes = uv.tobytes()
+        header = struct.pack(
+            "<12I8f",
+            WEBRTC_MAGIC,
+            WEBRTC_STATUS_FRAME,
+            w,
+            h,
+            WEBRTC_FORMAT_NV12,
+            0,
+            w,
+            len(y_bytes),
+            w,
+            0,
+            0,
+            cs_flags,
+            0.0, 0.0, float(w), float(h),
+            0.0, 0.0, float(w), float(h),
+        )
+        return header + y_bytes + uv_bytes
+
+    search_box = Box(int(0.0984 * w), 0, int((0.8961 - 0.0984) * w), int(0.8944 * h))
+    min_h, min_w = int(h * 4 / 1440), int(w * 100 / 2560)
+    max_h, max_w = min_h * 3, int(w * 200 / 2560)
+
+    # Legacy BT.601 decode (cs_flags=0) crushes red health bar below R=210 -> 0 boxes!
+    status601, frame601, _, _, flags601 = parse_webrtc_message(_pack_i420(0))
+    assert status601 == WEBRTC_STATUS_FRAME and flags601 == 0
+    boxes601 = find_color_rectangles(
+        iu.filter_by_hsv(frame601, enemy_health_hsv),
+        enemy_health_color_red,
+        min_w,
+        min_h,
+        max_w,
+        max_h,
+        box=search_box,
+    )
+    assert len(boxes601) == 0, f"Expected BT.601 mismatch to miss RGB(220,40,40), got {boxes601}"
+
+    # Color-aware BT.709 limited decode restores exact BGR -> health bar & red Lv both match!
+    for fmt_name, payload in (("I420", _pack_i420(CS_MATRIX_BT709)), ("NV12", _pack_nv12(CS_MATRIX_BT709))):
+        status709, frame709, _, _, flags709 = parse_webrtc_message(payload)
+        assert status709 == WEBRTC_STATUS_FRAME and flags709 == CS_MATRIX_BT709
+        px = frame709[401, 940]
+        assert abs(int(px[2]) - 220) <= 2 and abs(int(px[1]) - 40) <= 2 and abs(int(px[0]) - 40) <= 2, (
+            f"{fmt_name} BT.709 decoded BGR={px.tolist()} expected ~(40,40,220)"
+        )
+        boxes709 = find_color_rectangles(
+            iu.filter_by_hsv(frame709, enemy_health_hsv),
+            enemy_health_color_red,
+            min_w,
+            min_h,
+            max_w,
+            max_h,
+            box=search_box,
+        )
+        assert len(boxes709) == 1, f"{fmt_name} BT.709 should detect red health bar, got {boxes709}"
+        lv_mask = gf.isolate_lv_to_white(frame709[345:365, 895:915])
+        assert int(cv2.countNonZero(lv_mask)) >= 80, f"{fmt_name} BT.709 should preserve red Lv pixels"
+
+    # Full-range BT.709 flag also decodes accurately
+    _, frame_full, _, _, _ = parse_webrtc_message(_pack_i420(CS_MATRIX_BT709 | CS_FLAG_FULL_RANGE))
+    assert frame_full is not None and frame_full.shape == (h, w, 3)
+
+    # _record_video_color_space logs once and deduplicates identical metadata
+    cap = HeadlessBrowserCaptureMethod({"resolution": (1920, 1080)}, exit_event=None)
+    try:
+        with caplog.at_level(logging.INFO, logger="headless_cloud.browser"):
+            meta = {"format": "I420", "primaries": "bt709", "transfer": "bt709", "matrix": "bt709", "fullRange": False, "width": 1920, "height": 1080}
+            cap._record_video_color_space(meta)
+            cap._record_video_color_space(meta)
+        cs_logs = [r.getMessage() for r in caplog.records if "WebRTC VideoFrame colorSpace:" in r.getMessage()]
+        assert len(cs_logs) == 1
+        assert "format=I420" in cs_logs[0] and "matrix=bt709" in cs_logs[0] and "fullRange=False" in cs_logs[0]
+        assert cap.video_color_space["matrix"] == "bt709"
+    finally:
+        cap.close()
+
+
+def test_headless_runtime_emits_start_success_and_activates_sound_context(tmp_path: Path):
+    """HeadlessRuntime.ensure_ok_initialized() emits communicate.start_success so SoundCombatContext starts."""
+    import logging
+    import time
+
+    from plugins.headless_cloud.runtime import HeadlessRuntime
+
+    captured: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    hc_logger = logging.getLogger("headless_cloud")
+    handler = _ListHandler()
+    hc_logger.addHandler(handler)
+    rt = HeadlessRuntime(configs_dir=tmp_path / "cfg", logs_dir=tmp_path / "logs")
+    try:
+        ok_inst = rt.ensure_ok_initialized()
+        assert getattr(ok_inst, "_headless_start_success_emitted", False) is True
+        # Idempotent: calling again does not re-emit
+        assert rt._emit_runtime_start_success(ok_inst) is False
+
+        from src.sound_trigger.SoundCombatContext import SoundCombatContext
+
+        ctx = SoundCombatContext()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not ctx._is_active:
+            time.sleep(0.05)
+
+        assert ctx._is_active is True, "SoundCombatContext did not activate after ensure_ok_initialized()"
+        assert ctx._listener is not None
+        assert any("Emitted communicate.start_success" in m for m in captured)
+        assert any("SoundCombatContext initialized globally (headless browser WebRTC audio)" in m for m in captured)
+    finally:
+        hc_logger.removeHandler(handler)
+        rt.shutdown_ok()
+        from src.sound_trigger.SoundCombatContext import SoundCombatContext
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and SoundCombatContext()._is_active:
+            time.sleep(0.05)
+        assert SoundCombatContext()._is_active is False
+
+
+def test_nte_browser_interaction_send_key_min_hold_and_center_init_on_minus_one_click():
+    """send_key enforces >=50ms hold; click(-1,-1)/mouse_down(-1,-1) initialize pointer to viewport center once."""
+    import asyncio
+    from plugins.headless_cloud.browser_interaction import (
+        MIN_KEY_HOLD_SEC,
+        NteBrowserInteraction,
+    )
+
+    events: list[tuple] = []
+
+    class FakeKeyboard:
+        async def press(self, key: str, delay: float = 0.0) -> None:
+            events.append(("key_press", key, delay))
+
+        async def down(self, key: str) -> None:
+            events.append(("key_down", key))
+
+        async def up(self, key: str) -> None:
+            events.append(("key_up", key))
+
+    class FakeMouse:
+        async def move(self, x: float, y: float) -> None:
+            events.append(("move", x, y))
+
+        async def down(self, button: str = "left") -> None:
+            events.append(("mouse_down", button))
+
+        async def up(self, button: str = "left") -> None:
+            events.append(("mouse_up", button))
+
+    class FakePage:
+        def __init__(self) -> None:
+            self.keyboard = FakeKeyboard()
+            self.mouse = FakeMouse()
+
+    class FakeCapture:
+        width = 1920
+        height = 1080
+
+        def __init__(self) -> None:
+            self.page = FakePage()
+
+        def run_in_loop(self, coro):
+            return asyncio.run(coro)
+
+    inter = NteBrowserInteraction(FakeCapture())
+
+    # 1. send_key enforces >= MIN_KEY_HOLD_SEC (50ms) and preserves longer holds
+    inter.send_key("lshift", down_time=0.02)
+    inter.send_key("e")
+    inter.send_key(1, down_time=0.12)
+    key_presses = [e for e in events if e[0] == "key_press"]
+    assert key_presses[0] == ("key_press", "ShiftLeft", MIN_KEY_HOLD_SEC * 1000.0)
+    assert key_presses[1] == ("key_press", "e", MIN_KEY_HOLD_SEC * 1000.0)
+    assert key_presses[2] == ("key_press", "1", 120.0)
+
+    # 2. First click(-1, -1, key="middle") moves pointer to viewport center (960, 540) with delta
+    events.clear()
+    inter.click(-1, -1, key="middle")
+    assert ("move", 959.0, 539.0) in events
+    assert ("move", 960.0, 540.0) in events
+    assert events.index(("move", 960.0, 540.0)) < events.index(("mouse_down", "middle"))
+    assert ("mouse_up", "middle") in events
+
+    # 3. Second click(-1, -1) does NOT re-move pointer
+    events.clear()
+    inter.click(-1, -1, key="left")
+    assert not any(e[0] == "move" for e in events)
+    assert events == [("mouse_down", "left"), ("mouse_up", "left")]
+
+    # 4. Fresh interaction mouse_down(-1, -1) also centers pointer once
+    inter2 = NteBrowserInteraction(FakeCapture())
+    events.clear()
+    inter2.mouse_down(-1, -1, key="left")
+    assert ("move", 959.0, 539.0) in events
+    assert ("move", 960.0, 540.0) in events
+    assert events[-1] == ("mouse_down", "left")
+
+
+def test_combat_entry_cloud_fallback_and_stall_diagnostic_gating(tmp_path: Path, caplog):
+    """CombatCheck hook rescues cloud-compressed combat entry and logs gated stall diagnostics."""
+    import logging
+    import time
+    import numpy as np
+
+    from ok import Box
+    from plugins.headless_cloud import hooks
+    from plugins.headless_cloud.win32_compat import install_win32_compat
+
+    install_win32_compat()
+    from src.combat.BaseCombatTask import BaseCombatTask
+    from src.combat.CombatCheck import CombatCheck
+    from src.tasks.trigger.AutoCombatTask import AutoCombatTask
+
+    class FakeCapture:
+        frame_source = "WebRTC video"
+        video_color_space = {"format": "I420", "matrix": "bt709", "fullRange": False}
+
+        def connected(self) -> bool:
+            return True
+
+        def evaluate_js(self, _script: str, _arg=None):
+            return {"active": "video#WelinkGameVideo", "pointerLock": "video#WelinkGameVideo", "hasFocus": True}
+
+        def capture_jpeg(self, quality: int = 80) -> bytes:
+            return b"\xff\xd8\xff\xd9"
+
+    class FakeDungeonTask(BaseCombatTask):
+        def __init__(self, frame: np.ndarray, *, target_ret=None, load_ok: bool = True, target_enemy_ok: bool = True):
+            self._frame = frame
+            self._in_combat = False
+            self._target_ret = target_ret
+            self._load_ok = load_ok
+            self._target_enemy_ok = target_enemy_ok
+            self.config = {}
+            self.target_enemy_calls = 0
+            self.load_chars_calls = 0
+
+        @property
+        def frame(self):
+            return self._frame
+
+        @property
+        def width(self):
+            return self._frame.shape[1]
+
+        @property
+        def height(self):
+            return self._frame.shape[0]
+
+        def width_of_screen(self, ratio):
+            return int(self.width * ratio)
+
+        def height_of_screen(self, ratio):
+            return int(self.height * ratio)
+
+        def box_of_screen(self, x1, y1, x2, y2, name=None):
+            return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height), name=name)
+
+        def draw_boxes(self, *a, **kw):
+            pass
+
+        def is_in_team(self, frame=None):
+            return True
+
+        def is_boss(self):
+            return False
+
+        def find_lv(self, frame=None, threshold=0.7):
+            return []
+
+        def openvino_available(self, model="target"):
+            return True
+
+        def find_target(self, sync=False, frame=None, force=False):
+            return self._target_ret
+
+        def target_enemy(self, wait=True, lv=True, turn=False):
+            self.target_enemy_calls += 1
+            return self._target_enemy_ok
+
+        def load_chars(self):
+            self.load_chars_calls += 1
+            return self._load_ok
+
+    class FakePassiveAutoCombat(FakeDungeonTask, AutoCombatTask):
+        def __init__(self, frame: np.ndarray):
+            FakeDungeonTask.__init__(self, frame, target_ret=Box(500, 400, 20, 20, confidence=0.9, name="target"))
+
+    fake_cap = FakeCapture()
+    logs_dir = tmp_path / "logs"
+    hooks.uninstall_hooks()
+    try:
+        installed = hooks.install_hooks(capture_getter=lambda: fake_cap, logs_dir=logs_dir)
+        assert installed.get("nte_combat_cloud_guard") is True
+
+        # 1. Compressed red health bar (R=200 < upstream 210, 3px tall) rescued by cloud fallback + target_enemy
+        frame_cloud_hp = np.full((1080, 1920, 3), (35, 30, 45), dtype=np.uint8)
+        frame_cloud_hp[400:403, 900:990] = (45, 40, 200)
+        task_hp = FakeDungeonTask(frame_cloud_hp)
+        assert task_hp.has_health_bar() is False  # upstream strict threshold misses it
+        assert CombatCheck._try_enter_combat(task_hp) is True
+        assert task_hp.target_enemy_calls == 1
+        assert task_hp.load_chars_calls == 1
+
+        # 2. High-confidence OpenVINO locked-target diamond rescues combat entry without HP/Lv
+        blank = np.full((1080, 1920, 3), (35, 30, 45), dtype=np.uint8)
+        task_ov = FakeDungeonTask(blank, target_ret=Box(940, 500, 22, 22, confidence=0.88, name="target"))
+        assert CombatCheck._try_enter_combat(task_ov) is True
+        assert task_ov.load_chars_calls == 1
+
+        # 3. Passive AutoCombatTask does NOT trigger dungeon fallback
+        passive = FakePassiveAutoCombat(frame_cloud_hp)
+        assert CombatCheck._try_enter_combat(passive) is None
+        assert passive.load_chars_calls == 0
+
+        # 4. Stall diagnostic fires once after >=10s continuous failure, saves screenshot, and respects cooldown
+        stalled = FakeDungeonTask(blank, target_ret=[])
+        with caplog.at_level(logging.INFO, logger="headless_cloud.hooks"):
+            assert CombatCheck._try_enter_combat(stalled) is None
+            # Simulate 11s continuous stall
+            stalled._headless_combat_stall_since = time.monotonic() - 11.0
+            stalled._headless_combat_last_fail_at = time.monotonic() - 0.1
+            assert CombatCheck._try_enter_combat(stalled) is None
+            # Immediate retry within 30s cooldown must NOT spam another diagnostic
+            assert CombatCheck._try_enter_combat(stalled) is None
+
+        diag_logs = [r.getMessage() for r in caplog.records if "Combat stall diagnostic" in r.getMessage()]
+        assert len(diag_logs) == 1
+        assert "video_cs=" in diag_logs[0] and "active=video#WelinkGameVideo" in diag_logs[0]
+        shots = list((logs_dir / "screenshots").glob("combat_stall_*.jpg"))
+        assert len(shots) == 1
+    finally:
+        hooks.uninstall_hooks()
+
+
+
 
 
 

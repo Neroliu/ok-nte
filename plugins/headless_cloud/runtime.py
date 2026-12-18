@@ -464,10 +464,31 @@ class HeadlessRuntime:
                 logger.debug("Error quitting OK instance: %s", e)
             try:
                 from ok import og
+                from ok.core.events import communicate
 
-                for attr in ("ok", "executor", "task_manager", "device_manager", "app", "global_config"):
+                old_my_app = getattr(og, "my_app", None)
+                start_cb = getattr(old_my_app, "_start_runtime_services", None)
+                if callable(start_cb):
+                    try:
+                        communicate.start_success.disconnect(start_cb)
+                    except Exception:
+                        pass
+                for attr in ("ok", "executor", "task_manager", "device_manager", "app", "my_app", "global_config"):
                     if hasattr(og, attr):
                         setattr(og, attr, None)
+            except Exception:
+                pass
+            try:
+                from src.game_window import game_window
+
+                gw_lock = getattr(game_window, "_lock", None)
+                if gw_lock is not None:
+                    with gw_lock:
+                        game_window._started = False
+                        game_window._browser_selected = False
+                else:
+                    game_window._started = False
+                    game_window._browser_selected = False
             except Exception:
                 pass
             release_posix_mutex()
@@ -565,6 +586,8 @@ class HeadlessRuntime:
             ok_log.addHandler(self.log_buffer)
 
         hc_logger = logging.getLogger("headless_cloud")
+        if hc_logger.level == logging.NOTSET or hc_logger.level > logging.INFO:
+            hc_logger.setLevel(logging.INFO)
         tagged_console = [
             h for h in hc_logger.handlers if getattr(h, "_headless_cloud_console", False)
         ]
@@ -627,7 +650,35 @@ class HeadlessRuntime:
             if "browser" in dm.device_dict:
                 dm.device_dict["browser"]["connected"] = True
         self._ok_instance = ok_inst
+        self._emit_runtime_start_success(ok_inst)
         return ok_inst
+
+    @staticmethod
+    def _emit_runtime_start_success(ok_inst: Any) -> bool:
+        """Emit ok-script's ``communicate.start_success`` once per OK instance.
+
+        Upstream ``OK.start_runtime()`` emits ``start_success`` so ``Globals._start_runtime_services``
+        starts ``game_window``, ``SoundCombatContext`` (WebRTC audio dodge/counter), and preloads
+        OpenVINO ``target`` detector. HeadlessRuntime bypasses ``OK.start_runtime()`` and calls
+        ``start_controller.do_start()`` directly, so emit it here idempotently.
+        """
+        if ok_inst is None or getattr(ok_inst, "_headless_start_success_emitted", False):
+            return False
+        try:
+            setattr(ok_inst, "_headless_start_success_emitted", True)
+        except Exception:
+            pass
+        try:
+            from ok.core.events import communicate
+
+            sig = getattr(communicate, "start_success", None)
+            if sig is not None and callable(getattr(sig, "emit", None)):
+                sig.emit()
+                logger.info("Emitted communicate.start_success for headless RuntimeServices startup")
+                return True
+        except Exception as exc:
+            logger.warning("Failed to emit communicate.start_success: %s", exc)
+        return False
 
     # ── Maintenance handling ──
 
