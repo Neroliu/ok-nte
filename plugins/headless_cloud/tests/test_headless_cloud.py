@@ -2446,3 +2446,131 @@ def test_oknte_post_login_persistence_hydration_and_submit_verification(tmp_path
     assert cap_login.closed_count == 1
     assert rt._login_browser_capture is None
 
+
+def test_oknte_chinese_task_catalog_and_routine_items_contract(tmp_path: Path):
+    import re
+    from plugins.headless_cloud.task_catalog import TaskCatalog
+
+    repo_root = Path(__file__).resolve().parents[3]
+    cat = TaskCatalog(repo_root=repo_root, configs_dir=tmp_path / "configs")
+
+    def _has_cjk(text: str) -> bool:
+        return bool(re.search(r"[\u4e00-\u9fff]", text))
+
+    # 1. DailyRoutineTask: structured Chinese routine_items + Chinese Exit After Task
+    dr = cat.get_task_config_detail("DailyRoutineTask")
+    assert json.dumps(dr, ensure_ascii=False)
+    assert _has_cjk(dr["name"])
+    dr_fields = {f["key"]: f for f in dr["fields"]}
+
+    ri = dr_fields["Routine Items"]
+    assert ri["label"] == "日常执行项目"
+    assert _has_cjk(ri["description"])
+    assert ri["type"] == "routine_items"
+    assert ri["kind"] == "routine_items"
+    assert isinstance(ri["value"], list) and len(ri["value"]) == 10
+    assert all(isinstance(it, dict) and isinstance(it.get("id"), str) and isinstance(it.get("enabled"), bool) for it in ri["value"])
+    assert isinstance(ri["options"], list) and len(ri["options"]) == 10
+    assert all(isinstance(o, dict) and isinstance(o["value"], str) and _has_cjk(o["label"]) for o in ri["options"])
+    assert ri["option_labels"]["daily_anomaly"] == "异象界域"
+    assert ri["option_labels"]["daily_anomaly_hunter"] == "异象追猎"
+    assert ri["option_labels"]["coffee"] == "一咖舍"
+    assert ri["option_labels"]["daily_claim"] == "日常领取"
+    assert ri["routine_meta"]["daily_anomaly"]["exclusive_group"] == "daily_anomaly"
+    assert ri["routine_meta"]["daily_anomaly_hunter"]["exclusive_group"] == "daily_anomaly"
+
+    exit_field = dr_fields["Exit After Task"]
+    assert exit_field["label"] == "任务完成后退出游戏"
+    assert _has_cjk(exit_field["description"])
+
+    # Saving Routine Items enforces exclusive_group & accepts string-ID list fallback
+    conflict_saved = cat.update_task_config(
+        "DailyRoutineTask",
+        {
+            "Routine Items": [
+                {"id": "daily_anomaly", "enabled": True},
+                {"id": "daily_anomaly_hunter", "enabled": True},
+                {"id": "coffee", "enabled": True},
+            ]
+        },
+    )
+    conflict_map = {it["id"]: it["enabled"] for it in conflict_saved["config"]["Routine Items"]}
+    assert conflict_map["daily_anomaly"] is True
+    assert conflict_map["daily_anomaly_hunter"] is False
+    assert conflict_map["coffee"] is True
+
+    str_list_saved = cat.update_task_config(
+        "DailyRoutineTask",
+        {"Routine Items": ["daily_anomaly_hunter", "daily_claim"]},
+    )
+    str_items = str_list_saved["config"]["Routine Items"]
+    assert len(str_items) == 10
+    str_map = {it["id"]: it["enabled"] for it in str_items}
+    assert str_map["daily_anomaly_hunter"] is True
+    assert str_map["daily_anomaly"] is False
+    assert str_map["daily_claim"] is True
+    assert str_map["coffee"] is False
+
+    empty_saved = cat.update_task_config("DailyRoutineTask", {"Routine Items": []})
+    assert len(empty_saved["config"]["Routine Items"]) == 10
+    assert all(it["enabled"] is False for it in empty_saved["config"]["Routine Items"])
+
+    # 2. AnomalyPilgrimage: weekly boss options translated to Chinese while preserving raw English values
+    ap = cat.get_task_config_detail("AnomalyPilgrimage")
+    assert json.dumps(ap, ensure_ascii=False)
+    assert ap["name"] == "异象巡礼"
+    ap_fields = {f["key"]: f for f in ap["fields"]}
+    target = ap_fields["目标"]
+    assert target["kind"] == "multi_selection"
+    assert target["label"] == "目标"
+    assert _has_cjk(target["description"])
+    expected_weekly = {
+        "Good Boy Stamp": "墨菲克斯",
+        "Dress Sleeves of Vanity": "永不谢幕的阿拉克涅",
+        "Eternal Memory": "讨债人",
+        "Hollowflower Seeds": "贵腐巢母",
+    }
+    assert target["option_labels"] == expected_weekly
+    assert {o["value"]: o["label"] for o in target["options"]} == expected_weekly
+    ap_saved = cat.update_task_config("AnomalyPilgrimage", {"目标": ["Good Boy Stamp", "Eternal Memory"]})
+    assert ap_saved["config"]["目标"] == ["Good Boy Stamp", "Eternal Memory"]
+
+    # 3. AnomalyHunter: world boss options translated to Chinese with raw English values preserved
+    ah = cat.get_task_config_detail("AnomalyHunter")
+    ah_fields = {f["key"]: f for f in ah["fields"]}
+    hunt_target = ah_fields["追猎目标"]
+    assert hunt_target["kind"] == "select"
+    expected_world = {
+        "A Page from Delusion's Shore": "黑之书",
+        "Charging Knight Spark Plug": "无首铁驭",
+        "Colorful Ticket Stub": "斑蝶",
+        "Confessional Flower Seed": "塞润尼缇",
+        "Nest Guard Fragment": "囿巢鸟",
+        "Tear of the Sea": "海囚",
+        "Water Moon Pick": "音霸魔王",
+    }
+    assert hunt_target["option_labels"] == expected_world
+
+    # 4. CoffeeTask, FishingTask, trigger _enabled, and global config options translated to Chinese
+    coffee_fields = {f["key"]: f for f in cat.get_task_config_detail("CoffeeTask")["fields"]}
+    assert coffee_fields["补货时长"]["option_labels"]["auto"] == "自动"
+    assert coffee_fields["价格表"]["option_labels"]["disabled"] == "禁用"
+
+    fishing_fields = {f["key"]: f for f in cat.get_task_config_detail("FishingTask")["fields"]}
+    assert fishing_fields["Exit After Task"]["label"] == "任务完成后退出游戏"
+    assert _has_cjk(fishing_fields["Exit After Task"]["description"])
+
+    combat_fields = {f["key"]: f for f in cat.get_task_config_detail("AutoCombatTask")["fields"]}
+    assert combat_fields["_enabled"]["label"] == "启用此触发器"
+
+    globals_by_key = {g["key"]: g for g in cat.list_global_configs()}
+    audio_fields = {f["key"]: f for f in globals_by_key["Background Audio Routing"]["fields"]}
+    assert audio_fields["Background Output Device"]["option_labels"]["DefaultRenderDevice"] == "默认输出设备"
+
+    # 5. Asset option fallback works even if upstream config_type had empty options (e.g. cwd != repo_root)
+    dummy_default: dict[str, Any] = {"目标": []}
+    dummy_type: dict[str, Any] = {"目标": {"options_available": [], "allow_duplication": True}}
+    cat._apply_asset_option_fallbacks("AnomalyPilgrimage", dummy_default, dummy_type)
+    assert set(dummy_type["目标"]["options_available"]) == set(expected_weekly.keys())
+
+

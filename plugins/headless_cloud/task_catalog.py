@@ -20,34 +20,47 @@ from typing import Any
 logger = logging.getLogger("headless_cloud.task_catalog")
 
 _FALLBACK_ZH: dict[str, str] = {
-    "DailyRoutineTask": "日常一条龙",
-    "Daily Routine": "日常一条龙",
+    "DailyRoutineTask": "日常任务",
+    "Daily Routine": "日常任务",
     "Routine Items": "日常执行项目",
     "DailyClaimTask": "日常领取",
-    "AnomalyTask": "异象委托",
-    "AnomalyHunter": "异象狩猎",
+    "AnomalyTask": "异象界域",
+    "AnomalyHunter": "异象追猎",
     "AnomalyPilgrimage": "异象巡礼",
-    "CoffeeTask": "咖啡店",
-    "FountainTask": "许愿池",
-    "FurnitureTask": "家具店",
-    "GiftTask": "赠送礼物",
+    "CoffeeTask": "一咖舍",
+    "FountainTask": "喷泉签到",
+    "FurnitureTask": "异象家具",
+    "GiftTask": "羁遇赠礼",
     "CinemaDateTask": "影院约会",
-    "StoreTask": "商店采购",
+    "StoreTask": "商店购买",
     "FishingTask": "自动钓鱼",
-    "AutoHeistTask": "自动劫案",
-    "AutoRewindCoinTask": "自动刷回溯币",
+    "AutoHeistTask": "自动粉爪大劫案",
+    "AutoRewindCoinTask": "自动倒带投币",
     "AutoShopExchangeTask": "自动商店兑换",
-    "DSDFarmTask": "DSD 刷取",
+    "DSDFarmTask": "九百九十九夜",
     "LauncherTask": "启动游戏",
     "Start Game": "启动游戏",
-    "Game Hotkey Config": "游戏快捷键配置",
-    "Monthly Card Config": "月卡检测配置",
+    "Exit After Task": "任务完成后退出游戏",
+    "Exit the Game and the App after Successfully Executing the Task": "成功执行任务后自动退出游戏和程序",
+    "_enabled": "启用此触发器",
+    "auto": "自动",
+    "disabled": "禁用",
+    "DefaultRenderDevice": "默认输出设备",
+    "char": "角色",
+    "is_current_char": "当前出场角色",
+    "prefer_char_methods": "优先使用角色方法",
+    "Game Hotkey Config": "游戏热键配置",
+    "Monthly Card Config": "月卡配置",
     "Sound Trigger Config": "声音触发配置",
     "Background Audio Routing": "后台音频路由",
     "onetime": "单次任务",
     "trigger": "触发器任务",
     "No": "否",
     "Yes": "是",
+}
+
+_FALLBACK_FIELD_DESCRIPTIONS: dict[str, str] = {
+    "Routine Items": "勾选日常任务中要依次执行的子项目（异象界域与异象追猎互斥）",
 }
 
 _ROUTINE_ITEM_FALLBACK_META: dict[str, dict[str, Any]] = {
@@ -118,25 +131,75 @@ _FALLBACK_CONFIG_TASKS: dict[str, list[tuple[str, str]]] = {
 
 
 class ZhTranslator:
-    """Loads ok-nte's compiled Simplified Chinese gettext catalog (ok.mo) using stdlib only."""
+    """Loads ok-nte's zh_CN gettext catalog (ok.mo) and boss_names.json overrides using stdlib only."""
 
     def __init__(self, repo_root: Path):
-        self._catalog: gettext.NullTranslations = gettext.NullTranslations()
-        mo_path = repo_root / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.mo"
-        if mo_path.is_file():
-            try:
-                with mo_path.open("rb") as fp:
-                    self._catalog = gettext.GNUTranslations(fp)
-            except Exception as e:
-                logger.debug("Failed loading %s: %s", mo_path, e)
+        self._catalogs: list[gettext.GNUTranslations] = []
+        self._boss_names_zh: dict[str, str] = {}
 
-    def tr(self, text: str) -> str:
-        if not text:
+        candidates: list[Path] = [repo_root / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.mo"]
+        try:
+            import ok as _ok_mod
+
+            ok_dir = Path(_ok_mod.__file__).resolve().parent
+            candidates.append(ok_dir / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.mo")
+        except Exception:
+            pass
+
+        seen: set[Path] = set()
+        for mo_path in candidates:
+            try:
+                resolved = mo_path.resolve()
+            except OSError:
+                continue
+            if resolved in seen or not resolved.is_file():
+                continue
+            seen.add(resolved)
+            try:
+                with resolved.open("rb") as fp:
+                    self._catalogs.append(gettext.GNUTranslations(fp))
+            except Exception as e:
+                logger.debug("Failed loading %s: %s", resolved, e)
+
+        for folder in ("weeklyboss_item", "worldboss_item"):
+            boss_path = repo_root / "assets" / "game" / folder / "boss_names.json"
+            if not boss_path.is_file():
+                continue
+            try:
+                raw = json.loads(boss_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for key, locales in raw.items():
+                        if isinstance(key, str) and isinstance(locales, dict):
+                            zh = locales.get("zh_CN")
+                            if isinstance(zh, str) and zh.strip():
+                                self._boss_names_zh[key] = zh.strip()
+            except Exception as e:
+                logger.debug("Failed loading %s: %s", boss_path, e)
+
+    def tr(self, text: Any) -> str:
+        if text is None:
             return ""
-        val = self._catalog.gettext(text)
-        if val and val != text:
-            return val
-        return _FALLBACK_ZH.get(text, text)
+        s = str(text)
+        if not s:
+            return ""
+        if s in self._boss_names_zh:
+            return self._boss_names_zh[s]
+        for cat in self._catalogs:
+            val = cat.gettext(s)
+            if val and val != s:
+                return val
+        return _FALLBACK_ZH.get(s, s)
+
+
+def _list_boss_template_names(repo_root: Path, folder: str) -> list[str]:
+    directory = repo_root / "assets" / "game" / folder
+    if not directory.is_dir():
+        return []
+    try:
+        paths = sorted(directory.iterdir(), key=lambda p: p.name.casefold())
+        return [p.stem for p in paths if p.suffix.lower() == ".png" and p.is_file()]
+    except OSError:
+        return []
 
 
 def _safe_literal(node: ast.AST) -> Any:
@@ -265,7 +328,7 @@ def _infer_field_type(
             return "text_edit", "multiline"
         if t == "button":
             return "button", "button"
-        if isinstance(cfg_type.get("options_available"), list):
+        if isinstance(cfg_type.get("options_available"), (list, tuple)):
             return "multi_selection", "multi_selection"
         if t == "list":
             if isinstance(default_val, list) and any(isinstance(x, (dict, list)) for x in default_val):
@@ -410,7 +473,8 @@ class TaskCatalog:
     def _get_routine_meta(self) -> dict[str, dict[str, Any]]:
         if self._routine_meta_cache is not None:
             return self._routine_meta_cache
-        meta = copy.deepcopy(_ROUTINE_ITEM_FALLBACK_META)
+        fallback_meta = copy.deepcopy(_ROUTINE_ITEM_FALLBACK_META)
+        meta: dict[str, dict[str, Any]] = {}
         try:
             mod = importlib.import_module("src.tasks.daily.DailyRoutineTask")
             entries = getattr(mod, "DAILY_ROUTINE_ENTRIES", ()) or ()
@@ -418,16 +482,103 @@ class TaskCatalog:
                 tid = str(getattr(entry, "task_id", "") or "")
                 if not tid:
                     continue
-                cls_name = getattr(getattr(entry, "task_class", None), "__name__", "")
-                fallback_label = meta.get(tid, {}).get("label") or self._tr(cls_name or tid)
+                task_cls = getattr(entry, "task_class", None)
+                cls_name = getattr(task_cls, "__name__", "")
+                task_const_name = getattr(task_cls, "TASK_NAME", "") if task_cls is not None else ""
+                fallback_label = (
+                    fallback_meta.get(tid, {}).get("label")
+                    or (self._tr(str(task_const_name)) if task_const_name else "")
+                    or self._tr(cls_name or tid)
+                )
                 meta[tid] = {
                     "label": fallback_label,
                     "exclusive_group": getattr(entry, "exclusive_group", None),
                 }
         except Exception as e:
             logger.debug("Using fallback routine item labels: %s", e)
+        if not meta:
+            meta = fallback_meta
         self._routine_meta_cache = meta
         return meta
+
+    def _apply_asset_option_fallbacks(
+        self,
+        class_name: str,
+        default_cfg: dict[str, Any],
+        cfg_type: dict[str, Any],
+    ) -> None:
+        """Ensure boss-item options populate from repo_root even when process cwd != repo_root."""
+        if class_name == "AnomalyPilgrimage":
+            target_spec = cfg_type.get("目标")
+            existing = (
+                target_spec.get("options_available")
+                if isinstance(target_spec, dict)
+                else None
+            )
+            if not existing:
+                boss_opts = _list_boss_template_names(self.repo_root, "weeklyboss_item")
+                if boss_opts:
+                    merged_spec = dict(target_spec) if isinstance(target_spec, dict) else {"allow_duplication": True}
+                    merged_spec["options_available"] = boss_opts
+                    cfg_type["目标"] = merged_spec
+            if "目标" not in default_cfg:
+                default_cfg["目标"] = []
+        elif class_name == "AnomalyHunter":
+            hunter_spec = cfg_type.get("追猎目标")
+            existing = (
+                hunter_spec.get("options")
+                if isinstance(hunter_spec, dict)
+                else None
+            )
+            if not existing:
+                boss_opts = _list_boss_template_names(self.repo_root, "worldboss_item")
+                if boss_opts:
+                    merged_spec = dict(hunter_spec) if isinstance(hunter_spec, dict) else {"type": "drop_down"}
+                    merged_spec.setdefault("type", "drop_down")
+                    merged_spec["options"] = boss_opts
+                    cfg_type["追猎目标"] = merged_spec
+                    if not default_cfg.get("追猎目标"):
+                        default_cfg["追猎目标"] = boss_opts[0]
+
+    def _normalize_routine_items_value(self, raw_value: Any) -> list[dict[str, Any]]:
+        """Normalize Routine Items into DailyRoutineTask's list[{id, enabled}] format."""
+        routine_meta = self._get_routine_meta()
+        if isinstance(raw_value, list):
+            if not raw_value:
+                return [{"id": tid, "enabled": False} for tid in routine_meta]
+            if all(isinstance(x, dict) and "id" in x for x in raw_value):
+                normalized: list[dict[str, Any]] = []
+                seen: set[str] = set()
+                enabled_groups: set[str] = set()
+                for item in raw_value:
+                    tid = str(item.get("id") or "").strip()
+                    if not tid or tid in seen:
+                        continue
+                    group = (routine_meta.get(tid) or {}).get("exclusive_group")
+                    enabled = bool(item.get("enabled", False))
+                    if enabled and group:
+                        if group in enabled_groups:
+                            enabled = False
+                        else:
+                            enabled_groups.add(str(group))
+                    normalized.append({"id": tid, "enabled": enabled})
+                    seen.add(tid)
+                return normalized
+            if all(isinstance(x, str) for x in raw_value):
+                selected = {x.strip() for x in raw_value if x.strip()}
+                normalized = []
+                enabled_groups = set()
+                for tid, info in routine_meta.items():
+                    group = info.get("exclusive_group")
+                    enabled = tid in selected
+                    if enabled and group:
+                        if group in enabled_groups:
+                            enabled = False
+                        else:
+                            enabled_groups.add(str(group))
+                    normalized.append({"id": tid, "enabled": enabled})
+                return normalized
+        return copy.deepcopy(_ROUTINE_ITEM_DEFAULT_LIST)
 
     def _introspect_task_schema(self, module_path: str, class_name: str) -> dict[str, Any]:
         cached = self._schema_cache.get(class_name)
@@ -460,6 +611,7 @@ class TaskCatalog:
             logger.debug("Lightweight stub introspect failed for %s.%s, falling back to AST: %s", module_path, class_name, e)
             meta = _introspect_task_ast(self.repo_root, module_path, class_name)
 
+        self._apply_asset_option_fallbacks(class_name, meta["default_config"], meta["config_type"])
         self._schema_cache[class_name] = meta
         return meta
 
@@ -579,14 +731,19 @@ class TaskCatalog:
             if isinstance(raw_type, dict) and raw_type.get("hidden") and ui_kind != "routine_items":
                 continue
             options: list[Any] = []
+            option_labels: dict[str, str] = {}
             raw_opts = None
             if isinstance(raw_type, dict):
-                if isinstance(raw_type.get("options"), list):
+                if isinstance(raw_type.get("options"), (list, tuple)):
                     raw_opts = raw_type["options"]
-                elif isinstance(raw_type.get("options_available"), list):
+                elif isinstance(raw_type.get("options_available"), (list, tuple)):
                     raw_opts = raw_type["options_available"]
             if raw_opts is not None:
-                options = [{"value": opt, "label": self._tr(str(opt))} for opt in raw_opts]
+                for opt in raw_opts:
+                    safe_opt = _json_safe(opt)
+                    opt_label = self._tr(str(safe_opt))
+                    options.append({"value": safe_opt, "label": opt_label})
+                    option_labels[str(safe_opt)] = opt_label
 
             sub_configs: dict[str, list[str]] | None = None
             if isinstance(raw_type, dict) and isinstance(raw_type.get("sub_configs"), dict):
@@ -597,25 +754,39 @@ class TaskCatalog:
                     elif sv is not None:
                         sub_configs[str(sk)] = [str(sv)]
 
+            raw_desc = str(cfg_desc.get(key, "") or "") if isinstance(cfg_desc, dict) else ""
+            translated_desc = self._tr(raw_desc) if raw_desc else _FALLBACK_FIELD_DESCRIPTIONS.get(key, "")
+
+            if ui_kind == "routine_items":
+                routine_meta = self._get_routine_meta()
+                if isinstance(val, list) and val and all(isinstance(x, str) for x in val):
+                    val = self._normalize_routine_items_value(val)
+                options = [{"value": tid, "label": info["label"]} for tid, info in routine_meta.items()]
+                option_labels = {tid: info["label"] for tid, info in routine_meta.items()}
+
             field_entry: dict[str, Any] = {
                 "key": key,
                 "label": self._tr(key),
-                "description": self._tr(str(cfg_desc.get(key, "") or "")) if isinstance(cfg_desc, dict) else "",
+                "description": translated_desc,
                 "type": ftype,
                 "kind": ui_kind,
                 "value": _json_safe(val),
                 "default": _json_safe(default_val),
                 "options": options,
             }
+            if option_labels:
+                field_entry["option_labels"] = option_labels
             if isinstance(raw_type, dict):
                 if raw_type.get("min") is not None:
                     field_entry["minimum"] = raw_type["min"]
                 if raw_type.get("max") is not None:
                     field_entry["maximum"] = raw_type["max"]
+                if raw_type.get("allow_duplication"):
+                    field_entry["allow_duplication"] = True
             if sub_configs:
                 field_entry["sub_configs"] = sub_configs
             if ui_kind == "routine_items":
-                field_entry["routine_meta"] = self._get_routine_meta()
+                field_entry["routine_meta"] = copy.deepcopy(self._get_routine_meta())
             fields.append(field_entry)
         return fields
 
@@ -635,6 +806,8 @@ class TaskCatalog:
             cfg_type = _safe_clone_meta(schema["config_type"])
             live_cfg = {}
 
+        if isinstance(default_cfg, dict) and isinstance(cfg_type, dict):
+            self._apply_asset_option_fallbacks(cls_name, default_cfg, cfg_type)
         disk_cfg = self._read_json(self._task_config_file(cls_name))
         merged = {
             **(default_cfg if isinstance(default_cfg, dict) else {}),
@@ -662,6 +835,8 @@ class TaskCatalog:
         current = dict(detail["config"])
         for k, v in (patch or {}).items():
             real_key = label_to_key.get(k, k)
+            if real_key == "Routine Items":
+                v = self._normalize_routine_items_value(v)
             current[real_key] = v
 
         self._write_json(self._task_config_file(cls_name), current)
