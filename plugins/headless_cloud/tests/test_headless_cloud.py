@@ -4508,6 +4508,485 @@ def test_headless_runtime_multi_run_resets_ok_exit_event_and_cleans_subscribers(
                 t.join(timeout=5.0)
 
 
+def test_headless_target_enemy_click_first_attempt_bounded_on_7s_inference():
+    """target_enemy must NEVER burn timeout before middle_click and must guarantee >=2 click-then-verify rounds even when each detect takes 7.5s."""
+    import numpy as np
+
+    from ok import Box
+    from plugins.headless_cloud import hooks
+    from plugins.headless_cloud.win32_compat import install_win32_compat
+
+    install_win32_compat()
+    from src.combat.BaseCombatTask import BaseCombatTask
+    from src.combat.CombatCheck import CombatCheck
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def now(self) -> float:
+            return self.t
+
+        def timer(self, timeout: float):
+            start = self.t
+            clock_ref = self
+
+            class _Timer:
+                def expired(self_t) -> bool:
+                    return (clock_ref.t - start) >= timeout
+
+            return _Timer()
+
+    class FakeCapture:
+        def connected(self) -> bool:
+            return True
+
+    class SlowInferTask(BaseCombatTask):
+        _TARGET_MODEL = "target"
+
+        def __init__(self, *, succeed_on_detect: int, infer_cost: float = 7.5, in_combat: bool = False):
+            self.clock = FakeClock()
+            self.target_enemy_time_out = 2
+            self._in_combat = in_combat
+            self._succeed_on_detect = succeed_on_detect
+            self._infer_cost = infer_cost
+            self._detect_calls = 0
+            self._frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            self.trace: list[str] = []
+
+        @property
+        def frame(self):
+            return self._frame
+
+        @property
+        def width(self):
+            return self._frame.shape[1]
+
+        @property
+        def height(self):
+            return self._frame.shape[0]
+
+        def width_of_screen(self, ratio):
+            return int(self.width * ratio)
+
+        def height_of_screen(self, ratio):
+            return int(self.height * ratio)
+
+        def box_of_screen(self, x1, y1, x2, y2, name=None):
+            return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height), name=name)
+
+        def is_in_team(self, frame=None):
+            return True
+
+        def is_boss(self):
+            return False
+
+        def find_lv(self, frame=None, threshold=0.7):
+            return []
+
+        def has_health_bar(self):
+            return False
+
+        def openvino_available(self, model="target"):
+            return True
+
+        def middle_click(self, after_sleep=0):
+            self.trace.append("middle_click")
+
+        def send_key(self, key, **kw):
+            self.trace.append(f"key:{key}")
+
+        def sleep(self, sec):
+            self.clock.t += sec
+
+        def next_frame(self):
+            self.clock.t += 0.1
+            self.trace.append("next_frame")
+
+        def combat_detect(self, lv=True, **kw):
+            self._detect_calls += 1
+            self.trace.append(f"detect:{self._detect_calls}")
+            self.clock.t += self._infer_cost
+            return self._detect_calls >= self._succeed_on_detect
+
+    hooks.uninstall_hooks()
+    orig_target_enemy = CombatCheck.target_enemy
+    orig_combat_once = BaseCombatTask.combat_once
+    try:
+        installed = hooks.install_hooks(capture_getter=lambda: FakeCapture())
+        assert installed.get("nte_combat_cloud_guard") is True
+
+        # 1. Single 7.5s inference on attempt 1 MUST occur AFTER middle_click(), and attempt 2 MUST still run
+        #    even if elapsed > 6s (and even > wall_cap when infer_cost=9.0s -> attempt-bounded >= 2!)
+        t1 = SlowInferTask(succeed_on_detect=2, infer_cost=9.0)
+        assert CombatCheck.target_enemy(t1, wait=True, lv=False) is True
+        assert t1.trace[0] == "middle_click"
+        assert t1.trace.index("middle_click") < t1.trace.index("detect:1")
+        assert t1._detect_calls == 2
+        assert t1.trace.count("middle_click") == 2
+
+        # 2. Even on active-combat retarget (in_combat=True, wall_cap=8.5s) with 9.0s inference, still guarantees >=2 rounds
+        t2 = SlowInferTask(succeed_on_detect=999, infer_cost=9.0, in_combat=True)
+        assert CombatCheck.target_enemy(t2, wait=True, lv=False, turn=True) is False
+        assert t2._detect_calls == hooks.HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS
+        assert t2.trace.count("key:a") == hooks.HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS
+        assert t2.trace.count("middle_click") == hooks.HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS
+    finally:
+        hooks.uninstall_hooks()
+
+    assert CombatCheck.target_enemy is orig_target_enemy
+    assert BaseCombatTask.combat_once is orig_combat_once
+
+
+def test_try_enter_combat_throttling_mid_walk_relock_combat_once_recovery_and_nonblocking_diag(tmp_path: Path):
+    """Verify:
+    1) find_target(sync=False) is skipped during walk_until_combat before mid-walk relock and throttled >= 2.0s;
+    2) mid-walk middle_click fires every ~2.0s during walk_until_combat;
+    3) scoped combat_once recovery alternates middle_click and s/a+middle_click after >=3s stall (skipped for AutoCombatTask);
+    4) stall diagnostic uses non-blocking find_target(sync=False).
+    """
+    import numpy as np
+    import pytest
+
+    from ok import Box
+    from plugins.headless_cloud import hooks
+    from plugins.headless_cloud.win32_compat import install_win32_compat
+
+    install_win32_compat()
+    from src.combat.BaseCombatTask import BaseCombatTask
+    from src.combat.CombatCheck import CombatCheck
+    from src.tasks.trigger.AutoCombatTask import AutoCombatTask
+
+    class FakeCapture:
+        frame_source = "WebRTC video"
+        video_color_space = {"format": "I420", "matrix": "bt709", "fullRange": False}
+
+        def connected(self) -> bool:
+            return True
+
+        def evaluate_js(self, _script: str, _arg=None):
+            return {"active": "video#WelinkGameVideo", "pointerLock": "video#WelinkGameVideo", "hasFocus": True}
+
+        def capture_jpeg(self, quality: int = 80) -> bytes:
+            return b"\xff\xd8\xff\xd9"
+
+    class FakeTask(BaseCombatTask):
+        _TARGET_MODEL = "target"
+
+        def __init__(self) -> None:
+            self._frame = np.full((1080, 1920, 3), (35, 30, 45), dtype=np.uint8)
+            self._in_combat = False
+            self.config = {}
+            self.find_target_calls: list[bool] = []
+            self.actions: list[tuple] = []
+            self.load_chars_calls = 0
+            self.sync_target_result = None
+
+        @property
+        def frame(self):
+            return self._frame
+
+        @property
+        def width(self):
+            return self._frame.shape[1]
+
+        @property
+        def height(self):
+            return self._frame.shape[0]
+
+        def width_of_screen(self, ratio):
+            return int(self.width * ratio)
+
+        def height_of_screen(self, ratio):
+            return int(self.height * ratio)
+
+        def box_of_screen(self, x1, y1, x2, y2, name=None):
+            return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height), name=name)
+
+        def draw_boxes(self, *a, **kw):
+            pass
+
+        def is_in_team(self, frame=None):
+            return True
+
+        def is_boss(self):
+            return False
+
+        def find_lv(self, frame=None, threshold=0.7):
+            return []
+
+        def has_health_bar(self):
+            return False
+
+        def openvino_available(self, model="target"):
+            return True
+
+        def find_target(self, sync=False, frame=None, force=False):
+            self.find_target_calls.append(bool(sync))
+            if sync:
+                return self.sync_target_result
+            return []
+
+        def middle_click(self, after_sleep=0):
+            self.actions.append(("middle_click",))
+
+        def send_key(self, key, down_time=0.02, **kw):
+            self.actions.append(("send_key", key, down_time))
+
+        def send_key_down(self, key):
+            self.actions.append(("down", key))
+
+        def send_key_up(self, key):
+            self.actions.append(("up", key))
+
+        def sleep(self, sec):
+            pass
+
+        def next_frame(self):
+            self.actions.append(("next_frame",))
+
+        def load_chars(self):
+            self.load_chars_calls += 1
+            return True
+
+    class FakePassiveTask(FakeTask, AutoCombatTask):
+        pass
+
+    hooks.uninstall_hooks()
+    orig_combat_once = BaseCombatTask.combat_once
+    orig_monotonic = hooks.time.monotonic
+    fake_now = [100.0]
+
+    try:
+        installed = hooks.install_hooks(capture_getter=lambda: FakeCapture(), logs_dir=tmp_path / "logs")
+        assert installed.get("nte_combat_cloud_guard") is True
+        hooks.time.monotonic = lambda: fake_now[0]  # type: ignore[assignment]
+
+        # --- 1. Mid-walk relock + OpenVINO skipping before relock + >=2.0s throttling ---
+        t = FakeTask()
+        t._headless_walk_direction = "w"
+        t._headless_walk_last_relock_at = fake_now[0]
+        t._headless_walk_relock_count = 0
+
+        # At t=100.5 (< 2.0s into walk): NO mid-walk middle_click and NO find_target call
+        fake_now[0] = 100.5
+        assert CombatCheck._try_enter_combat(t) is None
+        assert t.actions == []
+        assert t.find_target_calls == []
+
+        # At t=102.1 (>= 2.0s): mid-walk middle_click fires AND first async find_target(sync=False) runs
+        fake_now[0] = 102.1
+        assert CombatCheck._try_enter_combat(t) is None
+        assert t.actions == [("middle_click",)]
+        assert t.find_target_calls == [False]
+
+        # At t=102.6 (< 2.0s since last async poll): throttled! No second find_target or middle_click
+        fake_now[0] = 102.6
+        assert CombatCheck._try_enter_combat(t) is None
+        assert t.actions == [("middle_click",)]
+        assert t.find_target_calls == [False]
+
+        # At t=104.2 (>= 2.0s since last relock & poll): second mid-walk middle_click + second async poll
+        fake_now[0] = 104.2
+        assert CombatCheck._try_enter_combat(t) is None
+        assert t.actions == [("middle_click",), ("middle_click",)]
+        assert t.find_target_calls == [False, False]
+
+        # --- 2. Non-blocking stall diagnostic (sync=False only!) ---
+        diag_task = FakeTask()
+        diag = hooks._emit_combat_stall_diagnostic(diag_task, FakeCapture(), reason="test", logs_dir=tmp_path / "logs")
+        assert diag["find_target"] is False
+        assert diag_task.find_target_calls == [False]
+
+        # --- 3. Scoped combat_once recovery (alternating middle_click and s/a + middle_click) ---
+        rec = FakeTask()
+        rec._headless_in_combat_once = True
+        rec._headless_combat_once_entered_at = 200.0
+        rec._headless_combat_once_last_recovery_at = 0.0
+        rec._headless_combat_once_recovery_step = 0
+
+        # t=201.5 (< 3.0s stall): no recovery action yet
+        fake_now[0] = 201.5
+        assert CombatCheck._try_enter_combat(rec) is None
+        assert rec.actions == []
+
+        # t=203.2 (>= 3.0s stall): Step 1 -> middle_click + next_frame + sync verify
+        fake_now[0] = 203.2
+        assert CombatCheck._try_enter_combat(rec) is None
+        assert ("middle_click",) in rec.actions
+        assert not any(a[0] == "send_key" for a in rec.actions)
+        assert True in rec.find_target_calls
+
+        # t=205.0 (< 4.0s recovery interval): no new recovery action
+        prev_len = len(rec.actions)
+        fake_now[0] = 205.0
+        assert CombatCheck._try_enter_combat(rec) is None
+        assert len(rec.actions) == prev_len
+
+        # t=207.5 (>= 4.0s interval): Step 2 -> unwedge 's' + middle_click + target hit -> loads chars & enters combat!
+        rec.actions.clear()
+        rec.sync_target_result = Box(940, 200, 20, 20, confidence=0.88, name="target")
+        fake_now[0] = 207.5
+        assert CombatCheck._try_enter_combat(rec) is True
+        assert ("send_key", "s", hooks.HEADLESS_COMBAT_ONCE_UNWEDGE_HOLD_SEC) in rec.actions
+        assert ("middle_click",) in rec.actions
+        assert rec.load_chars_calls == 1
+        assert rec._in_combat is True
+
+        # Step 4 uses 'a' (verify alternating s / a on even steps)
+        rec2 = FakeTask()
+        rec2._headless_in_combat_once = True
+        rec2._headless_combat_once_entered_at = 300.0
+        rec2._headless_combat_once_recovery_step = 3
+        rec2._headless_combat_once_last_recovery_at = 305.0
+        fake_now[0] = 310.0
+        assert CombatCheck._try_enter_combat(rec2) is None
+        assert ("send_key", "a", hooks.HEADLESS_COMBAT_ONCE_UNWEDGE_HOLD_SEC) in rec2.actions
+
+        # --- 4. Passive AutoCombatTask NEVER triggers combat_once recovery ---
+        passive = FakePassiveTask()
+        passive._headless_in_combat_once = True
+        passive._headless_combat_once_entered_at = 200.0
+        fake_now[0] = 220.0
+        assert CombatCheck._try_enter_combat(passive) is None
+        assert passive.actions == []
+        assert passive.load_chars_calls == 0
+
+        # --- 5. BaseCombatTask.combat_once hook sets & cleans _headless_in_combat_once flag ---
+        seen_in_combat_once: list[bool] = []
+        wrapper = BaseCombatTask.combat_once
+
+        class MinimalCombatOnceTask:
+            pass
+
+        # Temporarily verify wrapper sets and resets the flag cleanly via a real call on a stub task
+        # where orig_combat_once raises early or returns; check via patched wait_until raising RuntimeError.
+        stub = FakeTask()
+
+        def _boom(*a, **kw):
+            seen_in_combat_once.append(bool(getattr(stub, "_headless_in_combat_once", False)))
+            raise RuntimeError("stop_after_flag_check")
+
+        stub.wait_until = _boom  # type: ignore[method-assign]
+        stub.chars = []
+        stub.combat_end = lambda: None  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="stop_after_flag_check"):
+            wrapper(stub)
+        assert seen_in_combat_once == [True]
+        assert getattr(stub, "_headless_in_combat_once", False) is False
+    finally:
+        hooks.time.monotonic = orig_monotonic  # type: ignore[assignment]
+        hooks.uninstall_hooks()
+
+    assert BaseCombatTask.combat_once is orig_combat_once
+
+
+def test_webrtc_tap_check_interval_extends_to_5s_when_socket_live(monkeypatch):
+    """HeadlessBrowserCaptureMethod._webrtc_frame uses 5.0s tap recheck when webrtc.sock is connected and resets to 0.0 on disconnect."""
+    import struct
+    import numpy as np
+
+    import plugins.headless_cloud.headless_browser as hb
+
+    assert hb.TAP_CHECK_INTERVAL == 1.0
+    assert hb.TAP_CHECK_INTERVAL_CONNECTED == 5.0
+
+    cap = object.__new__(hb.HeadlessBrowserCaptureMethod)
+    cap.exit_event = None
+    cap._size = (1920, 1080)
+    cap._tap_offset = (0.0, 0.0)
+    cap._next_tap_check = 0.0
+    cap._logged_video_cs_sig = "already-logged"
+    cap._video_color_space = {"matrix": "bt709"}
+    cap.connected = lambda: True  # type: ignore[method-assign]
+
+    # Build a minimal valid BGRA WebRTC message (2x2 frame)
+    pixel_bytes = np.zeros((2, 2, 4), dtype=np.uint8).tobytes()
+    header = struct.pack(
+        "<12I8f",
+        hb.WEBRTC_MAGIC,
+        hb.WEBRTC_STATUS_FRAME,
+        2,
+        2,
+        hb.WEBRTC_FORMAT_BGRA,
+        0,
+        2 * 4,
+        0,
+        0,
+        0,
+        0,
+        hb.CS_MATRIX_RGB,
+        0.0,
+        0.0,
+        1920.0,
+        1080.0,
+        0.0,
+        0.0,
+        1920.0,
+        1080.0,
+    )
+    msg_ok = header + pixel_bytes
+
+    class FakeReceiver:
+        def __init__(self) -> None:
+            self.sock = object()
+            self.next_msg: bytes | None = msg_ok
+            self.disconnected = False
+
+        def request(self):
+            return self.next_msg
+
+        def disconnect(self):
+            self.disconnected = True
+            self.sock = None
+
+    receiver = FakeReceiver()
+    cap._webrtc = receiver
+    install_calls = [0]
+
+    async def _fake_install(w=None):
+        install_calls[0] += 1
+        return "ok", (0.0, 0.0)
+
+    def _run_quietly(coro, timeout=12.0):
+        import asyncio
+
+        return asyncio.run(coro)
+
+    cap._install_tap_async = _fake_install  # type: ignore[method-assign]
+    cap._run_quietly = _run_quietly  # type: ignore[method-assign]
+
+    now = [1000.0]
+    monkeypatch.setattr(hb.time, "monotonic", lambda: now[0])
+
+    # First frame with live sock -> runs _install_tap_async once and sets _next_tap_check = 1005.0
+    f1 = cap._webrtc_frame()
+    assert f1 is not None
+    assert install_calls[0] == 1
+    assert cap._next_tap_check == 1005.0
+
+    # At t=1004.5 (< 5.0s): does NOT re-run _install_tap_async
+    now[0] = 1004.5
+    f2 = cap._webrtc_frame()
+    assert f2 is not None
+    assert install_calls[0] == 1
+
+    # At t=1005.1 (>= 5.0s): re-runs _install_tap_async once and extends to 1010.1
+    now[0] = 1005.1
+    f3 = cap._webrtc_frame()
+    assert f3 is not None
+    assert install_calls[0] == 2
+    assert cap._next_tap_check == 1010.1
+
+    # When socket drops and request() returns None -> resets _next_tap_check to 0.0 immediately
+    receiver.sock = None
+    receiver.next_msg = None
+    now[0] = 1006.0
+    assert cap._webrtc_frame() is None
+    assert cap._next_tap_check == 0.0
+
+
+
 
 
 

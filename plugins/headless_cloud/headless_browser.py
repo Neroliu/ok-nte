@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 logger = logging.getLogger("headless_cloud.browser")
 
 TAP_CHECK_INTERVAL = 1.0
+TAP_CHECK_INTERVAL_CONNECTED = 5.0
 SCREENSHOT_TIMEOUT_MS = 5000
 FRAME_SOURCE_TIMEOUT = 12.0
 TAP_RETRY_AFTER_FAILURE = 30.0
@@ -1376,8 +1377,14 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             webrtc = WebRtcFrameReceiver()
             self._webrtc = webrtc
 
-        if time.monotonic() >= self._next_tap_check:
-            self._next_tap_check = time.monotonic() + TAP_CHECK_INTERVAL
+        now = time.monotonic()
+        if now >= self._next_tap_check:
+            interval = (
+                TAP_CHECK_INTERVAL_CONNECTED
+                if getattr(webrtc, "sock", None) is not None
+                else TAP_CHECK_INTERVAL
+            )
+            self._next_tap_check = now + interval
             result, offset = self._run_quietly(self._install_tap_async(webrtc)) or ("error", None)
             webrtc = self._webrtc
             if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
@@ -1392,6 +1399,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 webrtc.disconnect()
                 return None
             self._tap_offset = offset or (0.0, 0.0)
+            if getattr(webrtc, "sock", None) is not None:
+                self._next_tap_check = time.monotonic() + TAP_CHECK_INTERVAL_CONNECTED
 
         webrtc = self._webrtc
         if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
@@ -1399,6 +1408,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         message = webrtc.request()
         if message is None:
+            if getattr(webrtc, "sock", None) is None:
+                self._next_tap_check = 0.0
             return None
         status, frame, content_rect, element_rect, cs_flags = parse_webrtc_message(message)
         if status == STATUS_ENDED:

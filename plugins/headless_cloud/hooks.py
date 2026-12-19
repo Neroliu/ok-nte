@@ -33,7 +33,15 @@ MAX_COMBAT_STALL_SCREENSHOTS = 5
 OPENVINO_HEADLESS_SYNC_TIMEOUT_SEC = 6.0
 OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS = 5
 HEADLESS_TARGET_ROI_TOP = 0.02
-HEADLESS_TARGET_ENEMY_TIMEOUT_SEC = 6.0
+HEADLESS_TARGET_ENEMY_TIMEOUT_SEC = 16.0
+HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS = 2
+HEADLESS_TARGET_ENEMY_MAX_ATTEMPTS = 20
+HEADLESS_TARGET_ENEMY_POST_CLICK_SLEEP_SEC = 0.35
+HEADLESS_TRY_ENTER_TARGET_INTERVAL_SEC = 2.0
+HEADLESS_WALK_RELOCK_INTERVAL_SEC = 2.0
+HEADLESS_COMBAT_ONCE_RECOVERY_DELAY_SEC = 3.0
+HEADLESS_COMBAT_ONCE_RECOVERY_INTERVAL_SEC = 4.0
+HEADLESS_COMBAT_ONCE_UNWEDGE_HOLD_SEC = 0.3
 HEADLESS_COMBAT_UNCERTAIN_MIN_SEC = 2.5
 HEADLESS_COMBAT_UNCERTAIN_LATENCY_MULT = 1.8
 
@@ -171,7 +179,7 @@ def _emit_combat_stall_diagnostic(
     hp_hit = _safe(lambda: bool(task.has_health_bar()), False)
     cloud_hp_hit = _safe(lambda: bool(_has_cloud_red_health_bar(task)), False)
     target_hit = (
-        _safe(lambda: bool(task.find_target(sync=True)), False)
+        _safe(lambda: bool(task.find_target(sync=False)), False)
         if ov_avail is True
         else False
     )
@@ -949,6 +957,7 @@ def install_hooks(
             CombatCheck._update_combat_detect_state,
         )
         orig_walk_until_combat = _ORIGINALS.get((BaseCombatTask, "walk_until_combat"), BaseCombatTask.walk_until_combat)
+        orig_combat_once = _ORIGINALS.get((BaseCombatTask, "combat_once"), BaseCombatTask.combat_once)
         diag_logs_dir = logs_dir
 
         def _is_passive_autocombat_task(self_task: Any) -> bool:
@@ -1061,32 +1070,121 @@ def install_hooks(
                 except Exception:
                     paused_walk = False
 
-            ret = None
+            ret = False
             raised = False
             try:
-                self_task.target_enemy_time_out = max(float(orig_timeout), HEADLESS_TARGET_ENEMY_TIMEOUT_SEC)
-                ret = orig_target_enemy(self_task, wait=wait, lv=lv, turn=turn)
+                target_model = getattr(self_task, "_TARGET_MODEL", "target")
+                is_passive = _is_passive_autocombat_task(self_task)
+                is_initial_entry = not bool(getattr(self_task, "_in_combat", False))
+                base_wall_cap = (
+                    HEADLESS_TARGET_ENEMY_TIMEOUT_SEC
+                    if is_initial_entry
+                    else min(HEADLESS_TARGET_ENEMY_TIMEOUT_SEC, 6.0)
+                )
+                effective_timeout = max(float(orig_timeout), base_wall_cap)
+                if turn:
+                    effective_timeout += 2.5
+                self_task.target_enemy_time_out = effective_timeout
 
-                if not ret and not _is_passive_autocombat_task(self_task):
-                    target_model = getattr(self_task, "_TARGET_MODEL", "target")
+                def _openvino_ok() -> bool:
                     try:
-                        ov_avail = bool(self_task.openvino_available(target_model))
+                        return bool(self_task.openvino_available(target_model))
                     except Exception:
-                        ov_avail = False
-                    if not ov_avail:
-                        try:
-                            if self_task.is_in_team() and (
-                                self_task.has_health_bar() or _has_cloud_red_health_bar(self_task)
-                            ):
+                        return False
+
+                def _has_fresh_cached_target() -> bool:
+                    """Fast non-blocking check of already-completed async OpenVINO results."""
+                    if not is_initial_entry:
+                        return False
+                    try:
+                        if not _openvino_ok():
+                            return False
+                        from ok import og
+
+                        app = getattr(og, "my_app", None)
+                        detector = (
+                            app.get_openvino_detector(target_model, wait=False)
+                            if app is not None and callable(getattr(app, "get_openvino_detector", None))
+                            else None
+                        )
+                        if detector is None:
+                            return False
+                        latest = getattr(detector, "latest_results", None)
+                        if not latest:
+                            return False
+                        if isinstance(latest, list):
+                            return any(float(getattr(b, "confidence", 0.0)) >= 0.75 for b in latest)
+                        return bool(latest)
+                    except Exception:
+                        return False
+
+                def _verify_post_click() -> bool:
+                    if not self_task.is_in_team():
+                        return False
+                    if self_task.is_boss():
+                        return True
+                    if self_task.combat_detect(lv=lv):
+                        return True
+                    if not is_passive:
+                        ov_ok = _openvino_ok()
+                        if is_initial_entry or not ov_ok:
+                            has_visible_enemy_ui = False
+                            if is_initial_entry:
+                                try:
+                                    has_visible_enemy_ui = bool(self_task.find_lv())
+                                except Exception:
+                                    has_visible_enemy_ui = False
+                            if not has_visible_enemy_ui:
+                                try:
+                                    has_visible_enemy_ui = bool(
+                                        self_task.has_health_bar() or _has_cloud_red_health_bar(self_task)
+                                    )
+                                except Exception as fb_err:
+                                    logger.debug("Headless target_enemy health-bar fallback skipped: %s", fb_err)
+                            if has_visible_enemy_ui:
                                 logger.info(
-                                    "Headless target_enemy fallback confirmed via visible enemy health bar "
-                                    "(task=%s, openvino_available=False)",
+                                    "Headless target_enemy fallback confirmed via visible enemy UI "
+                                    "(task=%s, initial_entry=%s, openvino_available=%s)",
                                     type(self_task).__name__,
+                                    is_initial_entry,
+                                    ov_ok,
                                 )
-                                ret = True
-                        except Exception as fb_err:
-                            logger.debug("Headless target_enemy health-bar fallback skipped: %s", fb_err)
-                return ret
+                                return True
+                    return False
+
+                # Fast non-blocking pre-check: NEVER burn timeout on detect_sync before middle_click!
+                if self_task.is_in_team():
+                    if self_task.is_boss() or _has_fresh_cached_target():
+                        ret = True
+                        return True
+
+                logger.info(
+                    "Headless targeting enemy (min_attempts=%d, wall_cap=%.1fs, turn=%s, lv=%s)",
+                    HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS,
+                    effective_timeout,
+                    turn,
+                    lv,
+                )
+                timer = self_task.clock.timer(timeout=effective_timeout)
+                attempts = 0
+                while attempts < HEADLESS_TARGET_ENEMY_MAX_ATTEMPTS and (
+                    attempts < HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS or not timer.expired()
+                ):
+                    attempts += 1
+                    if self_task.is_in_team():
+                        if turn:
+                            self_task.send_key("a", down_time=0.1)
+                            self_task.sleep(0.3)
+                        self_task.middle_click()
+                        self_task.sleep(HEADLESS_TARGET_ENEMY_POST_CLICK_SLEEP_SEC)
+                        self_task.next_frame()
+                        if _verify_post_click():
+                            ret = True
+                            return True
+                    else:
+                        self_task.next_frame()
+                ret = False
+                return False
             except BaseException:
                 raised = True
                 raise
@@ -1160,19 +1258,46 @@ def install_hooks(
             if cap is None or not cap.connected():
                 return result
 
-            if result is None:
-                is_passive_trigger = _is_passive_autocombat_task(self_task)
+            is_passive_trigger = _is_passive_autocombat_task(self_task)
+            if not is_passive_trigger:
+                try:
+                    in_team_ok = bool(self_task.is_in_team())
+                except Exception:
+                    in_team_ok = False
+                now = time.monotonic()
+                walk_dir = getattr(self_task, "_headless_walk_direction", None)
 
-                if not is_passive_trigger:
+                # Mid-walk periodic middle_click re-lock so sprinting characters lock on as
+                # soon as enemies enter range instead of running past them into the far wall.
+                if in_team_ok and walk_dir:
+                    last_relock = float(getattr(self_task, "_headless_walk_last_relock_at", 0.0) or 0.0)
+                    if last_relock <= 0.0:
+                        self_task._headless_walk_last_relock_at = now
+                    elif now - last_relock >= HEADLESS_WALK_RELOCK_INTERVAL_SEC:
+                        self_task._headless_walk_last_relock_at = now
+                        self_task._headless_walk_relock_count = (
+                            int(getattr(self_task, "_headless_walk_relock_count", 0) or 0) + 1
+                        )
+                        try:
+                            self_task.middle_click()
+                        except Exception as relock_err:
+                            logger.debug("Headless mid-walk middle_click skipped: %s", relock_err)
+
+                if result is None and in_team_ok:
                     fallback_source = ""
-                    try:
-                        in_team_ok = bool(self_task.is_in_team())
-                    except Exception:
-                        in_team_ok = False
-                    if in_team_ok:
-                        if _has_cloud_red_health_bar(self_task):
-                            fallback_source = "cloud_health_bar"
-                        else:
+                    if _has_cloud_red_health_bar(self_task):
+                        fallback_source = "cloud_health_bar"
+                    else:
+                        # Avoid saturating low-core CPUs with continuous OpenVINO polling:
+                        # skip during walk_until_combat until after a mid-walk middle_click,
+                        # and throttle async find_target polls to >= 2.0s intervals.
+                        walk_relocks = int(getattr(self_task, "_headless_walk_relock_count", 0) or 0)
+                        allow_ov_poll = (not walk_dir) or (walk_relocks > 0)
+                        last_ov_poll = float(getattr(self_task, "_headless_try_enter_last_ov_at", 0.0) or 0.0)
+                        if allow_ov_poll and (
+                            last_ov_poll <= 0.0 or (now - last_ov_poll) >= HEADLESS_TRY_ENTER_TARGET_INTERVAL_SEC
+                        ):
+                            self_task._headless_try_enter_last_ov_at = now
                             try:
                                 if self_task.openvino_available(self_task._TARGET_MODEL):
                                     target_res = self_task.find_target(sync=False)
@@ -1200,16 +1325,99 @@ def install_hooks(
                             self_task._headless_combat_last_fail_at = 0.0
                         return self_task._in_combat
 
+                # Scoped recovery inside BaseCombatTask.combat_once() initial entry wait:
+                # if walk_until_combat overshot or target_enemy failed, actively snap camera /
+                # unwedge from walls & pillars instead of standing paralyzed for 200s.
+                if (
+                    in_team_ok
+                    and not walk_dir
+                    and bool(getattr(self_task, "_headless_in_combat_once", False))
+                    and not bool(getattr(self_task, "_in_combat", False))
+                ):
+                    wait_since = float(getattr(self_task, "_headless_combat_once_entered_at", 0.0) or 0.0)
+                    if wait_since <= 0.0:
+                        wait_since = now
+                        self_task._headless_combat_once_entered_at = wait_since
+                    last_rec = float(getattr(self_task, "_headless_combat_once_last_recovery_at", 0.0) or 0.0)
+                    if (now - wait_since) >= HEADLESS_COMBAT_ONCE_RECOVERY_DELAY_SEC and (
+                        last_rec <= 0.0 or (now - last_rec) >= HEADLESS_COMBAT_ONCE_RECOVERY_INTERVAL_SEC
+                    ):
+                        step = int(getattr(self_task, "_headless_combat_once_recovery_step", 0) or 0) + 1
+                        self_task._headless_combat_once_recovery_step = step
+                        self_task._headless_combat_once_last_recovery_at = now
+                        action_desc = "middle_click"
+                        try:
+                            if step % 2 == 0:
+                                move_key = "s" if (step // 2) % 2 == 1 else "a"
+                                action_desc = f"{move_key}+middle_click"
+                                self_task.send_key(move_key, down_time=HEADLESS_COMBAT_ONCE_UNWEDGE_HOLD_SEC)
+                                self_task.sleep(0.15)
+                            self_task.middle_click()
+                            self_task.sleep(HEADLESS_TARGET_ENEMY_POST_CLICK_SLEEP_SEC)
+                            self_task.next_frame()
+                        except Exception as rec_err:
+                            logger.debug("Headless combat_once recovery action skipped: %s", rec_err)
+
+                        signal = ""
+                        try:
+                            if self_task.is_boss():
+                                signal = "boss"
+                        except Exception:
+                            pass
+                        if not signal:
+                            try:
+                                if bool(self_task.find_lv()):
+                                    signal = "lv"
+                            except Exception:
+                                pass
+                        if not signal:
+                            try:
+                                if self_task.has_health_bar():
+                                    signal = "health_bar"
+                            except Exception:
+                                pass
+                        if not signal and _has_cloud_red_health_bar(self_task):
+                            signal = "cloud_health_bar"
+                        if not signal:
+                            try:
+                                if self_task.openvino_available(self_task._TARGET_MODEL):
+                                    t_res = self_task.find_target(sync=True)
+                                    if t_res:
+                                        signal = "openvino_target"
+                            except Exception as rec_ov_err:
+                                logger.debug("Headless combat_once recovery OpenVINO check failed: %s", rec_ov_err)
+
+                        if signal:
+                            logger.info(
+                                "Headless combat_once recovery engaged combat (task=%s, step=%d, action=%s, signal=%s)",
+                                type(self_task).__name__,
+                                step,
+                                action_desc,
+                                signal,
+                            )
+                            self_task._in_combat = self_task.load_chars()
+                            if self_task._in_combat:
+                                self_task._headless_combat_stall_since = None
+                                self_task._headless_combat_last_fail_at = 0.0
+                            return self_task._in_combat
+
             _maybe_log_combat_stall(self_task, cap, "in_combat_stall")
             return result
 
         def _headless_walk_until_combat(self_task: Any, *args: Any, **kwargs: Any) -> Any:
             direction = args[0] if args else kwargs.get("direction", "w")
+            now = time.monotonic()
             self_task._headless_walk_direction = direction
+            self_task._headless_walk_started_at = now
+            self_task._headless_walk_last_relock_at = now
+            self_task._headless_walk_relock_count = 0
             try:
                 ret = orig_walk_until_combat(self_task, *args, **kwargs)
             finally:
                 self_task._headless_walk_direction = None
+                self_task._headless_walk_started_at = 0.0
+                self_task._headless_walk_last_relock_at = 0.0
+                self_task._headless_walk_relock_count = 0
 
             if not ret:
                 cap = _get_active_capture()
@@ -1225,11 +1433,26 @@ def install_hooks(
                 self_task._headless_combat_last_fail_at = 0.0
             return ret
 
+        def _headless_combat_once(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            prev_flag = bool(getattr(self_task, "_headless_in_combat_once", False))
+            self_task._headless_in_combat_once = True
+            self_task._headless_combat_once_entered_at = time.monotonic()
+            self_task._headless_combat_once_last_recovery_at = 0.0
+            self_task._headless_combat_once_recovery_step = 0
+            try:
+                return orig_combat_once(self_task, *args, **kwargs)
+            finally:
+                self_task._headless_in_combat_once = prev_flag
+                self_task._headless_combat_once_entered_at = 0.0
+                self_task._headless_combat_once_last_recovery_at = 0.0
+                self_task._headless_combat_once_recovery_step = 0
+
         _patch(CombatCheck, "find_target", _headless_find_target)
         _patch(CombatCheck, "target_enemy", _headless_target_enemy)
         _patch(CombatCheck, "_update_combat_detect_state", _headless_update_combat_detect_state)
         _patch(CombatCheck, "_try_enter_combat", _headless_try_enter_combat)
         _patch(BaseCombatTask, "walk_until_combat", _headless_walk_until_combat)
+        _patch(BaseCombatTask, "combat_once", _headless_combat_once)
         installed["nte_combat_cloud_guard"] = True
     except Exception as e:
         logger.debug("Skipping CombatCheck/BaseCombatTask headless cloud hook: %s", e)
