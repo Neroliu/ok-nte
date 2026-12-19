@@ -4400,6 +4400,115 @@ def test_openvino_slow_cpu_resilience_and_combat_hooks_with_clean_uninstall():
     assert BaseCombatTask.walk_until_combat is orig_walk_until
 
 
+def test_headless_runtime_multi_run_resets_ok_exit_event_and_cleans_subscribers(tmp_path: Path):
+    """Two consecutive in-process ensure_ok_initialized() -> shutdown_ok() cycles must not poison Run #2.
+
+    Regression for the class-level ``ok.OK.exit_event`` reuse bug where Run #1's ``ok_inst.quit()``
+    left ``OK.exit_event`` permanently set, causing Run #2's ``Globals`` / ``RuntimeServices`` /
+    handlers to be killed at birth via ``ExitEvent.bind_stop()`` and raising ``CancelledError`` on
+    ``get_openvino_detector('target')``.
+    """
+    import threading
+    import time
+
+    from ok import OK, og
+    from ok.core.events import communicate
+
+    from plugins.headless_cloud.runtime import HeadlessRuntime
+
+    rt = HeadlessRuntime(configs_dir=tmp_path / "cfg", logs_dir=tmp_path / "logs")
+    try:
+        # --- Cycle 1 ---
+        ok1 = rt.ensure_ok_initialized()
+        exit1 = ok1.exit_event
+        app1 = ok1.headless_app
+        my_app1 = og.my_app
+        shot1 = ok1.screenshot
+
+        assert exit1 is not None and not exit1.is_set()
+        assert my_app1 is not None
+        assert not my_app1._runtime_services._stop_event.is_set()
+        assert my_app1._runtime_services._started is True
+
+        det1 = my_app1.get_openvino_detector("target")
+        assert det1 is not None and det1.available is True
+
+        from src.sound_trigger.SoundCombatContext import SoundCombatContext
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not SoundCombatContext()._is_active:
+            time.sleep(0.05)
+        assert SoundCombatContext()._is_active is True
+
+        rt.shutdown_ok()
+
+        assert exit1.is_set() is True
+        assert OK.exit_event is not exit1
+        assert OK.exit_event.is_set() is False
+        assert getattr(og, "exit_event", None) is None
+        assert getattr(og, "handler", None) is None
+        assert getattr(og, "my_app", None) is None
+        assert app1.quit not in communicate.quit._subscribers
+        assert app1.show_notification not in communicate.notification._subscribers
+        assert my_app1._start_runtime_services not in communicate.start_success._subscribers
+        assert shot1.draw_box not in communicate.draw_box._subscribers
+        assert shot1.clear_box not in communicate.clear_box._subscribers
+        assert shot1.screenshot not in communicate.screenshot._subscribers
+        assert SoundCombatContext()._is_active is False
+
+        # --- Cycle 2 (same process, same HeadlessRuntime) ---
+        ok2 = rt.ensure_ok_initialized()
+        exit2 = ok2.exit_event
+        app2 = ok2.headless_app
+        my_app2 = og.my_app
+        shot2 = ok2.screenshot
+
+        assert exit2 is not exit1
+        assert exit1.is_set() is True
+        assert exit2.is_set() is False
+        assert getattr(og, "handler", None) is not None
+        assert getattr(og.handler, "_stopped", False) is False
+        assert my_app2 is not None and my_app2 is not my_app1
+        assert my_app2._runtime_services._stop_event.is_set() is False
+        assert my_app2._runtime_services._started is True
+
+        # Must NOT raise concurrent.futures.CancelledError on Run #2!
+        det2 = my_app2.get_openvino_detector("target")
+        assert det2 is not None and det2.available is True
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not SoundCombatContext()._is_active:
+            time.sleep(0.05)
+        assert SoundCombatContext()._is_active is True
+        assert SoundCombatContext()._listener is not None
+
+        assert app2.quit in communicate.quit._subscribers
+        assert app1.quit not in communicate.quit._subscribers
+        assert app2.show_notification in communicate.notification._subscribers
+        assert app1.show_notification not in communicate.notification._subscribers
+        assert my_app2._start_runtime_services in communicate.start_success._subscribers
+        assert my_app1._start_runtime_services not in communicate.start_success._subscribers
+
+        rt.shutdown_ok()
+
+        assert exit2.is_set() is True
+        assert OK.exit_event is not exit2
+        assert OK.exit_event.is_set() is False
+        assert app2.quit not in communicate.quit._subscribers
+        assert app2.show_notification not in communicate.notification._subscribers
+        assert my_app2._start_runtime_services not in communicate.start_success._subscribers
+        assert shot2.draw_box not in communicate.draw_box._subscribers
+        assert shot2.clear_box not in communicate.clear_box._subscribers
+        assert shot2.screenshot not in communicate.screenshot._subscribers
+        assert SoundCombatContext()._is_active is False
+    finally:
+        rt.shutdown_ok()
+        for t in list(threading.enumerate()):
+            if t.name == "DefaultOCRInit" and t.is_alive():
+                t.join(timeout=5.0)
+
+
+
 
 
 

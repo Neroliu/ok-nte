@@ -453,31 +453,120 @@ class HeadlessRuntime:
             except Exception:
                 pass
 
+    @staticmethod
+    def _reset_ok_class_exit_event() -> Any:
+        """Assign a brand-new unset ExitEvent to ``ok.OK.exit_event``.
+
+        Upstream ``ok.OK.exit_event`` is a class attribute shared by every ``OK(...)``
+        instance in the process. Calling ``ok_inst.quit()`` sets it permanently and
+        retains old ``queues`` / ``to_stops`` / ``conditions`` bindings. Replacing it
+        with a fresh ``ExitEvent()`` lets any still-exiting background threads from a
+        previous run continue observing their own set event while giving the next
+        in-process ``OK(...)`` instance a clean, unset event.
+        """
+        try:
+            import ok as ok_mod
+            from ok.util.handler import ExitEvent
+
+            ok_cls = getattr(ok_mod, "OK", None)
+            og_obj = getattr(ok_mod, "og", None)
+            fresh = ExitEvent()
+            if ok_cls is not None:
+                ok_cls.exit_event = fresh
+            if og_obj is not None and hasattr(og_obj, "exit_event"):
+                og_obj.exit_event = None
+            return fresh
+        except Exception as e:
+            logger.debug("Resetting OK.exit_event skipped: %s", e)
+            return None
+
     def shutdown_ok(self) -> None:
         """Release the in-process OK-NTE engine (OCR / FeatureSet / TaskExecutor) and trim heap."""
         if self._ok_instance is not None:
             ok_inst = self._ok_instance
             self._ok_instance = None
+            old_app = getattr(ok_inst, "_headless_app", None)
+            old_my_app = None
+            old_screenshot = getattr(ok_inst, "screenshot", None)
+            old_executor = getattr(ok_inst, "task_executor", None)
+            try:
+                from ok import og
+
+                if old_app is None:
+                    old_app = getattr(og, "app", None)
+                old_my_app = getattr(og, "my_app", None)
+            except Exception:
+                pass
             try:
                 ok_inst.quit()
             except Exception as e:
                 logger.debug("Error quitting OK instance: %s", e)
-            try:
-                from ok import og
-                from ok.core.events import communicate
-
-                old_my_app = getattr(og, "my_app", None)
-                start_cb = getattr(old_my_app, "_start_runtime_services", None)
-                if callable(start_cb):
+            if old_my_app is not None and callable(getattr(old_my_app, "release_openvino_model", None)):
+                old_rs = getattr(old_my_app, "_runtime_services", None)
+                raw_futures = getattr(old_rs, "_openvino_futures", None)
+                models_to_release = tuple(raw_futures.keys()) if isinstance(raw_futures, dict) else ()
+                for model in set(models_to_release) | {"target", "general"}:
                     try:
-                        communicate.start_success.disconnect(start_cb)
+                        old_my_app.release_openvino_model(model)
                     except Exception:
                         pass
-                for attr in ("ok", "executor", "task_manager", "device_manager", "app", "my_app", "global_config"):
+            try:
+                from ok.core.events import communicate
+
+                def _safe_disconnect(sig_name: str, cb: Any) -> None:
+                    if not callable(cb):
+                        return
+                    sig = getattr(communicate, sig_name, None)
+                    disc = getattr(sig, "disconnect", None)
+                    if callable(disc):
+                        try:
+                            disc(cb)
+                        except Exception:
+                            pass
+
+                _safe_disconnect("start_success", getattr(old_my_app, "_start_runtime_services", None))
+                _safe_disconnect("quit", getattr(old_app, "quit", None))
+                _safe_disconnect("notification", getattr(old_app, "show_notification", None))
+                _safe_disconnect("draw_box", getattr(old_screenshot, "draw_box", None))
+                _safe_disconnect("clear_box", getattr(old_screenshot, "clear_box", None))
+                _safe_disconnect("screenshot", getattr(old_screenshot, "screenshot", None))
+                old_blur = getattr(old_executor, "blur_overlay_processor", None)
+                _safe_disconnect("window", getattr(old_blur, "set_visible", None))
+            except Exception:
+                pass
+            # Wait briefly for any exiting SoundContextInit / OpenVINORelease threads from this run
+            # to finish tearing down SoundCombatContext / OpenVINO requests before a new run starts.
+            teardown_join_deadline = time.monotonic() + 2.0
+            for thread in list(threading.enumerate()):
+                if thread is threading.current_thread():
+                    continue
+                if thread.name in ("SoundContextInit", "OpenVINORelease") and thread.is_alive():
+                    remaining = teardown_join_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        thread.join(timeout=remaining)
+                    except Exception:
+                        pass
+            try:
+                from ok import og
+
+                for attr in (
+                    "ok",
+                    "executor",
+                    "task_manager",
+                    "device_manager",
+                    "app",
+                    "my_app",
+                    "global_config",
+                    "exit_event",
+                    "handler",
+                ):
                     if hasattr(og, attr):
                         setattr(og, attr, None)
             except Exception:
                 pass
+            self._reset_ok_class_exit_event()
             try:
                 from src.game_window import game_window
 
@@ -638,7 +727,13 @@ class HeadlessRuntime:
         headless_cfg = build_headless_ok_config(upstream_config, self.settings_store.get())
         headless_cfg["config_folder"] = str(self.configs_dir)
         headless_cfg["screenshots_folder"] = str(self.logs_dir / "screenshots")
+        fresh_exit_event = self._reset_ok_class_exit_event()
         ok_inst = OK(headless_cfg)
+        if fresh_exit_event is not None and getattr(ok_inst, "exit_event", None) is fresh_exit_event:
+            try:
+                ok_inst.exit_event = fresh_exit_event
+            except Exception:
+                pass
         # Re-attach log_buffer & preserve headless_cloud console handler after config_logger clears root
         self._ensure_logging_handlers()
         dm = ok_inst.device_manager
