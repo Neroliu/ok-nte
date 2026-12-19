@@ -24,6 +24,9 @@ logger = logging.getLogger("headless_cloud.hooks")
 _ORIGINALS: dict[tuple[Any, str], Any] = {}
 _ACTIVE = False
 _ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None
+_ORIG_CV2_THREADS: int | None = None
+_ABORT_DOMAIN_EXITED = object()
+_OPPOSITE_DIRECTION: dict[str, str] = {"w": "s", "s": "w", "a": "d", "d": "a"}
 
 COMBAT_STALL_DIAG_THRESHOLD_SEC = 10.0
 COMBAT_STALL_DIAG_COOLDOWN_SEC = 30.0
@@ -48,6 +51,13 @@ HEADLESS_COMBAT_UNCERTAIN_LATENCY_MULT = 1.8
 HEADLESS_SKILL_TIME_OUT_SEC = 25.0
 HEADLESS_CLAIM_WAIT_TIMEOUT_SEC = 6.0
 HEADLESS_CLAIM_INTERACT_INTERVAL_SEC = 1.2
+HEADLESS_CLAIM_PULSE_MIN_SEC = 0.25
+HEADLESS_CLAIM_PULSE_MAX_SEC = 0.45
+HEADLESS_CLAIM_PULSE_YIELD_SEC = 0.06
+HEADLESS_CLAIM_WALK_TIMEOUT_SEC = 24.0
+HEADLESS_CLAIM_STEPBACK_MAX_PULSES = 3
+HEADLESS_CLAIM_STEPBACK_HOLD_SEC = 0.25
+HEADLESS_CLAIM_LALT_FALLBACK_AFTER_F = 2
 
 
 def _has_cloud_red_health_bar(task: Any) -> bool:
@@ -194,6 +204,7 @@ def _emit_claim_miss_diagnostic(
     *,
     reason: str,
     logs_dir: str | Path | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit one structured diagnostic line + bounded screenshot when reward claim fails."""
     def _safe(fn: Callable[[], Any], default: Any = None) -> Any:
@@ -208,7 +219,7 @@ def _emit_claim_miss_diagnostic(
     has_treasure = _safe(lambda: bool(task.find_treasure()), False) if callable(getattr(task, "find_treasure", None)) else None
     frame_source = getattr(cap, "frame_source", "unknown") if cap is not None else "none"
     shot_path = _save_claim_miss_screenshot(task, cap, logs_dir)
-    diag = {
+    diag: dict[str, Any] = {
         "reason": reason,
         "task": type(task).__name__,
         "is_in_team": in_team,
@@ -218,9 +229,15 @@ def _emit_claim_miss_diagnostic(
         "frame_source": frame_source,
         "screenshot": shot_path,
     }
+    extra_parts: list[str] = []
+    if extra:
+        for k, v in extra.items():
+            diag[k] = v
+            extra_parts.append(f"{k}={v}")
+    extra_suffix = (" " + " ".join(extra_parts)) if extra_parts else ""
     logger.info(
         "Reward claim miss diagnostic (%s) task=%s in_team=%s find_exit=%s "
-        "find_interac=%s find_treasure=%s frame_source=%s shot=%s",
+        "find_interac=%s find_treasure=%s frame_source=%s shot=%s%s",
         diag["reason"],
         diag["task"],
         diag["is_in_team"],
@@ -229,8 +246,369 @@ def _emit_claim_miss_diagnostic(
         diag["find_treasure"],
         diag["frame_source"],
         diag["screenshot"] or "none",
+        extra_suffix,
     )
     return diag
+
+
+def _apply_opencv_thread_cap() -> bool:
+    """Cap OpenCV worker threads so full-viewport matchTemplate doesn't starve Chromium on low-core hosts."""
+    global _ORIG_CV2_THREADS
+    try:
+        import cv2
+
+        if _ORIG_CV2_THREADS is None:
+            _ORIG_CV2_THREADS = int(cv2.getNumThreads())
+        cpus = os.cpu_count() or 2
+        target_threads = min(2, max(1, cpus // 2)) if cpus <= 4 else min(4, max(2, cpus // 2))
+        cv2.setNumThreads(target_threads)
+        return True
+    except Exception as exc:
+        logger.debug("Skipping OpenCV thread cap: %s", exc)
+        return False
+
+
+def _is_domain_exited(task: Any, *, confirm_frame: bool = False) -> bool:
+    """Return True when the player is back in the overworld (in_team=True and find_exit=False)."""
+    find_exit = getattr(task, "find_exit", None)
+    is_in_team = getattr(task, "is_in_team", None)
+    if not (callable(find_exit) and callable(is_in_team)):
+        return False
+    try:
+        if not is_in_team():
+            return False
+        if find_exit():
+            return False
+        if confirm_frame:
+            next_frame = getattr(task, "next_frame", None)
+            if callable(next_frame):
+                next_frame()
+                if not is_in_team() or find_exit():
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_walk_target(raw: Any) -> Any:
+    if isinstance(raw, list):
+        return raw[0] if raw else None
+    return raw
+
+
+def _headless_pulse_walk_to_target(
+    task: Any,
+    find_function: Callable[[], Any],
+    end_condition: Callable[[], Any],
+    *,
+    time_out: float = HEADLESS_CLAIM_WALK_TIMEOUT_SEC,
+    y_offset: float = 0.1,
+    x_threshold: float = 0.15,
+    fallback_walk: Callable[[], Any] | None = None,
+    press_f_on_hit: bool = True,
+    check_domain_exit: bool = False,
+) -> dict[str, Any]:
+    """Bounded-pulse walk toward a reward chest/box so slow CDP key-up cannot overshoot it.
+
+    Replaces continuous-hold walking under high WebRTC + OpenCV load on low-core hosts:
+    each pulse holds WASD for 0.25-0.45s, yields CPU to Chromium between pulses, and if
+    ``end_condition()`` triggers mid-pulse invokes ``interaction.release_and_press(dir, 'f')``
+    in a single CDP round-trip so the character stops and interacts atomically.
+    """
+    if end_condition():
+        return {
+            "reached": True,
+            "last_direction": None,
+            "pressed_f": False,
+            "interac_seen": True,
+            "exited_domain": False,
+            "pulses": 0,
+        }
+
+    # Minimal test stubs without low-level movement primitives fall back cleanly to task.walk_to_*()
+    has_primitives = all(
+        callable(getattr(task, name, None))
+        for name in ("_calc_walk_direction", "send_key_down", "send_key_up", "next_frame", "sleep")
+    )
+    if not has_primitives:
+        if fallback_walk is not None:
+            walked = bool(fallback_walk())
+            return {
+                "reached": walked,
+                "last_direction": None,
+                "pressed_f": False,
+                "interac_seen": walked,
+                "exited_domain": False,
+                "pulses": 0,
+            }
+        return {
+            "reached": False,
+            "last_direction": None,
+            "pressed_f": False,
+            "interac_seen": False,
+            "exited_domain": False,
+            "pulses": 0,
+        }
+
+    deadline = time.monotonic() + max(0.5, float(time_out))
+    last_direction: str | None = None
+    centered = False
+    lost_since: float | None = None
+    pulses = 0
+
+    while time.monotonic() < deadline:
+        if end_condition():
+            return {
+                "reached": True,
+                "last_direction": last_direction,
+                "pressed_f": False,
+                "interac_seen": True,
+                "exited_domain": False,
+                "pulses": pulses,
+            }
+        if check_domain_exit and _is_domain_exited(task, confirm_frame=False):
+            return {
+                "reached": False,
+                "last_direction": last_direction,
+                "pressed_f": False,
+                "interac_seen": False,
+                "exited_domain": True,
+                "pulses": pulses,
+            }
+
+        target = _resolve_walk_target(find_function())
+        if target is None:
+            now_t = time.monotonic()
+            if lost_since is None:
+                lost_since = now_t
+            elif (now_t - lost_since) >= 1.0:
+                lost_since = None
+                rot = getattr(task, "rotate_and_find", None)
+                if callable(rot):
+                    rot(find_function, lambda: bool(end_condition()))
+                if end_condition():
+                    return {
+                        "reached": True,
+                        "last_direction": last_direction,
+                        "pressed_f": False,
+                        "interac_seen": True,
+                        "exited_domain": False,
+                        "pulses": pulses,
+                    }
+                target = _resolve_walk_target(find_function())
+                if target is None:
+                    break
+            if target is None:
+                task.sleep(HEADLESS_CLAIM_PULSE_YIELD_SEC)
+                task.next_frame()
+                continue
+        else:
+            lost_since = None
+
+        direction, centered = task._calc_walk_direction(
+            target, last_direction, y_offset, x_threshold, centered
+        )
+        last_direction = direction
+
+        if direction in ("a", "d"):
+            hold_sec = HEADLESS_CLAIM_PULSE_MIN_SEC
+        else:
+            hold_sec = HEADLESS_CLAIM_PULSE_MAX_SEC
+            try:
+                screen_h = float(getattr(task, "height", 0) or 0)
+                target_y = float(getattr(target, "y", 0) or 0)
+                if screen_h > 0 and (target_y / screen_h) > 0.55:
+                    hold_sec = 0.30
+            except Exception:
+                pass
+
+        pulses += 1
+        key_held = False
+        try:
+            task.send_key_down(direction)
+            key_held = True
+            pulse_end = min(deadline, time.monotonic() + hold_sec)
+            while time.monotonic() < pulse_end:
+                remaining = pulse_end - time.monotonic()
+                task.sleep(min(0.05, max(0.01, remaining)))
+                task.next_frame()
+                if end_condition():
+                    interaction = getattr(getattr(task, "executor", None), "interaction", None)
+                    rap = getattr(interaction, "release_and_press", None)
+                    if press_f_on_hit and callable(rap):
+                        rap(direction, "f")
+                        key_held = False
+                        return {
+                            "reached": True,
+                            "last_direction": last_direction,
+                            "pressed_f": True,
+                            "interac_seen": True,
+                            "exited_domain": False,
+                            "pulses": pulses,
+                        }
+                    task.send_key_up(direction)
+                    key_held = False
+                    return {
+                        "reached": True,
+                        "last_direction": last_direction,
+                        "pressed_f": False,
+                        "interac_seen": True,
+                        "exited_domain": False,
+                        "pulses": pulses,
+                    }
+        finally:
+            if key_held:
+                try:
+                    task.send_key_up(direction)
+                except Exception:
+                    pass
+
+        # Yield between pulses so Chromium can decode WebRTC + process key-up inertia
+        task.sleep(HEADLESS_CLAIM_PULSE_YIELD_SEC)
+        task.next_frame()
+        if end_condition():
+            return {
+                "reached": True,
+                "last_direction": last_direction,
+                "pressed_f": False,
+                "interac_seen": True,
+                "exited_domain": False,
+                "pulses": pulses,
+            }
+
+    return {
+        "reached": False,
+        "last_direction": last_direction,
+        "pressed_f": False,
+        "interac_seen": False,
+        "exited_domain": False,
+        "pulses": pulses,
+    }
+
+
+def _headless_interact_and_wait_claim(
+    task: Any,
+    *,
+    claim_check: Callable[[], Any],
+    walk_info: dict[str, Any],
+    timeout_sec: float = HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
+) -> tuple[Any, dict[str, Any]]:
+    """Wait for the reward claim UI with F retries, overshoot step-back, and lalt+click fallback."""
+    started_at = time.monotonic()
+    telemetry: dict[str, Any] = {
+        "walked": bool(walk_info.get("reached", False)),
+        "last_dir": walk_info.get("last_direction"),
+        "pulses": int(walk_info.get("pulses", 0) or 0),
+        "interac_seen": bool(walk_info.get("interac_seen", False)),
+        "f_attempts": 1 if walk_info.get("pressed_f") else 0,
+        "stepback_attempts": 0,
+        "lalt_fallback": False,
+    }
+
+    existing = claim_check()
+    if existing:
+        telemetry["elapsed_ms"] = int((time.monotonic() - started_at) * 1000)
+        return existing, telemetry
+
+    last_interact_at = [time.monotonic() if walk_info.get("pressed_f") else 0.0]
+    last_stepback_at = [0.0]
+
+    def _try_interact() -> None:
+        now_t = time.monotonic()
+        if claim_check():
+            return
+        if last_interact_at[0] > 0.0 and (now_t - last_interact_at[0]) < HEADLESS_CLAIM_INTERACT_INTERVAL_SEC:
+            return
+
+        interacs = task.find_interac()
+        if interacs:
+            telemetry["interac_seen"] = True
+            if (
+                telemetry["f_attempts"] >= HEADLESS_CLAIM_LALT_FALLBACK_AFTER_F
+                and not telemetry["lalt_fallback"]
+            ):
+                send_down = getattr(task, "send_key_down", None)
+                send_up = getattr(task, "send_key_up", None)
+                click_fn = getattr(task, "click", None)
+                sleep_fn = getattr(task, "sleep", None)
+                if callable(send_down) and callable(send_up) and callable(click_fn):
+                    telemetry["lalt_fallback"] = True
+                    last_interact_at[0] = now_t
+                    target_box = (
+                        min(interacs, key=lambda b: getattr(b, "y", 0))
+                        if isinstance(interacs, list)
+                        else interacs
+                    )
+                    try:
+                        send_down("lalt")
+                        if callable(sleep_fn):
+                            sleep_fn(0.1)
+                        click_fn(target_box, move=True)
+                        if callable(sleep_fn):
+                            sleep_fn(0.1)
+                    finally:
+                        try:
+                            send_up("lalt")
+                        except Exception:
+                            pass
+                    if callable(sleep_fn):
+                        sleep_fn(0.8)
+                    return
+
+            telemetry["f_attempts"] += 1
+            last_interact_at[0] = now_t
+            task.send_key("f", after_sleep=0.8)
+            return
+
+        # Right after stopping, key-up inertia can flicker find_interac() for 1 frame:
+        # try one blind 'f' before stepping back.
+        if telemetry["walked"] and telemetry["f_attempts"] == 0:
+            telemetry["f_attempts"] += 1
+            last_interact_at[0] = now_t
+            task.send_key("f", after_sleep=0.8)
+            return
+
+        # Overshoot recovery: step back briefly in the opposite direction to re-enter
+        # the interact trigger radius, and immediately press 'f' if Labels.interactable returns.
+        last_dir = telemetry["last_dir"]
+        opp = _OPPOSITE_DIRECTION.get(last_dir) if isinstance(last_dir, str) else None
+        if (
+            opp
+            and (telemetry["walked"] or telemetry["interac_seen"])
+            and telemetry["stepback_attempts"] < HEADLESS_CLAIM_STEPBACK_MAX_PULSES
+            and (last_stepback_at[0] <= 0.0 or (now_t - last_stepback_at[0]) >= 0.15)
+        ):
+            send_down = getattr(task, "send_key_down", None)
+            send_up = getattr(task, "send_key_up", None)
+            sleep_fn = getattr(task, "sleep", None)
+            next_frame_fn = getattr(task, "next_frame", None)
+            if callable(send_down) and callable(send_up) and callable(sleep_fn):
+                telemetry["stepback_attempts"] += 1
+                last_stepback_at[0] = now_t
+                try:
+                    send_down(opp)
+                    sleep_fn(HEADLESS_CLAIM_STEPBACK_HOLD_SEC)
+                finally:
+                    try:
+                        send_up(opp)
+                    except Exception:
+                        pass
+                sleep_fn(HEADLESS_CLAIM_PULSE_YIELD_SEC)
+                if callable(next_frame_fn):
+                    next_frame_fn()
+                if task.find_interac():
+                    telemetry["interac_seen"] = True
+                    telemetry["f_attempts"] += 1
+                    last_interact_at[0] = time.monotonic()
+                    task.send_key("f", after_sleep=0.8)
+
+    result = task.wait_until(
+        claim_check,
+        pre_action=_try_interact,
+        time_out=timeout_sec,
+    )
+    telemetry["elapsed_ms"] = int((time.monotonic() - started_at) * 1000)
+    return result, telemetry
 
 
 def _probe_dom_focus_state(cap: Any) -> dict[str, Any]:
@@ -343,13 +721,21 @@ def _patch(obj: Any, attr: str, replacement: Any) -> None:
 
 def uninstall_hooks() -> None:
     """Restore every monkey-patched attribute to its exact original object."""
-    global _ACTIVE, _ACTIVE_CAPTURE_GETTER
+    global _ACTIVE, _ACTIVE_CAPTURE_GETTER, _ORIG_CV2_THREADS
     for (obj, attr), orig in list(_ORIGINALS.items()):
         try:
             setattr(obj, attr, orig)
         except Exception:
             pass
     _ORIGINALS.clear()
+    if _ORIG_CV2_THREADS is not None:
+        try:
+            import cv2
+
+            cv2.setNumThreads(_ORIG_CV2_THREADS)
+        except Exception:
+            pass
+        _ORIG_CV2_THREADS = None
     _ACTIVE = False
     _ACTIVE_CAPTURE_GETTER = None
     logger.debug("Uninstalled headless cloud runtime hooks.")
@@ -453,6 +839,9 @@ def install_hooks(
     # 0. Redirect USER_DATA_DIR if OKNTE_USER_DATA_DIR is set (e.g. CloudGameManager isolated data dir)
     if (os.environ.get("OKNTE_USER_DATA_DIR") or "").strip():
         installed["user_data_dir"] = apply_user_data_dir_override()
+
+    # 0a. Cap OpenCV thread pool so matchTemplate does not starve Chromium WebRTC/CDP on low-core hosts
+    installed["opencv_thread_cap"] = _apply_opencv_thread_cap()
 
     # 0b. Redirect ok-script's file logger path ('logs/*.log') into custom logs_dir so repo_dir stays clean
     if logs_dir:
@@ -1735,8 +2124,9 @@ def install_hooks(
         installed["nte_skill_timeout_guard"] = False
 
     # 11. Harden post-combat reward claiming in AnomalyTask & AnomalyPilgrimage:
-    #     retry send_interac/f inside wait_until (6s) instead of single-shot f + 2s wait,
-    #     and emit a bounded diagnostic screenshot on claim miss.
+    #     bounded-pulse walk + atomic release_and_press('f') + overshoot step-back +
+    #     lalt+click fallback + fast reset (no wasted click when in_team=True) +
+    #     early abort on domain auto-exit + in-domain first-miss diagnostic screenshot.
     try:
         from src.tasks.onetime.AnomalyTask import AnomalyTask
 
@@ -1755,49 +2145,129 @@ def install_hooks(
 
             self_task.log_info("战斗结束，正在前往领取奖励")
 
+            claim_started_at = time.monotonic()
+            domain_exited = [False]
+            in_domain_diag_emitted = [False]
+            last_telemetry: list[dict[str, Any]] = [{}]
+
             def action() -> Any:
-                walked = bool(self_task.walk_to_treasure())
-                existing = self_task.find_all_claim()
-                if existing:
-                    return existing
-                last_interact_at = [0.0]
-                tried_blind_f = [False]
+                if _is_domain_exited(self_task, confirm_frame=True):
+                    domain_exited[0] = True
+                    last_telemetry[0] = {
+                        "in_domain": False,
+                        "elapsed_ms": int((time.monotonic() - claim_started_at) * 1000),
+                    }
+                    logger.info(
+                        "Headless anomaly claim aborted early: already exited domain (find_exit=False)"
+                    )
+                    return _ABORT_DOMAIN_EXITED
 
-                def _try_interact() -> None:
-                    now_t = time.monotonic()
-                    if last_interact_at[0] > 0.0 and (now_t - last_interact_at[0]) < HEADLESS_CLAIM_INTERACT_INTERVAL_SEC:
-                        return
-                    if self_task.find_all_claim():
-                        return
-                    if self_task.find_interac():
-                        last_interact_at[0] = now_t
-                        self_task.send_key("f", after_sleep=0.8)
-                    elif walked and not tried_blind_f[0]:
-                        # Right after walk_to_treasure() hit Labels.interactable, key-up inertia
-                        # can flicker find_interac() for one frame; still send one 'f' attempt.
-                        tried_blind_f[0] = True
-                        last_interact_at[0] = now_t
-                        self_task.send_key("f", after_sleep=0.8)
-
-                return self_task.wait_until(
-                    self_task.find_all_claim,
-                    pre_action=_try_interact,
-                    time_out=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
+                walk_info = _headless_pulse_walk_to_target(
+                    self_task,
+                    find_function=self_task.find_treasure,
+                    end_condition=self_task.find_interac,
+                    time_out=HEADLESS_CLAIM_WALK_TIMEOUT_SEC,
+                    y_offset=0.1,
+                    x_threshold=0.15,
+                    fallback_walk=self_task.walk_to_treasure,
+                    press_f_on_hit=True,
+                    check_domain_exit=True,
                 )
+                if walk_info.get("exited_domain"):
+                    domain_exited[0] = True
+                    last_telemetry[0] = {
+                        "walked": False,
+                        "last_dir": walk_info.get("last_direction"),
+                        "pulses": walk_info.get("pulses", 0),
+                        "in_domain": False,
+                        "elapsed_ms": int((time.monotonic() - claim_started_at) * 1000),
+                    }
+                    logger.info(
+                        "Headless anomaly claim aborted early during walk: exited domain (find_exit=False)"
+                    )
+                    return _ABORT_DOMAIN_EXITED
+
+                claims_found, telemetry = _headless_interact_and_wait_claim(
+                    self_task,
+                    claim_check=self_task.find_all_claim,
+                    walk_info=walk_info,
+                    timeout_sec=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
+                )
+                in_domain_now = not _is_domain_exited(self_task, confirm_frame=False)
+                telemetry["in_domain"] = in_domain_now
+                telemetry["elapsed_ms"] = int((time.monotonic() - claim_started_at) * 1000)
+                last_telemetry[0] = telemetry
+
+                if claims_found:
+                    return claims_found
+
+                if not in_domain_now:
+                    domain_exited[0] = True
+                    logger.info(
+                        "Headless anomaly claim aborted early after interact wait: exited domain (find_exit=False)"
+                    )
+                    return _ABORT_DOMAIN_EXITED
+
+                if not in_domain_diag_emitted[0]:
+                    in_domain_diag_emitted[0] = True
+                    _emit_claim_miss_diagnostic(
+                        self_task,
+                        cap,
+                        reason="anomaly_claim_miss_in_domain",
+                        logs_dir=logs_dir,
+                        extra=telemetry,
+                    )
+                return None
 
             def reset() -> None:
-                if not self_task.find_all_claim():
+                if domain_exited[0] or _is_domain_exited(self_task, confirm_frame=True):
+                    domain_exited[0] = True
+                    return
+                if self_task.find_all_claim():
+                    return
+                in_team = True
+                try:
+                    if callable(getattr(self_task, "is_in_team", None)):
+                        in_team = bool(self_task.is_in_team())
+                except Exception:
+                    in_team = True
+                if not in_team:
+                    # Only click empty area to dismiss an unexpected overlay/modal when not in team HUD.
                     self_task.operate_click(0.839, 0.347, after_sleep=2)
+                    return
+                # Already in team HUD: avoid wasting 15-25s and triggering a basic attack;
+                # instead rotate camera to re-acquire the chest if neither interactable nor treasure is visible.
+                has_interac = False
+                has_treasure = False
+                try:
+                    has_interac = bool(self_task.find_interac())
+                except Exception:
+                    has_interac = False
+                if not has_interac:
+                    try:
+                        has_treasure = bool(self_task.find_treasure())
+                    except Exception:
+                        has_treasure = False
+                if not has_interac and not has_treasure:
+                    rot = getattr(self_task, "rotate_and_find_treasure", None)
+                    if callable(rot):
+                        rot()
 
             self_task.rotate_and_find_treasure()
             claims = self_task.retry_on_action(action, reset_action=reset)
-            if not claims:
-                _emit_claim_miss_diagnostic(
-                    self_task,
-                    cap,
-                    reason="anomaly_claim_miss",
-                    logs_dir=logs_dir,
-                )
+            if not claims or claims is _ABORT_DOMAIN_EXITED:
+                if not in_domain_diag_emitted[0]:
+                    _emit_claim_miss_diagnostic(
+                        self_task,
+                        cap,
+                        reason=(
+                            "anomaly_claim_domain_exited"
+                            if claims is _ABORT_DOMAIN_EXITED
+                            else "anomaly_claim_miss"
+                        ),
+                        logs_dir=logs_dir,
+                        extra=last_telemetry[0] or None,
+                    )
                 return False
 
             if double:
@@ -1842,40 +2312,34 @@ def install_hooks(
                     count=8,
                     recenter_delay=0.05,
                 )
-                walked = bool(
-                    self_task.walk_to_box(
+                walk_info = _headless_pulse_walk_to_target(
+                    self_task,
+                    find_function=self_task.find_boss_claim,
+                    end_condition=self_task.find_interac,
+                    time_out=HEADLESS_CLAIM_WALK_TIMEOUT_SEC,
+                    y_offset=0.05,
+                    x_threshold=0.1,
+                    fallback_walk=lambda: self_task.walk_to_box(
                         find_function=self_task.find_boss_claim,
                         end_condition=self_task.find_interac,
                         x_threshold=0.1,
-                    )
+                    ),
+                    press_f_on_hit=True,
+                    check_domain_exit=False,
                 )
-                last_interact_at = [0.0]
-                tried_blind_f = [False]
-
-                def _try_interact() -> None:
-                    now_t = time.monotonic()
-                    if last_interact_at[0] > 0.0 and (now_t - last_interact_at[0]) < HEADLESS_CLAIM_INTERACT_INTERVAL_SEC:
-                        return
-                    if self_task.find_confirm(box=claim_box):
-                        return
-                    if self_task.find_interac():
-                        last_interact_at[0] = now_t
-                        self_task.send_key("f", after_sleep=0.8)
-                    elif walked and not tried_blind_f[0]:
-                        tried_blind_f[0] = True
-                        last_interact_at[0] = now_t
-                        self_task.send_key("f", after_sleep=0.8)
-
-                if not self_task.wait_until(
-                    lambda: self_task.find_confirm(box=claim_box),
-                    pre_action=_try_interact,
-                    time_out=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
-                ):
+                claimed_ui, telemetry = _headless_interact_and_wait_claim(
+                    self_task,
+                    claim_check=lambda: self_task.find_confirm(box=claim_box),
+                    walk_info=walk_info,
+                    timeout_sec=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
+                )
+                if not claimed_ui:
                     _emit_claim_miss_diagnostic(
                         self_task,
                         cap,
                         reason="pilgrimage_claim_miss",
                         logs_dir=logs_dir,
+                        extra=telemetry,
                     )
                     return False
             self_task.wait_click_confirm(range=self_task.REWARD_CLAIM_BOX, raise_if_not_found=False)

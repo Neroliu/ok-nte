@@ -16,6 +16,8 @@ MIN_KEY_HOLD_SEC = 0.05
 MOUSE_DOWN_HOVER_SETTLE_SEC = 0.03
 SCROLL_HOVER_SETTLE_SEC = 0.02
 REPEAT_CLICK_DIAG_THRESHOLD = 5
+SLOW_INPUT_WARN_THRESHOLD_SEC = 1.5
+SLOW_INPUT_WARN_COOLDOWN_SEC = 10.0
 
 try:
     from ok.device.intercation import BrowserInteraction as _OkBrowserInteraction
@@ -50,6 +52,8 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         self._pressed_keys: dict[str, int] = {}
         self._mouse_button_down = False
         self._pointer_initialized = False
+        self._last_pointer_pos: tuple[float, float] | None = None
+        self._last_slow_input_warn_at: float = 0.0
         self._click_count: int = 0
         self._last_click_pos: tuple[int, int] | None = None
         self._repeat_click_count: int = 0
@@ -108,6 +112,23 @@ class NteBrowserInteraction(_OkBrowserInteraction):
             finally:
                 self._operating = was_operating
 
+    def _run_action(self, action_coro: Any, *, op_name: str = "input") -> Any:
+        t0 = time.monotonic()
+        try:
+            return super()._run_action(action_coro)
+        finally:
+            elapsed = time.monotonic() - t0
+            if elapsed >= SLOW_INPUT_WARN_THRESHOLD_SEC:
+                now = time.monotonic()
+                if now - self._last_slow_input_warn_at >= SLOW_INPUT_WARN_COOLDOWN_SEC:
+                    self._last_slow_input_warn_at = now
+                    logger.warning(
+                        "Slow headless browser %s took %.2fs (threshold=%.1fs)",
+                        op_name,
+                        elapsed,
+                        SLOW_INPUT_WARN_THRESHOLD_SEC,
+                    )
+
     def _normalize_key(self, key: Any) -> str:
         k = str(key).lower()
         return "esc" if k in ("esc", "escape") else k
@@ -119,7 +140,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.keyboard.press(mapped_key, delay=hold_sec * 1000.0)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"send_key({key})")
 
     def send_key_down(self, key: Any, activate: bool = True) -> bool:
         mapped_key = self._map_key(key)
@@ -127,7 +148,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.keyboard.down(mapped_key)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"send_key_down({key})")
         norm = self._normalize_key(key)
         self._pressed_keys[norm] = self._pressed_keys.get(norm, 0) + 1
         return True
@@ -143,7 +164,37 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.keyboard.up(mapped_key)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"send_key_up({key})")
+
+    def release_and_press(
+        self,
+        release_key: Any,
+        press_key: Any,
+        press_delay: float = MIN_KEY_HOLD_SEC,
+    ) -> None:
+        """Release a held key and press another key inside a single Playwright loop round-trip."""
+        mapped_release: str | None = None
+        if release_key is not None and str(release_key):
+            norm = self._normalize_key(release_key)
+            if norm in self._pressed_keys:
+                self._pressed_keys[norm] -= 1
+                if self._pressed_keys[norm] <= 0:
+                    del self._pressed_keys[norm]
+            mapped_release = self._map_key(release_key)
+        mapped_press = self._map_key(press_key)
+        hold_sec = max(MIN_KEY_HOLD_SEC, float(press_delay or 0.0))
+
+        async def _act() -> None:
+            kb = self.capture.page.keyboard
+            if mapped_release:
+                await kb.up(mapped_release)
+            await kb.down(mapped_press)
+            try:
+                await asyncio.sleep(hold_sec)
+            finally:
+                await kb.up(mapped_press)
+
+        self._run_action(_act(), op_name=f"release_and_press({release_key}->{press_key})")
 
     def _compute_pre_move(self, x: float, y: float) -> tuple[float, float]:
         fx, fy = float(x), float(y)
@@ -165,10 +216,16 @@ class NteBrowserInteraction(_OkBrowserInteraction):
 
     async def _move_with_delta(self, x: float, y: float) -> None:
         fx, fy = float(x), float(y)
-        pre_x, pre_y = self._compute_pre_move(fx, fy)
         mouse = self.capture.page.mouse
-        await mouse.move(pre_x, pre_y)
+        prev = self._last_pointer_pos
+        need_pre_move = prev is None or (
+            int(round(prev[0])) == int(round(fx)) and int(round(prev[1])) == int(round(fy))
+        )
+        if need_pre_move:
+            pre_x, pre_y = self._compute_pre_move(fx, fy)
+            await mouse.move(pre_x, pre_y)
         await mouse.move(fx, fy)
+        self._last_pointer_pos = (fx, fy)
 
     async def _log_click_diagnostic(self, x: float, y: float, reason: str) -> None:
         page = getattr(self.capture, "page", None)
@@ -227,7 +284,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
             await self._move_with_delta(x, y)
             self._pointer_initialized = True
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name="move")
 
     def scroll(self, x: int, y: int, scroll_amount: int) -> None:
         pixel_amount = scroll_amount * 100 * -1
@@ -241,7 +298,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
                 await self._ensure_pointer_inside_surface()
             await self.capture.page.mouse.wheel(0, pixel_amount)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name="scroll")
         time.sleep(0.02)
 
     def mouse_down(self, x: int = -1, y: int = -1, name: Any = None, key: str = "left") -> None:
@@ -256,7 +313,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
                 await self._ensure_pointer_inside_surface()
             await self.capture.page.mouse.down(button=button)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"mouse_down({button})")
         self._mouse_button_down = True
 
     def mouse_up(self, name: Any = None, key: str = "left") -> None:
@@ -267,7 +324,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.mouse.up(button=button)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"mouse_up({button})")
         self._mouse_button_down = False
 
     def click(
@@ -317,7 +374,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
             if diag_reason:
                 await self._log_click_diagnostic(float(x), float(y), diag_reason)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"click({button})")
 
     def move_mouse_relative(self, dx: int, dy: int, *, steps: int = 5, delay: float = 0.005) -> bool:
         if hasattr(self.capture, "remote_mouse_delta"):
@@ -326,7 +383,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
 
     def smooth_drag(self, start: tuple[int, int], end: tuple[int, int], duration: float = 0.12) -> bool:
         if hasattr(self.capture, "remote_drag"):
-            return bool(
+            ok = bool(
                 self.capture.remote_drag(
                     start[0],
                     start[1],
@@ -336,5 +393,7 @@ class NteBrowserInteraction(_OkBrowserInteraction):
                     steps=max(4, int(duration * 60)),
                 )
             )
+            self._last_pointer_pos = (float(end[0]), float(end[1])) if ok else None
+            return ok
         time.sleep(max(0.0, duration))
         return False
