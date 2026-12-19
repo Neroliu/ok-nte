@@ -26,6 +26,7 @@ logger = logging.getLogger("headless_cloud.browser")
 
 TAP_CHECK_INTERVAL = 1.0
 TAP_CHECK_INTERVAL_CONNECTED = 5.0
+WEBRTC_MAX_CONSECUTIVE_NO_FRAME = 15
 SCREENSHOT_TIMEOUT_MS = 5000
 FRAME_SOURCE_TIMEOUT = 12.0
 TAP_RETRY_AFTER_FAILURE = 30.0
@@ -589,6 +590,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._webrtc = None
         self._tap_offset = (0.0, 0.0)
         self._next_tap_check = 0.0
+        self._tap_installed = False
+        self._webrtc_no_frame_count = 0
         self._frame_source: str | None = None
         self._video_color_space: dict[str, Any] | None = None
         self._logged_video_cs_sig: str | None = None
@@ -602,6 +605,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._audio_listeners: list[Any] = []
         self._audio_binding_page: Any = None
         self._audio_chunks_received: int = 0
+        self._audio_forwarding: bool = True
 
         # Win32-compat attributes expected by some ok-script helpers
         self.hwnd = 0
@@ -689,8 +693,59 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             except ValueError:
                 pass
 
+    async def _set_audio_forwarding_async(self, enabled: bool) -> bool:
+        page = getattr(self, "page", None)
+        if page is None or page.is_closed():
+            return False
+        from plugins.headless_cloud.browser_audio import AUDIO_TAP_SET_FORWARDING_JS
+
+        applied = False
+        frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+        for frame in frames:
+            try:
+                await asyncio.wait_for(
+                    frame.evaluate(AUDIO_TAP_SET_FORWARDING_JS, bool(enabled)),
+                    timeout=1.5,
+                )
+                applied = True
+            except Exception:
+                continue
+        return applied
+
+    def set_audio_forwarding(self, enabled: bool, *, sync: bool = False) -> bool:
+        """Toggle browser->Python audio PCM CDP forwarding to eliminate idle CDP contention."""
+        flag = bool(enabled)
+        lock = getattr(self, "_audio_lock", None)
+        if lock is not None:
+            with lock:
+                prev = getattr(self, "_audio_forwarding", True)
+                self._audio_forwarding = flag
+        else:
+            prev = getattr(self, "_audio_forwarding", True)
+            self._audio_forwarding = flag
+
+        if not getattr(self, "audio_capture_enabled", False):
+            return flag
+        if not sync and prev == flag:
+            return flag
+        loop = getattr(self, "loop", None)
+        if loop is None or not loop.is_running():
+            return flag
+        if not self.connected():
+            return flag
+        if sync:
+            self._run_quietly(self._set_audio_forwarding_async(flag), timeout=2.0)
+        else:
+            try:
+                asyncio.run_coroutine_threadsafe(self._set_audio_forwarding_async(flag), loop)
+            except Exception:
+                pass
+        return flag
+
     def dispatch_audio_pcm(self, b64_data: str, sample_rate: int = 48000, *, fmt: str = "int16") -> bool:
         """Decode browser-pushed base64 PCM once and fan out to registered listeners."""
+        if not getattr(self, "_audio_forwarding", True):
+            return False
         with self._audio_lock:
             listeners = list(self._audio_listeners)
         if not listeners or not b64_data:
@@ -723,6 +778,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             chunks_received = self._audio_chunks_received
         base: dict[str, Any] = {
             "enabled": bool(self.audio_capture_enabled),
+            "forwarding": bool(getattr(self, "_audio_forwarding", True)),
             "connected": self.connected(),
             "listeners": listener_count,
             "chunks_received": chunks_received,
@@ -1051,6 +1107,10 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 for frame in [self.page.main_frame] + [f for f in self.page.frames if f != self.page.main_frame]:
                     try:
                         await frame.evaluate(AUDIO_TAP_INIT_JS)
+                        if not getattr(self, "_audio_forwarding", True):
+                            from plugins.headless_cloud.browser_audio import AUDIO_TAP_SET_FORWARDING_JS
+
+                            await frame.evaluate(AUDIO_TAP_SET_FORWARDING_JS, False)
                     except Exception:
                         continue
             except Exception as exc:
@@ -1281,6 +1341,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._frame_source = None
         self._video_color_space = None
         self._logged_video_cs_sig = None
+        self._tap_installed = False
+        self._webrtc_no_frame_count = 0
 
     # ── Frame capture (OK-NTE BaseCaptureMethod interface) ──
 
@@ -1378,13 +1440,14 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self._webrtc = webrtc
 
         now = time.monotonic()
-        if now >= self._next_tap_check:
-            interval = (
-                TAP_CHECK_INTERVAL_CONNECTED
-                if getattr(webrtc, "sock", None) is not None
-                else TAP_CHECK_INTERVAL
-            )
-            self._next_tap_check = now + interval
+        # Once the WebRTC loopback socket is live and the tap has been installed, do NOT
+        # periodically call frame.evaluate(WEBRTC_COLOR_AWARE_TAP_JS) on the Playwright loop:
+        # synchronous CDP evaluate calls stall next_frame() for 4-7.5s under load. Rely on
+        # STATUS_ENDED, socket drops (request() -> None), and sustained STATUS_NO_FRAME to
+        # trigger immediate re-installation.
+        webrtc_live = getattr(webrtc, "sock", None) is not None and bool(getattr(self, "_tap_installed", False))
+        if not webrtc_live and now >= self._next_tap_check:
+            self._next_tap_check = now + TAP_CHECK_INTERVAL
             result, offset = self._run_quietly(self._install_tap_async(webrtc)) or ("error", None)
             webrtc = self._webrtc
             if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
@@ -1396,11 +1459,12 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                         TAP_RETRY_AFTER_FAILURE,
                     )
                     self._next_tap_check = time.monotonic() + TAP_RETRY_AFTER_FAILURE
+                self._tap_installed = False
                 webrtc.disconnect()
                 return None
             self._tap_offset = offset or (0.0, 0.0)
-            if getattr(webrtc, "sock", None) is not None:
-                self._next_tap_check = time.monotonic() + TAP_CHECK_INTERVAL_CONNECTED
+            self._tap_installed = True
+            self._webrtc_no_frame_count = 0
 
         webrtc = self._webrtc
         if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
@@ -1409,15 +1473,28 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         message = webrtc.request()
         if message is None:
             if getattr(webrtc, "sock", None) is None:
+                self._tap_installed = False
                 self._next_tap_check = 0.0
+                self._webrtc_no_frame_count = 0
             return None
         status, frame, content_rect, element_rect, cs_flags = parse_webrtc_message(message)
         if status == STATUS_ENDED:
             webrtc.disconnect()
+            self._tap_installed = False
             self._next_tap_check = 0.0
+            self._webrtc_no_frame_count = 0
             self._logged_video_cs_sig = None
-        if frame is None:
             return None
+        if frame is None:
+            no_frame_count = int(getattr(self, "_webrtc_no_frame_count", 0) or 0) + 1
+            self._webrtc_no_frame_count = no_frame_count
+            if no_frame_count >= WEBRTC_MAX_CONSECUTIVE_NO_FRAME:
+                webrtc.disconnect()
+                self._tap_installed = False
+                self._next_tap_check = 0.0
+                self._webrtc_no_frame_count = 0
+            return None
+        self._webrtc_no_frame_count = 0
         if self._logged_video_cs_sig is None:
             self._record_video_color_space(None, cs_flags=cs_flags)
         return place_in_viewport(frame, content_rect, element_rect, self._size, self._tap_offset)

@@ -2529,6 +2529,7 @@ def test_oknte_chinese_task_catalog_and_routine_items_contract(tmp_path: Path):
         "Dress Sleeves of Vanity": "永不谢幕的阿拉克涅",
         "Eternal Memory": "讨债人",
         "Hollowflower Seeds": "贵腐巢母",
+        "Smoldering Branch": "审判官",
     }
     assert target["option_labels"] == expected_weekly
     assert {o["value"]: o["label"] for o in target["options"]} == expected_weekly
@@ -4881,59 +4882,71 @@ def test_try_enter_combat_throttling_mid_walk_relock_combat_once_recovery_and_no
     assert BaseCombatTask.combat_once is orig_combat_once
 
 
-def test_webrtc_tap_check_interval_extends_to_5s_when_socket_live(monkeypatch):
-    """HeadlessBrowserCaptureMethod._webrtc_frame uses 5.0s tap recheck when webrtc.sock is connected and resets to 0.0 on disconnect."""
+def test_webrtc_tap_skips_periodic_evaluate_while_live_and_resets_on_drop_or_end(monkeypatch):
+    """HeadlessBrowserCaptureMethod._webrtc_frame does NOT call _install_tap_async while socket is live,
+    and immediately resets _next_tap_check = 0.0 on STATUS_ENDED, socket drop, or sustained NO_FRAME."""
     import struct
     import numpy as np
 
     import plugins.headless_cloud.headless_browser as hb
 
     assert hb.TAP_CHECK_INTERVAL == 1.0
-    assert hb.TAP_CHECK_INTERVAL_CONNECTED == 5.0
+    assert hb.WEBRTC_MAX_CONSECUTIVE_NO_FRAME >= 5
 
     cap = object.__new__(hb.HeadlessBrowserCaptureMethod)
     cap.exit_event = None
     cap._size = (1920, 1080)
     cap._tap_offset = (0.0, 0.0)
     cap._next_tap_check = 0.0
+    cap._tap_installed = False
+    cap._webrtc_no_frame_count = 0
     cap._logged_video_cs_sig = "already-logged"
     cap._video_color_space = {"matrix": "bt709"}
     cap.connected = lambda: True  # type: ignore[method-assign]
 
-    # Build a minimal valid BGRA WebRTC message (2x2 frame)
-    pixel_bytes = np.zeros((2, 2, 4), dtype=np.uint8).tobytes()
-    header = struct.pack(
-        "<12I8f",
-        hb.WEBRTC_MAGIC,
-        hb.WEBRTC_STATUS_FRAME,
-        2,
-        2,
-        hb.WEBRTC_FORMAT_BGRA,
-        0,
-        2 * 4,
-        0,
-        0,
-        0,
-        0,
-        hb.CS_MATRIX_RGB,
-        0.0,
-        0.0,
-        1920.0,
-        1080.0,
-        0.0,
-        0.0,
-        1920.0,
-        1080.0,
-    )
-    msg_ok = header + pixel_bytes
+    def _build_msg(status: int, with_pixels: bool = True) -> bytes:
+        pixel_bytes = np.zeros((2, 2, 4), dtype=np.uint8).tobytes() if with_pixels else b""
+        header = struct.pack(
+            "<12I8f",
+            hb.WEBRTC_MAGIC,
+            status,
+            2 if with_pixels else 0,
+            2 if with_pixels else 0,
+            hb.WEBRTC_FORMAT_BGRA,
+            0,
+            2 * 4,
+            0,
+            0,
+            0,
+            0,
+            hb.CS_MATRIX_RGB,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+        )
+        return header + pixel_bytes
+
+    msg_ok = _build_msg(hb.WEBRTC_STATUS_FRAME, True)
+    msg_ended = _build_msg(hb.WEBRTC_STATUS_ENDED, False)
+    msg_no_frame = _build_msg(hb.WEBRTC_STATUS_NO_FRAME, False)
 
     class FakeReceiver:
         def __init__(self) -> None:
             self.sock = object()
             self.next_msg: bytes | None = msg_ok
+            self.drop_on_request = False
             self.disconnected = False
 
         def request(self):
+            if self.drop_on_request:
+                self.drop_on_request = False
+                self.sock = None
+                return None
             return self.next_msg
 
         def disconnect(self):
@@ -4946,6 +4959,8 @@ def test_webrtc_tap_check_interval_extends_to_5s_when_socket_live(monkeypatch):
 
     async def _fake_install(w=None):
         install_calls[0] += 1
+        receiver.sock = object()
+        receiver.disconnected = False
         return "ok", (0.0, 0.0)
 
     def _run_quietly(coro, timeout=12.0):
@@ -4959,31 +4974,354 @@ def test_webrtc_tap_check_interval_extends_to_5s_when_socket_live(monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(hb.time, "monotonic", lambda: now[0])
 
-    # First frame with live sock -> runs _install_tap_async once and sets _next_tap_check = 1005.0
+    # 1. First frame installs tap once
     f1 = cap._webrtc_frame()
     assert f1 is not None
     assert install_calls[0] == 1
-    assert cap._next_tap_check == 1005.0
+    assert cap._tap_installed is True
 
-    # At t=1004.5 (< 5.0s): does NOT re-run _install_tap_async
-    now[0] = 1004.5
-    f2 = cap._webrtc_frame()
-    assert f2 is not None
+    # 2. Well past 5s, 60s, 300s while healthy: NEVER re-runs _install_tap_async!
+    for ts in (1004.5, 1006.0, 1060.0, 1300.0):
+        now[0] = ts
+        assert cap._webrtc_frame() is not None
     assert install_calls[0] == 1
 
-    # At t=1005.1 (>= 5.0s): re-runs _install_tap_async once and extends to 1010.1
-    now[0] = 1005.1
-    f3 = cap._webrtc_frame()
-    assert f3 is not None
-    assert install_calls[0] == 2
-    assert cap._next_tap_check == 1010.1
-
-    # When socket drops and request() returns None -> resets _next_tap_check to 0.0 immediately
-    receiver.sock = None
-    receiver.next_msg = None
-    now[0] = 1006.0
+    # 3. STATUS_ENDED immediately disconnects & resets _next_tap_check = 0.0 and _tap_installed = False
+    receiver.next_msg = msg_ended
+    now[0] = 1301.0
     assert cap._webrtc_frame() is None
+    assert receiver.disconnected is True
+    assert receiver.sock is None
+    assert cap._tap_installed is False
     assert cap._next_tap_check == 0.0
+
+    # Next call immediately re-installs tap
+    receiver.next_msg = msg_ok
+    assert cap._webrtc_frame() is not None
+    assert install_calls[0] == 2
+    assert cap._tap_installed is True
+
+    # 4. Socket drop during request() (request() clears sock=None and returns None) resets immediately
+    receiver.drop_on_request = True
+    now[0] = 1305.0
+    assert cap._webrtc_frame() is None
+    assert receiver.sock is None
+    assert cap._tap_installed is False
+    assert cap._next_tap_check == 0.0
+
+    # Re-install on next frame
+    receiver.next_msg = msg_ok
+    assert cap._webrtc_frame() is not None
+    assert install_calls[0] == 3
+
+    # 5. Sustained STATUS_NO_FRAME (>= WEBRTC_MAX_CONSECUTIVE_NO_FRAME) disconnects & resets tap
+    receiver.next_msg = msg_no_frame
+    for i in range(hb.WEBRTC_MAX_CONSECUTIVE_NO_FRAME):
+        now[0] = 1310.0 + i * 0.1
+        assert cap._webrtc_frame() is None
+    assert receiver.disconnected is True
+    assert cap._tap_installed is False
+    assert cap._next_tap_check == 0.0
+
+
+def test_health_snapshot_guard_handles_none_frame_safely():
+    """BaseNTETask._get_health_snapshot(None) and is_health_changed(None) never crash with TypeError."""
+    import numpy as np
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_get_snap = BaseNTETask._get_health_snapshot
+    orig_is_changed = BaseNTETask.is_health_changed
+
+    try:
+        installed = install_hooks()
+        assert installed["nte_health_snapshot_guard"] is True
+
+        class FakeScene:
+            def __init__(self) -> None:
+                self._snap = None
+
+            def health_snapshot(self, image=None):
+                if image is not None:
+                    self._snap = image
+                return self._snap
+
+        class FakeBox:
+            def copy(self, **_kw):
+                return self
+
+            def scale(self, *_a):
+                return self
+
+            def crop_frame(self, fr):
+                if fr is None:
+                    raise TypeError("'NoneType' object is not subscriptable")
+                return fr[0:10, 0:10]
+
+        class FakeTask(BaseNTETask):
+            def __init__(self, frame) -> None:
+                self._test_frame = frame
+                self._test_scene = FakeScene()
+
+            @property
+            def frame(self):
+                return self._test_frame
+
+            @property
+            def scene(self):
+                return self._test_scene
+
+            def is_in_team(self, frame=None):
+                return FakeBox()
+
+            def _get_health_box(self, frame):
+                return FakeBox()
+
+            def find_one(self, *_a, **_kw):
+                return True
+
+        # Case 1: frame=None AND self.frame is valid -> falls back to self.frame, returns snapshot / False cleanly
+        valid_frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        t_valid = FakeTask(valid_frame)
+        snap = BaseNTETask._get_health_snapshot(t_valid, None)
+        assert snap is not None
+        assert BaseNTETask.is_health_changed(t_valid, None) is False
+
+        # Case 2: frame=None AND self.frame is ALSO None -> returns None cleanly (no TypeError!)
+        t_none = FakeTask(None)
+        assert BaseNTETask._get_health_snapshot(t_none, None) is None
+        assert BaseNTETask.is_health_changed(t_none, None) is None
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask._get_health_snapshot is orig_get_snap
+    assert BaseNTETask.is_health_changed is orig_is_changed
+
+
+def test_skill_timeout_guard_checks_released_before_timeout_and_avoids_abort_in_combat():
+    """BaseChar._check_available_action_result returns RELEASED when skill is on CD even after elapsed > time_out,
+    and _finish_skill_action/_finish_ultimate_action avoid aborting combat_once while enemies remain visible."""
+    from types import SimpleNamespace
+    import pytest
+    from src.char.BaseChar import BaseChar, _AvailableActionResult, _AvailableActionStatus
+
+    orig_check = BaseChar._check_available_action_result
+    orig_finish_skill = BaseChar._finish_skill_action
+    orig_finish_ult = BaseChar._finish_ultimate_action
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_skill_timeout_guard"] is True
+
+        class FakeClock:
+            def __init__(self, t: float) -> None:
+                self.t = t
+
+            def now(self) -> float:
+                return self.t
+
+        class FakeTask:
+            def __init__(self, *, in_team: bool = True, enemy_visible: bool = True) -> None:
+                self._in_team = in_team
+                self._enemy_visible = enemy_visible
+                self.in_animation = False
+                self.combat_checked = 0
+                self.aborted = False
+
+            def is_in_team(self) -> bool:
+                return self._in_team
+
+            def check_combat(self) -> None:
+                self.combat_checked += 1
+
+            def is_boss(self) -> bool:
+                return False
+
+            def has_health_bar(self) -> bool:
+                return self._enemy_visible
+
+            def find_lv(self):
+                return []
+
+            def raise_not_in_combat(self, msg: str) -> None:
+                self.aborted = True
+                raise RuntimeError(f"aborted:{msg}")
+
+        class FakeChar:
+            def __init__(self, task: FakeTask, now_t: float) -> None:
+                self.task = task
+                self.clock = FakeClock(now_t)
+                self.logger = SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None)
+                self.ufn_name = "TestChar"
+                self.alerted = False
+
+            def check_combat(self) -> None:
+                self.task.check_combat()
+
+            def alert_skill_failed(self) -> None:
+                self.alerted = True
+
+        # Case 1: elapsed = 30s > 15s AND > 25s, skill already cast (available() == False) -> RELEASED (not TIMEOUT!)
+        task1 = FakeTask(in_team=True, enemy_visible=True)
+        char1 = FakeChar(task1, now_t=130.0)
+        res1 = _AvailableActionResult(sent=True, action_time=129.0)
+        status1 = BaseChar._check_available_action_result(
+            char1, "skill", res1, start=100.0, time_out=15.0, available=lambda: False
+        )
+        assert status1 is _AvailableActionStatus.RELEASED
+        assert res1.timed_out is False
+
+        # Case 2: elapsed = 20s (> 15s upstream, < 25s headless slack) and skill still available -> CONTINUE
+        task2 = FakeTask(in_team=True, enemy_visible=True)
+        char2 = FakeChar(task2, now_t=120.0)
+        res2 = _AvailableActionResult(sent=True, action_time=101.0)
+        status2 = BaseChar._check_available_action_result(
+            char2, "skill", res2, start=100.0, time_out=15.0, available=lambda: True
+        )
+        assert status2 is _AvailableActionStatus.CONTINUE
+        assert task2.combat_checked == 1
+
+        # Case 3: elapsed = 26s (> 25s) and skill still available -> TIMEOUT,
+        # but _finish_skill_action sees visible enemies -> returns False without aborting combat_once!
+        char2.clock.t = 126.0
+        status3 = BaseChar._check_available_action_result(
+            char2, "skill", res2, start=100.0, time_out=15.0, available=lambda: True
+        )
+        assert status3 is _AvailableActionStatus.TIMEOUT
+        assert res2.timed_out is True
+        assert BaseChar._finish_skill_action(char2, res2) is False
+        assert task2.aborted is False
+        assert char2.alerted is False
+        assert BaseChar._finish_ultimate_action(char2, res2, True) is False
+        assert task2.aborted is False
+
+        # Case 4: timed_out when NO enemies are visible -> delegates to original abort path
+        task4 = FakeTask(in_team=True, enemy_visible=False)
+        char4 = FakeChar(task4, now_t=130.0)
+        res4 = _AvailableActionResult(sent=True, timed_out=True)
+        with pytest.raises(RuntimeError, match="aborted:too long clicking a ultimate"):
+            BaseChar._finish_skill_action(char4, res4)
+        assert task4.aborted is True
+        assert char4.alerted is True
+    finally:
+        uninstall_hooks()
+
+    assert BaseChar._check_available_action_result is orig_check
+    assert BaseChar._finish_skill_action is orig_finish_skill
+    assert BaseChar._finish_ultimate_action is orig_finish_ult
+
+
+def test_anomaly_and_pilgrimage_claim_guard_retries_interact_and_logs_bounded_shot(tmp_path: Path):
+    """AnomalyTask.do_combat_and_claim retries 'f' inside 6s wait_until and saves bounded claim_miss shots on miss."""
+    import numpy as np
+    from ok import Box
+    from src.tasks.onetime.AnomalyPilgrimage import AnomalyPilgrimage
+    from src.tasks.onetime.AnomalyTask import AnomalyTask
+
+    orig_anomaly = AnomalyTask.do_combat_and_claim
+    orig_pilgrimage = AnomalyPilgrimage.claim_target_reward
+
+    class FakeCap:
+        frame_source = "WebRTC video"
+
+        def connected(self) -> bool:
+            return True
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap(), logs_dir=tmp_path)
+        assert installed["nte_anomaly_claim_guard"] is True
+        assert installed["nte_pilgrimage_claim_guard"] is True
+
+        class FakeAnomalyTask:
+            def __init__(self, *, claim_on_f_count: int | None) -> None:
+                self.claim_on_f_count = claim_on_f_count
+                self.f_sent = 0
+                self.clicked: list[Any] = []
+                self.logs: list[str] = []
+                self.wait_timeouts: list[float] = []
+                self.frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+            def log_info(self, msg: str) -> None:
+                self.logs.append(msg)
+
+            def walk_until_combat(self, **_kw) -> bool:
+                return True
+
+            def combat_once(self) -> None:
+                pass
+
+            def rotate_and_find_treasure(self) -> None:
+                pass
+
+            def walk_to_treasure(self) -> bool:
+                return True
+
+            def find_interac(self):
+                # Simulate momentary flicker on first check when walked=True, then present
+                return [] if self.f_sent == 0 else [Box(1176, 590, 40, 40, 0.91, "interactable")]
+
+            def find_treasure(self):
+                return None
+
+            def is_in_team(self) -> bool:
+                return True
+
+            def find_exit(self):
+                return Box(10, 10, 30, 30, 0.9, "exit_1")
+
+            def send_key(self, key: str, after_sleep: float = 0) -> None:
+                if key == "f":
+                    self.f_sent += 1
+
+            def find_all_claim(self):
+                if self.claim_on_f_count is not None and self.f_sent >= self.claim_on_f_count:
+                    return [Box(500, 680, 50, 50, 0.95, "claim_icon"), Box(900, 680, 50, 50, 0.95, "claim_icon")]
+                return []
+
+            def wait_until(self, cond, pre_action=None, time_out=0, **_kw):
+                self.wait_timeouts.append(time_out)
+                for _ in range(3):
+                    if pre_action is not None:
+                        pre_action()
+                    res = cond()
+                    if res:
+                        return res
+                return None
+
+            def retry_on_action(self, action, reset_action=None, attempt=1):
+                for _ in range(attempt):
+                    res = action()
+                    if res:
+                        return res
+                    if reset_action is not None:
+                        reset_action()
+                return None
+
+            def operate_click(self, target, *_a, **_kw) -> None:
+                self.clicked.append(target)
+
+        # Case 1: Claim succeeds on blind 'f' even when find_interac() flickered right after walk_to_treasure()
+        t_ok = FakeAnomalyTask(claim_on_f_count=1)
+        assert AnomalyTask.do_combat_and_claim(t_ok, double=True) is True
+        assert t_ok.f_sent == 1
+        assert t_ok.wait_timeouts == [6.0]
+        assert len(t_ok.clicked) == 1
+        assert t_ok.clicked[0].x == 900 + 50 * 3
+
+        # Case 2: Claim misses -> saves bounded diagnostic screenshots (<= 5)
+        for _ in range(7):
+            t_miss = FakeAnomalyTask(claim_on_f_count=None)
+            assert AnomalyTask.do_combat_and_claim(t_miss, double=False) is False
+        shots = list((tmp_path / "screenshots").glob("claim_miss_*.jpg"))
+        assert len(shots) == 5
+    finally:
+        uninstall_hooks()
+
+    assert AnomalyTask.do_combat_and_claim is orig_anomaly
+    assert AnomalyPilgrimage.claim_target_reward is orig_pilgrimage
 
 
 

@@ -814,3 +814,65 @@ def test_live_headless_chromium_csp_script_processor_fallback_and_dodge_wav(tmp_
         cap.close()
         uninstall_hooks()
 
+
+def test_sound_combat_context_audio_forwarding_gate_and_restore():
+    """Verify SoundCombatContext hook gates browser PCM forwarding to active combat sessions only."""
+    from src.sound_trigger.SoundCombatContext import SoundCombatContext
+
+    orig_update_task = SoundCombatContext.update_task
+    orig_clear_task_if = SoundCombatContext.clear_task_if
+    orig_update_config = SoundCombatContext.update_config
+
+    cap = HeadlessBrowserCaptureMethod.__new__(HeadlessBrowserCaptureMethod)
+    cap._audio_lock = threading.Lock()
+    cap._audio_listeners = [lambda pcm, sr: None]
+    cap._audio_binding_page = None
+    cap._audio_chunks_received = 0
+    cap._audio_forwarding = True
+    cap.audio_capture_enabled = True
+    cap.loop = None
+    cap.page = None
+    toggled: list[bool] = []
+    orig_set_fwd = cap.set_audio_forwarding
+
+    def _spy_set_fwd(enabled: bool, *, sync: bool = False) -> bool:
+        toggled.append(bool(enabled))
+        return orig_set_fwd(enabled, sync=sync)
+
+    cap.set_audio_forwarding = _spy_set_fwd  # type: ignore[method-assign]
+
+    class _DummyTask:
+        pass
+
+    dummy_task = _DummyTask()
+    ctx = SoundCombatContext()
+    try:
+        installed = install_hooks(capture_getter=lambda: cap)
+        assert installed["nte_sound_forwarding_gate"] is True
+
+        # Binding a task enables forwarding
+        ctx.update_config(True, True, 0.13, 0.12)
+        ctx.update_task(dummy_task)
+        assert toggled[-1] is True
+        assert cap._audio_forwarding is True
+        assert cap.dispatch_audio_pcm(_encode_int16_b64(np.zeros(64, dtype=np.float32)), 48000) is True
+
+        # Clearing the task disables forwarding -> dispatch_audio_pcm drops immediately (0 decode work)
+        assert ctx.clear_task_if(dummy_task) is True
+        assert toggled[-1] is False
+        assert cap._audio_forwarding is False
+        assert cap.dispatch_audio_pcm(_encode_int16_b64(np.zeros(64, dtype=np.float32)), 48000) is False
+
+        # Re-binding with sound trigger disabled keeps forwarding False
+        ctx.update_config(False, True, 0.13, 0.12)
+        ctx.update_task(dummy_task)
+        assert toggled[-1] is False
+        ctx.clear_task_if(dummy_task)
+    finally:
+        uninstall_hooks()
+
+    assert SoundCombatContext.update_task is orig_update_task
+    assert SoundCombatContext.clear_task_if is orig_clear_task_if
+    assert SoundCombatContext.update_config is orig_update_config
+
+

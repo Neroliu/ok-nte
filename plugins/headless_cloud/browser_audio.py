@@ -73,12 +73,13 @@ AUDIO_TAP_INIT_JS = r"""() => {
   }
 
   const TARGET_SR = 48000;
-  const WORKLET_BATCH = 1280; // ~26.67ms @ 48kHz (matches SoundListener 25ms cadence)
-  const SCRIPT_PROC_SIZE = 1024; // ~21.33ms @ 48kHz
+  const WORKLET_BATCH = 1920; // ~40ms @ 48kHz (reduces Playwright CDP binding load while preserving dodge/counter latency)
+  const SCRIPT_PROC_SIZE = 2048; // ~42.7ms @ 48kHz
   const MAX_IN_FLIGHT = 4;
 
   const state = {
     stopped: false,
+    forwarding: window.__oknteAudioForwarding !== false,
     ctx: null,
     mixGain: null,
     zeroGain: null,
@@ -107,7 +108,7 @@ AUDIO_TAP_INIT_JS = r"""() => {
   }
 
   function sendInt16Buffer(buf, sampleRate) {
-    if (state.stopped) return;
+    if (state.stopped || !state.forwarding) return;
     const binding = window.__oknte_audio_pcm;
     if (typeof binding !== 'function') return;
     if (state.inFlight >= MAX_IN_FLIGHT) {
@@ -477,11 +478,19 @@ AUDIO_TAP_INIT_JS = r"""() => {
 
   const api = {
     get stopped() { return state.stopped; },
+    get forwarding() { return state.forwarding; },
+    setForwarding(enabled) {
+      const flag = Boolean(enabled);
+      window.__oknteAudioForwarding = flag;
+      state.forwarding = flag;
+      return state.forwarding;
+    },
     scan,
     stop,
     status() {
       return {
         stopped: state.stopped,
+        forwarding: state.forwarding,
         mode: state.mode,
         sampleRate: state.ctx ? state.ctx.sampleRate : TARGET_SR,
         contextState: state.ctx ? state.ctx.state : 'idle',
@@ -495,6 +504,17 @@ AUDIO_TAP_INIT_JS = r"""() => {
   window.__oknteAudioTap = api;
   window.__oknteAudioTapStop = stop;
   return api.status();
+}"""
+
+AUDIO_TAP_SET_FORWARDING_JS = """(enabled) => {
+  const flag = Boolean(enabled);
+  window.__oknteAudioForwarding = flag;
+  try {
+    if (window.__oknteAudioTap && typeof window.__oknteAudioTap.setForwarding === 'function') {
+      return window.__oknteAudioTap.setForwarding(flag);
+    }
+  } catch (e) {}
+  return flag;
 }"""
 
 AUDIO_TAP_STOP_JS = """() => {

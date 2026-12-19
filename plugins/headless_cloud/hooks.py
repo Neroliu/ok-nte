@@ -29,6 +29,7 @@ COMBAT_STALL_DIAG_THRESHOLD_SEC = 10.0
 COMBAT_STALL_DIAG_COOLDOWN_SEC = 30.0
 COMBAT_STALL_GAP_RESET_SEC = 3.0
 MAX_COMBAT_STALL_SCREENSHOTS = 5
+MAX_CLAIM_MISS_SCREENSHOTS = 5
 
 OPENVINO_HEADLESS_SYNC_TIMEOUT_SEC = 6.0
 OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS = 5
@@ -44,6 +45,9 @@ HEADLESS_COMBAT_ONCE_RECOVERY_INTERVAL_SEC = 4.0
 HEADLESS_COMBAT_ONCE_UNWEDGE_HOLD_SEC = 0.3
 HEADLESS_COMBAT_UNCERTAIN_MIN_SEC = 2.5
 HEADLESS_COMBAT_UNCERTAIN_LATENCY_MULT = 1.8
+HEADLESS_SKILL_TIME_OUT_SEC = 25.0
+HEADLESS_CLAIM_WAIT_TIMEOUT_SEC = 6.0
+HEADLESS_CLAIM_INTERACT_INTERVAL_SEC = 1.2
 
 
 def _has_cloud_red_health_bar(task: Any) -> bool:
@@ -89,14 +93,21 @@ def _has_cloud_red_health_bar(task: Any) -> bool:
         return False
 
 
-def _save_combat_stall_screenshot(task: Any, cap: Any, logs_dir: str | Path | None) -> str:
-    """Save a bounded-count JPEG snapshot when combat entry stalls."""
+def _save_bounded_diagnostic_screenshot(
+    task: Any,
+    cap: Any,
+    logs_dir: str | Path | None,
+    *,
+    prefix: str,
+    max_files: int,
+) -> str:
+    """Save a bounded-count JPEG diagnostic snapshot under logs/screenshots."""
     try:
         base_dir = Path(logs_dir).resolve() if logs_dir else Path("logs").resolve()
         shot_dir = base_dir / "screenshots"
         shot_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = shot_dir / f"combat_stall_{ts}.jpg"
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_path = shot_dir / f"{prefix}_{ts}.jpg"
         saved = False
 
         frame = getattr(task, "frame", None)
@@ -119,19 +130,107 @@ def _save_combat_stall_screenshot(task: Any, cap: Any, logs_dir: str | Path | No
             return ""
 
         existing = sorted(
-            shot_dir.glob("combat_stall_*.jpg"),
+            shot_dir.glob(f"{prefix}_*.jpg"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        for stale in existing[MAX_COMBAT_STALL_SCREENSHOTS:]:
+        for stale in existing[max(1, int(max_files)):]:
             try:
                 stale.unlink()
             except Exception:
                 pass
         return str(out_path)
     except Exception as exc:
-        logger.debug("Failed saving combat stall screenshot: %s", exc)
+        logger.debug("Failed saving %s diagnostic screenshot: %s", prefix, exc)
         return ""
+
+
+def _save_combat_stall_screenshot(task: Any, cap: Any, logs_dir: str | Path | None) -> str:
+    """Save a bounded-count JPEG snapshot when combat entry stalls."""
+    return _save_bounded_diagnostic_screenshot(
+        task,
+        cap,
+        logs_dir,
+        prefix="combat_stall",
+        max_files=MAX_COMBAT_STALL_SCREENSHOTS,
+    )
+
+
+def _save_claim_miss_screenshot(task: Any, cap: Any, logs_dir: str | Path | None) -> str:
+    """Save a bounded-count JPEG snapshot when post-combat reward claiming misses."""
+    return _save_bounded_diagnostic_screenshot(
+        task,
+        cap,
+        logs_dir,
+        prefix="claim_miss",
+        max_files=MAX_CLAIM_MISS_SCREENSHOTS,
+    )
+
+
+def _has_visible_combat_enemy(task: Any) -> bool:
+    """Return True when enemy combat UI is clearly visible on the current frame."""
+    try:
+        if not task.is_in_team():
+            return False
+    except Exception:
+        return False
+    for check in (
+        lambda: bool(task.is_boss()),
+        lambda: bool(task.has_health_bar()),
+        lambda: bool(_has_cloud_red_health_bar(task)),
+        lambda: bool(task.find_lv()),
+    ):
+        try:
+            if check():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _emit_claim_miss_diagnostic(
+    task: Any,
+    cap: Any,
+    *,
+    reason: str,
+    logs_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Emit one structured diagnostic line + bounded screenshot when reward claim fails."""
+    def _safe(fn: Callable[[], Any], default: Any = None) -> Any:
+        try:
+            return fn()
+        except Exception as exc:
+            return f"err:{type(exc).__name__}"
+
+    in_team = _safe(lambda: bool(task.is_in_team()), False)
+    has_exit = _safe(lambda: bool(task.find_exit()), False) if callable(getattr(task, "find_exit", None)) else None
+    has_interac = _safe(lambda: bool(task.find_interac()), False) if callable(getattr(task, "find_interac", None)) else None
+    has_treasure = _safe(lambda: bool(task.find_treasure()), False) if callable(getattr(task, "find_treasure", None)) else None
+    frame_source = getattr(cap, "frame_source", "unknown") if cap is not None else "none"
+    shot_path = _save_claim_miss_screenshot(task, cap, logs_dir)
+    diag = {
+        "reason": reason,
+        "task": type(task).__name__,
+        "is_in_team": in_team,
+        "find_exit": has_exit,
+        "find_interac": has_interac,
+        "find_treasure": has_treasure,
+        "frame_source": frame_source,
+        "screenshot": shot_path,
+    }
+    logger.info(
+        "Reward claim miss diagnostic (%s) task=%s in_team=%s find_exit=%s "
+        "find_interac=%s find_treasure=%s frame_source=%s shot=%s",
+        diag["reason"],
+        diag["task"],
+        diag["is_in_team"],
+        diag["find_exit"],
+        diag["find_interac"],
+        diag["find_treasure"],
+        diag["frame_source"],
+        diag["screenshot"] or "none",
+    )
+    return diag
 
 
 def _probe_dom_focus_state(cap: Any) -> dict[str, Any]:
@@ -679,6 +778,12 @@ def install_hooks(
                 if self_rs._stop_event.is_set():
                     return
                 if context.enter() and not self_rs._stop_event.is_set():
+                    cap_now = _get_active_capture()
+                    if cap_now is not None and callable(getattr(cap_now, "set_audio_forwarding", None)):
+                        has_bound_task = getattr(getattr(context, "_trigger", None), "task", None) is not None
+                        cap_now.set_audio_forwarding(
+                            bool(has_bound_task and getattr(context, "_enable_sound_trigger", True))
+                        )
                     logger.info("SoundCombatContext initialized globally (headless browser WebRTC audio)")
                     self_rs._stop_event.wait()
             except CancelledError:
@@ -701,6 +806,47 @@ def install_hooks(
         logger.debug("Skipping RuntimeServices hook: %s", e)
         installed["nte_runtime_services_init"] = False
         installed["nte_sound_context"] = False
+
+    # 4c. Gate browser audio PCM CDP forwarding to active combat sessions only (0Hz when idle).
+    try:
+        from src.sound_trigger.SoundCombatContext import SoundCombatContext
+
+        orig_scc_update_task = _ORIGINALS.get((SoundCombatContext, "update_task"), SoundCombatContext.update_task)
+        orig_scc_clear_task_if = _ORIGINALS.get((SoundCombatContext, "clear_task_if"), SoundCombatContext.clear_task_if)
+        orig_scc_update_config = _ORIGINALS.get((SoundCombatContext, "update_config"), SoundCombatContext.update_config)
+
+        def _sync_audio_forwarding_for_ctx(ctx: Any) -> None:
+            cap_now = _get_active_capture()
+            if cap_now is None or not callable(getattr(cap_now, "set_audio_forwarding", None)):
+                return
+            trig = getattr(ctx, "_trigger", None)
+            bound_task = getattr(trig, "task", None) if trig is not None else getattr(ctx, "_pending_task", None)
+            enabled = bool(bound_task is not None and getattr(ctx, "_enable_sound_trigger", True))
+            cap_now.set_audio_forwarding(enabled)
+
+        def _headless_scc_update_task(self_ctx: Any, *args: Any, **kwargs: Any) -> Any:
+            ret = orig_scc_update_task(self_ctx, *args, **kwargs)
+            _sync_audio_forwarding_for_ctx(self_ctx)
+            return ret
+
+        def _headless_scc_clear_task_if(self_ctx: Any, task: Any) -> Any:
+            cleared = orig_scc_clear_task_if(self_ctx, task)
+            if cleared:
+                _sync_audio_forwarding_for_ctx(self_ctx)
+            return cleared
+
+        def _headless_scc_update_config(self_ctx: Any, *args: Any, **kwargs: Any) -> Any:
+            ret = orig_scc_update_config(self_ctx, *args, **kwargs)
+            _sync_audio_forwarding_for_ctx(self_ctx)
+            return ret
+
+        _patch(SoundCombatContext, "update_task", _headless_scc_update_task)
+        _patch(SoundCombatContext, "clear_task_if", _headless_scc_clear_task_if)
+        _patch(SoundCombatContext, "update_config", _headless_scc_update_config)
+        installed["nte_sound_forwarding_gate"] = True
+    except Exception as e:
+        logger.debug("Skipping SoundCombatContext audio forwarding gate hook: %s", e)
+        installed["nte_sound_forwarding_gate"] = False
 
     try:
         from src.game_window import GameWindow, GameWindowMonitor
@@ -1457,6 +1603,289 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping CombatCheck/BaseCombatTask headless cloud hook: %s", e)
         installed["nte_combat_cloud_guard"] = False
+
+    # 9. Guard BaseNTETask._get_health_snapshot / is_health_changed against None frames from next_frame() timeouts
+    try:
+        from src.tasks.BaseNTETask import BaseNTETask
+
+        orig_get_health_snapshot = _ORIGINALS.get(
+            (BaseNTETask, "_get_health_snapshot"), BaseNTETask._get_health_snapshot
+        )
+        orig_is_health_changed = _ORIGINALS.get(
+            (BaseNTETask, "is_health_changed"), BaseNTETask.is_health_changed
+        )
+
+        def _headless_get_health_snapshot(self_task: Any, frame: Any) -> Any:
+            if frame is None:
+                frame = getattr(self_task, "frame", None)
+            if frame is None:
+                return None
+            return orig_get_health_snapshot(self_task, frame)
+
+        def _headless_is_health_changed(self_task: Any, frame: Any) -> Any:
+            if frame is None:
+                frame = getattr(self_task, "frame", None)
+            if frame is None:
+                return None
+            return orig_is_health_changed(self_task, frame)
+
+        _patch(BaseNTETask, "_get_health_snapshot", _headless_get_health_snapshot)
+        _patch(BaseNTETask, "is_health_changed", _headless_is_health_changed)
+        installed["nte_health_snapshot_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseNTETask health snapshot guard hook: %s", e)
+        installed["nte_health_snapshot_guard"] = False
+
+    # 10. Prevent premature BaseChar.click_skill/click_ultimate combat aborts under cloud latency:
+    #     check not in_team / not available() BEFORE declaring TIMEOUT, give skill timeout slack,
+    #     and do not abort combat_once while enemies remain visibly present.
+    try:
+        from src.char.BaseChar import BaseChar, _AvailableActionStatus
+
+        orig_check_avail_result = _ORIGINALS.get(
+            (BaseChar, "_check_available_action_result"),
+            BaseChar._check_available_action_result,
+        )
+        orig_finish_skill_action = _ORIGINALS.get(
+            (BaseChar, "_finish_skill_action"),
+            BaseChar._finish_skill_action,
+        )
+        orig_finish_ult_action = _ORIGINALS.get(
+            (BaseChar, "_finish_ultimate_action"),
+            BaseChar._finish_ultimate_action,
+        )
+
+        def _headless_check_available_action_result(
+            self_char: Any,
+            action_type: Any,
+            result: Any,
+            start: Any,
+            time_out: Any,
+            available: Any,
+        ) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_check_avail_result(
+                    self_char, action_type, result, start, time_out, available
+                )
+
+            now = self_char.clock.now()
+            elapsed = now - start
+            effective_timeout = max(float(time_out or 0.0), HEADLESS_SKILL_TIME_OUT_SEC)
+
+            # Check release / animation transitions BEFORE timeout so a skill that already cast
+            # (e.g. CD 15.1 / 15.8 on screen) is never misclassified as TIMEOUT after a stall.
+            if not self_char.task.is_in_team():
+                if not result.sent:
+                    return _AvailableActionStatus.UNAVAILABLE
+                self_char.logger.debug(f"{action_type} in_animation, sent={result.sent}")
+                self_char.task.in_animation = True
+                result.animation_start = result.action_time or now
+                return _AvailableActionStatus.ANIMATION
+            if not available():
+                if not result.sent:
+                    return _AvailableActionStatus.UNAVAILABLE
+                self_char.logger.debug(f"{action_type} not available, sent={result.sent}")
+                return _AvailableActionStatus.RELEASED
+            if elapsed > effective_timeout:
+                result.timed_out = True
+                return _AvailableActionStatus.TIMEOUT
+
+            self_char.check_combat()
+            return _AvailableActionStatus.CONTINUE
+
+        def _headless_finish_skill_action(self_char: Any, result: Any, post_sleep: float = 0) -> bool:
+            cap = _get_active_capture()
+            if (
+                cap is not None
+                and cap.connected()
+                and getattr(result, "timed_out", False)
+                and _has_visible_combat_enemy(self_char.task)
+            ):
+                logger.warning(
+                    "Headless click_skill timed out while enemies remain visible (char=%s); "
+                    "continuing combat instead of aborting combat_once",
+                    getattr(self_char, "ufn_name", repr(self_char)),
+                )
+                return False
+            return orig_finish_skill_action(self_char, result, post_sleep=post_sleep)
+
+        def _headless_finish_ultimate_action(self_char: Any, result: Any, send_click: bool) -> bool:
+            cap = _get_active_capture()
+            if (
+                cap is not None
+                and cap.connected()
+                and getattr(result, "timed_out", False)
+                and _has_visible_combat_enemy(self_char.task)
+            ):
+                logger.warning(
+                    "Headless click_ultimate timed out while enemies remain visible (char=%s); "
+                    "continuing combat instead of aborting combat_once",
+                    getattr(self_char, "ufn_name", repr(self_char)),
+                )
+                return False
+            return orig_finish_ult_action(self_char, result, send_click)
+
+        _patch(BaseChar, "_check_available_action_result", _headless_check_available_action_result)
+        _patch(BaseChar, "_finish_skill_action", _headless_finish_skill_action)
+        _patch(BaseChar, "_finish_ultimate_action", _headless_finish_ultimate_action)
+        installed["nte_skill_timeout_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseChar skill timeout guard hook: %s", e)
+        installed["nte_skill_timeout_guard"] = False
+
+    # 11. Harden post-combat reward claiming in AnomalyTask & AnomalyPilgrimage:
+    #     retry send_interac/f inside wait_until (6s) instead of single-shot f + 2s wait,
+    #     and emit a bounded diagnostic screenshot on claim miss.
+    try:
+        from src.tasks.onetime.AnomalyTask import AnomalyTask
+
+        orig_anomaly_do_combat_and_claim = _ORIGINALS.get(
+            (AnomalyTask, "do_combat_and_claim"), AnomalyTask.do_combat_and_claim
+        )
+
+        def _headless_anomaly_do_combat_and_claim(self_task: Any, double: bool) -> bool:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_anomaly_do_combat_and_claim(self_task, double)
+
+            self_task.log_info("开始执行战斗流程")
+            self_task.walk_until_combat(run=True, delay=1)
+            self_task.combat_once()
+
+            self_task.log_info("战斗结束，正在前往领取奖励")
+
+            def action() -> Any:
+                walked = bool(self_task.walk_to_treasure())
+                existing = self_task.find_all_claim()
+                if existing:
+                    return existing
+                last_interact_at = [0.0]
+                tried_blind_f = [False]
+
+                def _try_interact() -> None:
+                    now_t = time.monotonic()
+                    if last_interact_at[0] > 0.0 and (now_t - last_interact_at[0]) < HEADLESS_CLAIM_INTERACT_INTERVAL_SEC:
+                        return
+                    if self_task.find_all_claim():
+                        return
+                    if self_task.find_interac():
+                        last_interact_at[0] = now_t
+                        self_task.send_key("f", after_sleep=0.8)
+                    elif walked and not tried_blind_f[0]:
+                        # Right after walk_to_treasure() hit Labels.interactable, key-up inertia
+                        # can flicker find_interac() for one frame; still send one 'f' attempt.
+                        tried_blind_f[0] = True
+                        last_interact_at[0] = now_t
+                        self_task.send_key("f", after_sleep=0.8)
+
+                return self_task.wait_until(
+                    self_task.find_all_claim,
+                    pre_action=_try_interact,
+                    time_out=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
+                )
+
+            def reset() -> None:
+                if not self_task.find_all_claim():
+                    self_task.operate_click(0.839, 0.347, after_sleep=2)
+
+            self_task.rotate_and_find_treasure()
+            claims = self_task.retry_on_action(action, reset_action=reset)
+            if not claims:
+                _emit_claim_miss_diagnostic(
+                    self_task,
+                    cap,
+                    reason="anomaly_claim_miss",
+                    logs_dir=logs_dir,
+                )
+                return False
+
+            if double:
+                box = max(claims, key=lambda x: x.x)
+            else:
+                box = min(claims, key=lambda x: x.x)
+            btn = box.copy(x_offset=box.width * 3)
+            self_task.operate_click(btn)
+            return True
+
+        _patch(AnomalyTask, "do_combat_and_claim", _headless_anomaly_do_combat_and_claim)
+        installed["nte_anomaly_claim_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping AnomalyTask reward claim guard hook: %s", e)
+        installed["nte_anomaly_claim_guard"] = False
+
+    try:
+        from src.tasks.onetime.AnomalyPilgrimage import AnomalyPilgrimage
+
+        orig_pilgrimage_claim = _ORIGINALS.get(
+            (AnomalyPilgrimage, "claim_target_reward"), AnomalyPilgrimage.claim_target_reward
+        )
+
+        def _headless_pilgrimage_claim_target_reward(self_task: Any) -> bool:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_pilgrimage_claim(self_task)
+
+            claim_box = self_task.box_of_screen(*self_task.REWARD_CLAIM_BOX, hcenter=True)
+            exit_box = self_task.box_of_screen(*self_task.REWARD_EXIT_BOX, hcenter=True)
+            retry_box = self_task.box_of_screen(*self_task.REWARD_RETRY_BOX, hcenter=True)
+
+            def reward_confirmed() -> Any:
+                return self_task.find_confirm(box=exit_box) and self_task.find_confirm(box=retry_box)
+
+            if reward_confirmed():
+                return True
+            if not self_task.find_confirm(box=claim_box):
+                self_task.rotate_and_find(
+                    find=self_task.find_boss_claim,
+                    interrupt=self_task.find_interac,
+                    count=8,
+                    recenter_delay=0.05,
+                )
+                walked = bool(
+                    self_task.walk_to_box(
+                        find_function=self_task.find_boss_claim,
+                        end_condition=self_task.find_interac,
+                        x_threshold=0.1,
+                    )
+                )
+                last_interact_at = [0.0]
+                tried_blind_f = [False]
+
+                def _try_interact() -> None:
+                    now_t = time.monotonic()
+                    if last_interact_at[0] > 0.0 and (now_t - last_interact_at[0]) < HEADLESS_CLAIM_INTERACT_INTERVAL_SEC:
+                        return
+                    if self_task.find_confirm(box=claim_box):
+                        return
+                    if self_task.find_interac():
+                        last_interact_at[0] = now_t
+                        self_task.send_key("f", after_sleep=0.8)
+                    elif walked and not tried_blind_f[0]:
+                        tried_blind_f[0] = True
+                        last_interact_at[0] = now_t
+                        self_task.send_key("f", after_sleep=0.8)
+
+                if not self_task.wait_until(
+                    lambda: self_task.find_confirm(box=claim_box),
+                    pre_action=_try_interact,
+                    time_out=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
+                ):
+                    _emit_claim_miss_diagnostic(
+                        self_task,
+                        cap,
+                        reason="pilgrimage_claim_miss",
+                        logs_dir=logs_dir,
+                    )
+                    return False
+            self_task.wait_click_confirm(range=self_task.REWARD_CLAIM_BOX, raise_if_not_found=False)
+            return bool(self_task.wait_until(reward_confirmed, time_out=20, settle_time=0.5))
+
+        _patch(AnomalyPilgrimage, "claim_target_reward", _headless_pilgrimage_claim_target_reward)
+        installed["nte_pilgrimage_claim_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping AnomalyPilgrimage reward claim guard hook: %s", e)
+        installed["nte_pilgrimage_claim_guard"] = False
 
     _ACTIVE = True
     return installed
