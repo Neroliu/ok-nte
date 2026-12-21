@@ -6232,6 +6232,400 @@ def test_standalone_index_html_wanmei_only_and_js_syntax():
         assert proc.returncode == 0, f"index.html JS syntax error: {proc.stderr}"
 
 
+def test_cinema_open_date_invite_escalates_and_restores():
+    """Hook #13: CinemaDateTask._open_date_invite escalates operate_click -> send_key('f') -> lalt+click and restores cleanly."""
+    from src.Labels import Labels
+    from src.tasks.daily.CinemaDateTask import CinemaDateTask
+
+    orig_method = CinemaDateTask._open_date_invite
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def now(self) -> float:
+            return self.t
+
+    class FakeCinemaTask:
+        def __init__(self, open_on_action: int) -> None:
+            self.clock = FakeClock()
+            self._in_team = True
+            self._panel_open = False
+            self._open_on_action = open_on_action
+            self._dialog_actions = 0
+            self.events: list[tuple[Any, ...]] = []
+            self.selectable_checked = False
+
+        def box_of_screen(self, x1, y1, x2, y2, **kw):
+            return (x1, y1, x2, y2)
+
+        def is_in_team(self) -> bool:
+            return self._in_team
+
+        def find_one(self, label, **_kw):
+            if label == Labels.close_button:
+                return object() if self._panel_open else None
+            return None
+
+        def send_interac(self, handle_claim=False):
+            self.events.append(("send_interac", handle_claim))
+            self._in_team = False
+
+        def operate(self, fn, block=True, **_kw):
+            return fn()
+
+        def operate_click(self, x, y=-1, **_kw):
+            self.events.append(("operate_click", x, y))
+            self._dialog_actions += 1
+            if self._dialog_actions >= self._open_on_action:
+                self._panel_open = True
+
+        def send_key(self, key, **kw):
+            self.events.append(("send_key", key))
+            self._dialog_actions += 1
+            if self._dialog_actions >= self._open_on_action:
+                self._panel_open = True
+
+        def send_key_down(self, key):
+            self.events.append(("key_down", key))
+
+        def send_key_up(self, key):
+            self.events.append(("key_up", key))
+
+        def click(self, x, y=-1, move=True, **_kw):
+            self.events.append(("click", x, y, move))
+            self._dialog_actions += 1
+            if self._dialog_actions >= self._open_on_action:
+                self._panel_open = True
+
+        def sleep(self, sec: float):
+            self.clock.t += sec
+
+        def _find_selectable_target(self):
+            self.selectable_checked = True
+            return [object()]
+
+        def wait_until(self, cond, pre_action=None, time_out=20, raise_if_not_found=True, **_kw):
+            for _ in range(20):
+                if cond():
+                    return True
+                if callable(pre_action):
+                    pre_action()
+                if cond():
+                    return True
+                self.clock.t += 1.0
+            if raise_if_not_found:
+                from ok import WaitFailedException
+
+                raise WaitFailedException()
+            return False
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_cinema_dialog_guard"] is True
+
+        # Escalates through: send_interac -> 2x operate_click -> send_key('f') -> lalt+click
+        t_lalt = FakeCinemaTask(open_on_action=4)
+        CinemaDateTask._open_date_invite(t_lalt)
+        assert t_lalt.selectable_checked is True
+        assert t_lalt.events == [
+            ("send_interac", False),
+            ("operate_click", 0.715, 0.543),
+            ("operate_click", 0.715, 0.543),
+            ("send_key", "f"),
+            ("key_down", "lalt"),
+            ("click", 0.715, 0.543, True),
+            ("key_up", "lalt"),
+        ]
+
+        # Stops immediately if send_key('f') (attempt 3) opens the invite panel
+        t_f = FakeCinemaTask(open_on_action=3)
+        CinemaDateTask._open_date_invite(t_f)
+        assert t_f.selectable_checked is True
+        assert t_f.events == [
+            ("send_interac", False),
+            ("operate_click", 0.715, 0.543),
+            ("operate_click", 0.715, 0.543),
+            ("send_key", "f"),
+        ]
+    finally:
+        uninstall_hooks()
+
+    assert CinemaDateTask._open_date_invite is orig_method
+
+
+def test_cinema_open_date_invite_exits_dialog_on_timeout():
+    """Hook #13 exits NPC dialog via '离开' on WaitFailedException, but skips cleanup on TaskDisabledException."""
+    import pytest
+    from ok import TaskDisabledException, WaitFailedException
+    from src.Labels import Labels
+    from src.tasks.daily.CinemaDateTask import CinemaDateTask
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeBox:
+        def __init__(self, name: str, y: int) -> None:
+            self.name = name
+            self.y = y
+
+    class TimeoutCinemaTask:
+        def __init__(self, exc_cls) -> None:
+            self._exc_cls = exc_cls
+            self._in_team = False
+            self._in_dialog = True
+            self.events: list[tuple[Any, ...]] = []
+
+        def box_of_screen(self, x1, y1, x2, y2, **kw):
+            return (x1, y1, x2, y2)
+
+        def is_in_team(self) -> bool:
+            return self._in_team
+
+        def find_one(self, label, **_kw):
+            if label == Labels.close_button:
+                return None
+            if label in (Labels.dialog_history, Labels.auto_play):
+                return object() if self._in_dialog else None
+            return None
+
+        def ocr(self, box=None, match=None, **_kw):
+            if match is not None and match.search("离开"):
+                return [FakeBox("离开", 811)]
+            return []
+
+        def operate(self, fn, block=True, **_kw):
+            return fn()
+
+        def send_key_down(self, key):
+            self.events.append(("key_down", key))
+
+        def send_key_up(self, key):
+            self.events.append(("key_up", key))
+
+        def click(self, target, move=True, **_kw):
+            self.events.append(("click", getattr(target, "name", target), move))
+            self._in_dialog = False
+            self._in_team = True
+
+        def sleep(self, _sec: float):
+            pass
+
+        def next_frame(self):
+            pass
+
+        def wait_until(self, _cond, **_kw):
+            raise self._exc_cls()
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_cinema_dialog_guard"] is True
+
+        t_timeout = TimeoutCinemaTask(WaitFailedException)
+        with pytest.raises(WaitFailedException):
+            CinemaDateTask._open_date_invite(t_timeout)
+        assert t_timeout.events == [
+            ("key_down", "lalt"),
+            ("click", "离开", True),
+            ("key_up", "lalt"),
+        ]
+
+        t_disabled = TimeoutCinemaTask(TaskDisabledException)
+        with pytest.raises(TaskDisabledException):
+            CinemaDateTask._open_date_invite(t_disabled)
+        assert t_disabled.events == []
+    finally:
+        uninstall_hooks()
+
+
+def test_is_main_npc_dialog_escape_gates_modes_and_restore():
+    """Hook #14: BaseNTETask.is_main(esc=True) escapes stuck NPC dialogs via '离开' / bottom option / space,
+    stays passive when esc=False or not in dialog, resets on recovery, and restores cleanly."""
+    from plugins.headless_cloud import hooks as hooks_mod
+    from src.Labels import Labels
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_method = BaseNTETask.is_main
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def now(self) -> float:
+            return self.t
+
+    class FakeBox:
+        def __init__(self, name: str, y: int) -> None:
+            self.name = name
+            self.y = y
+
+    class FakeDialogIcon:
+        def to_box(self):
+            return (0.84, 0.04, 0.97, 0.08)
+
+    class FakeTask:
+        def __init__(self) -> None:
+            self.clock = FakeClock()
+            self.pos = type("Pos", (), {"screen": type("Scr", (), {"dialog_icon": FakeDialogIcon()})()})()
+            self.scene = type("Scene", (), {"set_logged_in": lambda _s: None})()
+            self.in_team_flag = False
+            self.in_dialog_flag = True
+            self.ocr_leave_boxes: list[FakeBox] = [FakeBox("离开", 811)]
+            self.option_icon_boxes: list[FakeBox] = []
+            self.dialog_click_visible = False
+            self.events: list[tuple[Any, ...]] = []
+
+        def in_team_and_world(self):
+            return self.in_team_flag
+
+        def is_in_team(self):
+            return self.in_team_flag
+
+        def find_exit(self):
+            return False
+
+        def handle_monthly_card(self, log=False):
+            return False
+
+        def check_login(self):
+            return False
+
+        def box_of_screen(self, x1, y1, x2, y2, **kw):
+            return (x1, y1, x2, y2)
+
+        def find_one(self, label, **_kw):
+            if label == Labels.dialog_history:
+                return object() if self.in_dialog_flag else None
+            if label == Labels.auto_play:
+                return None
+            if label == Labels.dialog_click:
+                return object() if self.dialog_click_visible else None
+            return None
+
+        def find_feature(self, label, **_kw):
+            if label == Labels.dialog_history:
+                return list(self.option_icon_boxes)
+            return []
+
+        def ocr(self, box=None, match=None, **_kw):
+            return list(self.ocr_leave_boxes)
+
+        def operate(self, fn, block=True, **_kw):
+            return fn()
+
+        def send_key(self, key, **kw):
+            self.events.append(("send_key", key))
+
+        def send_key_down(self, key):
+            self.events.append(("key_down", key))
+
+        def send_key_up(self, key):
+            self.events.append(("key_up", key))
+
+        def click(self, target, move=True, **_kw):
+            self.events.append(("click", getattr(target, "name", target), move))
+
+        def operate_click(self, target, **_kw):
+            self.events.append(("operate_click", getattr(target, "name", target)))
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_main_dialog_escape"] is True
+
+        # 1. esc=False stays completely passive even after >= 4s in dialog
+        t_no_esc = FakeTask()
+        BaseNTETask.is_main(t_no_esc, esc=False, in_world=False)
+        t_no_esc.clock.t = 5.0
+        BaseNTETask.is_main(t_no_esc, esc=False, in_world=False)
+        assert t_no_esc.events == []
+
+        # 2. Not in dialog stays passive (only orig_is_main's esc)
+        t_no_dlg = FakeTask()
+        t_no_dlg.in_dialog_flag = False
+        BaseNTETask.is_main(t_no_dlg, esc=True, in_world=False)
+        t_no_dlg.clock.t = 5.0
+        BaseNTETask.is_main(t_no_dlg, esc=True, in_world=False)
+        assert all(ev == ("send_key", "esc") for ev in t_no_dlg.events)
+
+        # 3. Stuck in dialog >= 4s: step 1 uses lalt+click on '离开', throttled < 2.5s,
+        #    step 2 alternates to plain operate_click on '离开', and recovery resets state.
+        t_ocr = FakeTask()
+        BaseNTETask.is_main(t_ocr, esc=True, in_world=False)  # t=0.0 -> sets stuck_since=0.0
+        t_ocr.clock.t = 3.5
+        BaseNTETask.is_main(t_ocr, esc=True, in_world=False)  # < 4.0s -> no escape yet
+        assert [ev for ev in t_ocr.events if ev != ("send_key", "esc")] == []
+
+        t_ocr.clock.t = hooks_mod.HEADLESS_DIALOG_ESCAPE_DELAY_SEC
+        BaseNTETask.is_main(t_ocr, esc=True, in_world=False)  # t=4.0s -> step 1: lalt+click
+        assert [ev for ev in t_ocr.events if ev != ("send_key", "esc")] == [
+            ("key_down", "lalt"),
+            ("click", "离开", True),
+            ("key_up", "lalt"),
+        ]
+
+        t_ocr.clock.t = 5.0  # < 2.5s cooldown -> throttled
+        BaseNTETask.is_main(t_ocr, esc=True, in_world=False)
+        assert [ev for ev in t_ocr.events if ev != ("send_key", "esc")] == [
+            ("key_down", "lalt"),
+            ("click", "离开", True),
+            ("key_up", "lalt"),
+        ]
+
+        t_ocr.clock.t = 6.6  # >= 2.5s cooldown -> step 2: plain operate_click
+        BaseNTETask.is_main(t_ocr, esc=True, in_world=False)
+        assert [ev for ev in t_ocr.events if ev != ("send_key", "esc")] == [
+            ("key_down", "lalt"),
+            ("click", "离开", True),
+            ("key_up", "lalt"),
+            ("operate_click", "离开"),
+        ]
+
+        # Recovery resets state cleanly
+        t_ocr.in_team_flag = True
+        assert BaseNTETask.is_main(t_ocr, esc=True, in_world=False) is True
+        assert t_ocr._headless_dialog_stuck_since is None
+        assert t_ocr._headless_dialog_escape_step == 0
+
+        # 4. Fallback to bottommost option icon when OCR returns empty
+        t_opt = FakeTask()
+        t_opt.ocr_leave_boxes = []
+        t_opt.option_icon_boxes = [FakeBox("opt_mid", 660), FakeBox("opt_bot", 811), FakeBox("opt_top", 584)]
+        BaseNTETask.is_main(t_opt, esc=True, in_world=False)
+        t_opt.clock.t = 4.5
+        BaseNTETask.is_main(t_opt, esc=True, in_world=False)
+        assert [ev for ev in t_opt.events if ev != ("send_key", "esc")] == [
+            ("key_down", "lalt"),
+            ("click", "opt_bot", True),
+            ("key_up", "lalt"),
+        ]
+
+        # 5. Fallback to Space advance when no options exist and dialog_click is visible
+        t_space = FakeTask()
+        t_space.ocr_leave_boxes = []
+        t_space.option_icon_boxes = []
+        t_space.dialog_click_visible = True
+        BaseNTETask.is_main(t_space, esc=True, in_world=False)
+        t_space.clock.t = 4.5
+        BaseNTETask.is_main(t_space, esc=True, in_world=False)
+        assert [ev for ev in t_space.events if ev != ("send_key", "esc")] == [
+            ("send_key", "space"),
+        ]
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask.is_main is orig_method
+
+
+
 
 
 

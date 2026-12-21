@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -62,6 +63,170 @@ HEADLESS_CLAIM_STEPBACK_MAX_PULSES = 3
 HEADLESS_CLAIM_STEPBACK_HOLD_SEC = 0.25
 HEADLESS_CLAIM_LALT_FALLBACK_AFTER_F = 2
 HEADLESS_MAP_TELEPORT_TIMEOUT_SEC = 10.0
+HEADLESS_CINEMA_DIALOG_CLICK_INTERVAL_SEC = 1.0
+HEADLESS_CINEMA_DIALOG_PLAIN_CLICKS = 2
+HEADLESS_DIALOG_ESCAPE_DELAY_SEC = 4.0
+HEADLESS_DIALOG_ESCAPE_INTERVAL_SEC = 2.5
+HEADLESS_DIALOG_STUCK_GAP_RESET_SEC = 6.0
+HEADLESS_DIALOG_ICON_FALLBACK_BOX = (0.844922, 0.047222, 0.975, 0.074306)
+HEADLESS_DIALOG_OPTION_OCR_BOX = (0.685, 0.51, 0.96, 0.82)
+HEADLESS_DIALOG_OPTION_ICON_BOX = (0.6887, 0.5160, 0.7121, 0.7764)
+_LEAVE_DIALOG_RE = re.compile(r"离开")
+
+
+def _task_now(task: Any) -> float:
+    """Return task monotonic clock time when available, else time.monotonic()."""
+    clock_obj = getattr(task, "clock", None)
+    now_fn = getattr(clock_obj, "now", None)
+    if callable(now_fn):
+        try:
+            return float(now_fn())
+        except Exception:
+            pass
+    return time.monotonic()
+
+
+def _lalt_click(task: Any, x_or_box: Any, y: float = -1) -> bool:
+    """Hold Left-Alt to unlock the in-game cursor and click a screen ratio or Box."""
+    send_down = getattr(task, "send_key_down", None)
+    send_up = getattr(task, "send_key_up", None)
+    click_fn = getattr(task, "click", None)
+    sleep_fn = getattr(task, "sleep", None)
+    if not (callable(send_down) and callable(send_up) and callable(click_fn)):
+        return False
+
+    def _do() -> None:
+        try:
+            send_down("lalt")
+            if callable(sleep_fn):
+                sleep_fn(0.1)
+            else:
+                time.sleep(0.1)
+            if y != -1:
+                click_fn(x_or_box, y, move=True)
+            else:
+                click_fn(x_or_box, move=True)
+            if callable(sleep_fn):
+                sleep_fn(0.1)
+            else:
+                time.sleep(0.1)
+        finally:
+            try:
+                send_up("lalt")
+            except Exception:
+                pass
+
+    operate_fn = getattr(task, "operate", None)
+    if callable(operate_fn):
+        operate_fn(_do, block=True)
+    else:
+        _do()
+    return True
+
+
+def _is_in_npc_dialog(task: Any) -> bool:
+    """Return True when the current frame displays the NTE NPC dialogue top-right icons."""
+    find_one = getattr(task, "find_one", None)
+    if not callable(find_one):
+        return False
+    try:
+        from src.Labels import Labels
+    except Exception:
+        return False
+
+    dialog_box = None
+    pos = getattr(task, "pos", None)
+    screen = getattr(pos, "screen", None)
+    dialog_icon = getattr(screen, "dialog_icon", None)
+    if dialog_icon is not None and callable(getattr(dialog_icon, "to_box", None)):
+        try:
+            dialog_box = dialog_icon.to_box()
+        except Exception:
+            dialog_box = None
+    if dialog_box is None:
+        box_of_screen = getattr(task, "box_of_screen", None)
+        if callable(box_of_screen):
+            try:
+                dialog_box = box_of_screen(*HEADLESS_DIALOG_ICON_FALLBACK_BOX)
+            except Exception:
+                dialog_box = None
+
+    if dialog_box is not None:
+        try:
+            if find_one(Labels.dialog_history, threshold=0.8, box=dialog_box):
+                return True
+        except Exception as exc:
+            logger.debug("NPC dialog_history check skipped: %s", exc)
+
+    try:
+        if find_one(Labels.auto_play):
+            return True
+    except Exception as exc:
+        logger.debug("NPC auto_play check skipped: %s", exc)
+
+    return False
+
+
+def _try_escape_npc_dialog(task: Any, *, step: int = 1) -> str:
+    """Attempt one bounded action to exit an NPC dialogue where ESC has no effect."""
+    try:
+        from src.Labels import Labels
+    except Exception:
+        return ""
+
+    target_box = None
+    source = ""
+
+    ocr_fn = getattr(task, "ocr", None)
+    box_of_screen = getattr(task, "box_of_screen", None)
+    if callable(ocr_fn) and callable(box_of_screen):
+        try:
+            ocr_box = box_of_screen(*HEADLESS_DIALOG_OPTION_OCR_BOX, name="headless_dialog_options")
+            matches = ocr_fn(box=ocr_box, match=_LEAVE_DIALOG_RE)
+            if matches:
+                target_box = matches[-1]
+                source = "leave_ocr"
+        except Exception as exc:
+            logger.debug("NPC dialog '离开' OCR check skipped: %s", exc)
+
+    if target_box is None:
+        find_feature = getattr(task, "find_feature", None)
+        if callable(find_feature) and callable(box_of_screen):
+            try:
+                opt_box = box_of_screen(*HEADLESS_DIALOG_OPTION_ICON_BOX)
+                boxes = find_feature(Labels.dialog_history, box=opt_box, threshold=0.6)
+                if boxes:
+                    boxes_sorted = sorted(boxes, key=lambda b: getattr(b, "y", 0))
+                    target_box = boxes_sorted[-1]
+                    source = "bottom_option"
+            except Exception as exc:
+                logger.debug("NPC dialog bottom-option icon check skipped: %s", exc)
+
+    if target_box is not None:
+        use_lalt = (int(step) % 2) == 1
+        if use_lalt and _lalt_click(task, target_box):
+            return f"{source}_lalt"
+        op_click = getattr(task, "operate_click", None)
+        if callable(op_click):
+            op_click(target_box)
+            return f"{source}_click"
+        click_fn = getattr(task, "click", None)
+        if callable(click_fn):
+            click_fn(target_box, move=True)
+            return f"{source}_click"
+        return ""
+
+    find_one = getattr(task, "find_one", None)
+    send_key = getattr(task, "send_key", None)
+    if callable(find_one) and callable(send_key):
+        try:
+            if find_one(Labels.dialog_click, threshold=0.8, vertical_variance=0.02):
+                send_key("space", after_sleep=0.1)
+                return "space_advance"
+        except Exception as exc:
+            logger.debug("NPC dialog space-advance check skipped: %s", exc)
+
+    return ""
 
 
 def _has_cloud_red_health_bar(task: Any) -> bool:
@@ -2432,6 +2597,174 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping click_map_teleport timeout hook: %s", e)
         installed["nte_map_teleport_timeout"] = False
+
+    # 13. Harden CinemaDateTask._open_date_invite under Welink cloud NPC dialogue:
+    #     after 2 plain clicks on '请给我两张票吧', escalate to alternating send_key('f')
+    #     and lalt+click, and cleanly exit the NPC dialogue on timeout before re-raising.
+    try:
+        from src.Labels import Labels
+        from src.tasks.daily.CinemaDateTask import CinemaDateTask
+
+        orig_cinema_open_date_invite = _ORIGINALS.get(
+            (CinemaDateTask, "_open_date_invite"), CinemaDateTask._open_date_invite
+        )
+
+        def _headless_cinema_open_date_invite(self_task: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_cinema_open_date_invite(self_task)
+
+            box = self_task.box_of_screen(0.960, 0.031, 0.984, 0.073, hcenter=True)
+
+            def in_panel() -> Any:
+                return self_task.find_one(Labels.close_button, box=box)
+
+            dialog_attempts = [0]
+            last_dialog_action_at: list[float | None] = [None]
+
+            def action() -> None:
+                if self_task.is_in_team():
+                    self_task.send_interac(handle_claim=False)
+                    return
+                if in_panel():
+                    return
+                now_t = _task_now(self_task)
+                if (
+                    last_dialog_action_at[0] is not None
+                    and (now_t - last_dialog_action_at[0]) < HEADLESS_CINEMA_DIALOG_CLICK_INTERVAL_SEC
+                ):
+                    return
+                last_dialog_action_at[0] = now_t
+                dialog_attempts[0] += 1
+                attempt = dialog_attempts[0]
+                if attempt <= HEADLESS_CINEMA_DIALOG_PLAIN_CLICKS:
+                    self_task.operate_click(0.715, 0.543)
+                elif (attempt - HEADLESS_CINEMA_DIALOG_PLAIN_CLICKS) % 2 == 1:
+                    logger.info(
+                        "Headless CinemaDateTask._open_date_invite escalating to send_key('f') (attempt=%d)",
+                        attempt,
+                    )
+                    self_task.send_key("f", after_sleep=0.3)
+                else:
+                    logger.info(
+                        "Headless CinemaDateTask._open_date_invite escalating to lalt+click (attempt=%d)",
+                        attempt,
+                    )
+                    if not _lalt_click(self_task, 0.715, 0.543):
+                        self_task.operate_click(0.715, 0.543)
+
+            try:
+                self_task.wait_until(in_panel, pre_action=action, time_out=20, raise_if_not_found=True)
+            except Exception as err:
+                if type(err).__name__ != "TaskDisabledException":
+                    try:
+                        if not self_task.is_in_team() and not in_panel() and _is_in_npc_dialog(self_task):
+                            for exit_step in (1, 2):
+                                acted = _try_escape_npc_dialog(self_task, step=exit_step)
+                                if not acted:
+                                    break
+                                logger.info(
+                                    "Headless CinemaDateTask._open_date_invite timeout cleanup: %s (step=%d)",
+                                    acted,
+                                    exit_step,
+                                )
+                                sleep_fn = getattr(self_task, "sleep", None)
+                                if callable(sleep_fn):
+                                    sleep_fn(0.6)
+                                next_frame_fn = getattr(self_task, "next_frame", None)
+                                if callable(next_frame_fn):
+                                    next_frame_fn()
+                                if self_task.is_in_team() or not _is_in_npc_dialog(self_task):
+                                    break
+                    except Exception as cleanup_err:
+                        logger.debug("CinemaDateTask timeout dialog cleanup skipped: %s", cleanup_err)
+                raise
+
+            self_task.wait_until(self_task._find_selectable_target, time_out=20, raise_if_not_found=True)
+            self_task.sleep(0.5)
+
+        _patch(CinemaDateTask, "_open_date_invite", _headless_cinema_open_date_invite)
+        installed["nte_cinema_dialog_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping CinemaDateTask dialog guard hook: %s", e)
+        installed["nte_cinema_dialog_guard"] = False
+
+    # 14. Escape stuck NPC dialogues inside BaseNTETask.is_main(esc=True):
+    #     ESC cannot close NPC dialogues in NTE, so after >= 4s stuck on a dialogue screen
+    #     under ensure_main(esc=True), select '离开' / bottom option (or space to advance)
+    #     so one dialog stall cannot cascade across all remaining DailyRoutineTask subtasks.
+    try:
+        from src.tasks.BaseNTETask import BaseNTETask
+
+        orig_is_main = _ORIGINALS.get((BaseNTETask, "is_main"), BaseNTETask.is_main)
+
+        def _reset_dialog_escape_state(task_obj: Any) -> None:
+            task_obj._headless_dialog_stuck_since = None
+            task_obj._headless_dialog_last_seen_at = None
+            task_obj._headless_dialog_last_escape_at = None
+            task_obj._headless_dialog_escape_step = 0
+
+        def _headless_is_main(
+            self_task: Any,
+            esc: bool = True,
+            in_world: bool = True,
+            check_exit: bool = False,
+        ) -> Any:
+            ret = orig_is_main(self_task, esc=esc, in_world=in_world, check_exit=check_exit)
+            if ret:
+                _reset_dialog_escape_state(self_task)
+                return ret
+
+            cap = _get_active_capture()
+            if not esc or cap is None or not cap.connected():
+                _reset_dialog_escape_state(self_task)
+                return ret
+
+            if not _is_in_npc_dialog(self_task):
+                _reset_dialog_escape_state(self_task)
+                return ret
+
+            now_t = _task_now(self_task)
+            stuck_since = getattr(self_task, "_headless_dialog_stuck_since", None)
+            last_seen = getattr(self_task, "_headless_dialog_last_seen_at", None)
+            if (
+                stuck_since is None
+                or last_seen is None
+                or (now_t - float(last_seen)) > HEADLESS_DIALOG_STUCK_GAP_RESET_SEC
+            ):
+                self_task._headless_dialog_stuck_since = now_t
+                self_task._headless_dialog_last_seen_at = now_t
+                self_task._headless_dialog_last_escape_at = None
+                self_task._headless_dialog_escape_step = 0
+                return ret
+
+            self_task._headless_dialog_last_seen_at = now_t
+            if (now_t - float(stuck_since)) < HEADLESS_DIALOG_ESCAPE_DELAY_SEC:
+                return ret
+
+            last_escape = getattr(self_task, "_headless_dialog_last_escape_at", None)
+            if last_escape is not None and (now_t - float(last_escape)) < HEADLESS_DIALOG_ESCAPE_INTERVAL_SEC:
+                return ret
+
+            step = int(getattr(self_task, "_headless_dialog_escape_step", 0) or 0) + 1
+            self_task._headless_dialog_escape_step = step
+            self_task._headless_dialog_last_escape_at = now_t
+            acted = _try_escape_npc_dialog(self_task, step=step)
+            if acted:
+                logger.info(
+                    "Headless BaseNTETask.is_main escaping stuck NPC dialog via %s (task=%s, stuck=%.1fs, step=%d)",
+                    acted,
+                    type(self_task).__name__,
+                    now_t - float(stuck_since),
+                    step,
+                )
+            return ret
+
+        _patch(BaseNTETask, "is_main", _headless_is_main)
+        installed["nte_main_dialog_escape"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseNTETask.is_main NPC dialog escape hook: %s", e)
+        installed["nte_main_dialog_escape"] = False
 
     _ACTIVE = True
     return installed
