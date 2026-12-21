@@ -3385,19 +3385,23 @@ def test_nte_browser_interaction_welink_delta_move_timing_and_diagnostics(caplog
     assert events[2][0] == "sleep" and events[2][1] >= 0.02
     assert events[3] == ("down", "left")
 
-    # 5. scroll() uses 1-step move on distinct target, 2-step delta on same target before wheeling
+    # 5. scroll() uses 1-step move on distinct target, 2-step delta on same target before incremental wheel ticks
     events.clear()
     inter.scroll(640, 360, -2)
     assert events[0] == ("move", (640.0, 360.0))
     assert events[1][0] == "sleep" and events[1][1] >= 0.01
-    assert events[2] == ("wheel", (0, 200))
+    assert events[2] == ("wheel", (0, 120))
+    assert events[3][0] == "sleep" and events[3][1] >= 0.01
+    assert events[4] == ("wheel", (0, 120))
 
     events.clear()
     inter.scroll(640, 360, -2)
     assert events[0] == ("move", (639.0, 359.0))
     assert events[1] == ("move", (640.0, 360.0))
     assert events[2][0] == "sleep" and events[2][1] >= 0.01
-    assert events[3] == ("wheel", (0, 200))
+    assert events[3] == ("wheel", (0, 120))
+    assert events[4][0] == "sleep" and events[4][1] >= 0.01
+    assert events[5] == ("wheel", (0, 120))
 
 
 def test_nte_browser_interaction_release_and_press_and_slow_input_warning(caplog, monkeypatch):
@@ -5409,10 +5413,12 @@ def test_anomaly_and_pilgrimage_claim_guard_retries_interact_and_logs_bounded_sh
                 self.clicked.append(target)
 
         # Case 1: Claim succeeds on blind 'f' even when find_interac() flickered right after walk_to_treasure()
+        from plugins.headless_cloud import hooks as _hooks_mod
+
         t_ok = FakeAnomalyTask(claim_on_f_count=1)
         assert AnomalyTask.do_combat_and_claim(t_ok, double=True) is True
         assert t_ok.f_sent == 1
-        assert t_ok.wait_timeouts == [6.0]
+        assert t_ok.wait_timeouts == [_hooks_mod.HEADLESS_CLAIM_WAIT_TIMEOUT_SEC]
         assert len(t_ok.clicked) == 1
         assert t_ok.clicked[0].x == 900 + 50 * 3
 
@@ -5733,6 +5739,498 @@ def test_install_hooks_opencv_thread_cap_is_reversible():
         uninstall_hooks()
 
     assert cv2.getNumThreads() == orig_threads
+
+
+def test_webrtc_capture_fps_cap_pooled_tap_and_post_input_immediate_capture(monkeypatch):
+    """WebRTC capture enforces OKNTE_MAX_CAPTURE_FPS on tight polls, resets immediately on end_input_action(),
+    caches contentRect / pools ArrayBuffer in JS, and preserves exact BT.709 color decoding."""
+    import struct
+    import threading
+    import numpy as np
+    import plugins.headless_cloud.headless_browser as hb
+
+    # 1. Verify JS tap optimizations (cached contentRect + resize listener + pooledBuf)
+    assert "cachedRect" in hb.WEBRTC_COLOR_AWARE_TAP_JS
+    assert "cachedRectAt" in hb.WEBRTC_COLOR_AWARE_TAP_JS
+    assert "pooledBuf" in hb.WEBRTC_COLOR_AWARE_TAP_JS
+    assert "addEventListener('resize'" in hb.WEBRTC_COLOR_AWARE_TAP_JS
+    assert "removeEventListener('resize'" in hb.WEBRTC_COLOR_AWARE_TAP_JS
+
+    # 2. Verify OKNTE_MAX_CAPTURE_FPS env resolution
+    monkeypatch.setenv("OKNTE_MAX_CAPTURE_FPS", "15")
+    assert hb._resolve_max_capture_fps({}) == 15.0
+    monkeypatch.setenv("OKNTE_MAX_CAPTURE_FPS", "0")
+    assert hb._resolve_max_capture_fps({}) == 0.0
+    monkeypatch.delenv("OKNTE_MAX_CAPTURE_FPS", raising=False)
+    assert hb._resolve_max_capture_fps({}) == hb.DEFAULT_MAX_CAPTURE_FPS
+
+    # 3. Verify BT.709 exact color decoding is preserved on pure red I420 frame
+    # BT.709 limited-range pure red (R=255, G=0, B=0): Y≈63, U≈102, V≈240
+    w, h = 4, 4
+    y_plane = np.full((h, w), 63, dtype=np.uint8)
+    u_plane = np.full((h // 2, w // 2), 102, dtype=np.uint8)
+    v_plane = np.full((h // 2, w // 2), 240, dtype=np.uint8)
+    payload = y_plane.tobytes() + u_plane.tobytes() + v_plane.tobytes()
+    bgr = hb.decode_webrtc_frame_bgr(
+        payload,
+        w,
+        h,
+        hb.WEBRTC_FORMAT_I420,
+        [0, w * h, w * h + (w // 2) * (h // 2)],
+        [w, w // 2, w // 2],
+        cs_flags=hb.CS_MATRIX_BT709,
+    )
+    assert int(bgr[0, 0, 2]) >= 245  # R
+    assert int(bgr[0, 0, 1]) <= 10   # G
+    assert int(bgr[0, 0, 0]) <= 10   # B
+
+    # 4. Verify FPS throttle sleeps on tight consecutive polls and yields 0s right after end_input_action()
+    cap = object.__new__(hb.HeadlessBrowserCaptureMethod)
+    cap.exit_event = None
+    cap._size = (1920, 1080)
+    cap._tap_offset = (0.0, 0.0)
+    cap._next_tap_check = 0.0
+    cap._tap_installed = True
+    cap._webrtc_no_frame_count = 0
+    cap._logged_video_cs_sig = "already-logged"
+    cap._video_color_space = {"matrix": "bt709"}
+    cap._max_capture_fps = 10.0  # 0.1s min interval
+    cap._last_frame_ts = 0.0
+    cap._input_active_lock = threading.Lock()
+    cap._input_active_count = 0
+    cap._input_seq = 0
+    cap._input_idle_event = threading.Event()
+    cap._input_idle_event.set()
+    cap.connected = lambda: True  # type: ignore[method-assign]
+
+    pixel_bytes = np.zeros((2, 2, 4), dtype=np.uint8).tobytes()
+    msg_ok = (
+        struct.pack(
+            "<12I8f",
+            hb.WEBRTC_MAGIC,
+            hb.WEBRTC_STATUS_FRAME,
+            2,
+            2,
+            hb.WEBRTC_FORMAT_BGRA,
+            0,
+            8,
+            0,
+            0,
+            0,
+            0,
+            hb.CS_MATRIX_RGB,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+        )
+        + pixel_bytes
+    )
+
+    class _FakeRecv:
+        sock = object()
+
+        def request(self):
+            return msg_ok
+
+    cap._webrtc = _FakeRecv()
+
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    monkeypatch.setattr(hb.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(hb.time, "sleep", _fake_sleep)
+
+    # First frame: no sleep
+    assert cap._webrtc_frame() is not None
+    assert sleeps == []
+
+    # Immediate tight poll (+0.01s): sleeps remaining ~0.09s
+    now[0] += 0.01
+    assert cap._webrtc_frame() is not None
+    assert len(sleeps) == 1 and abs(sleeps[0] - 0.09) < 1e-6
+
+    # Input action invalidates throttle -> immediate fresh capture with 0 sleep!
+    cap.begin_input_action()
+    assert not cap._input_idle_event.is_set()
+    cap.end_input_action()
+    assert cap._input_idle_event.is_set()
+    assert cap._last_frame_ts == 0.0
+    now[0] += 0.005
+    assert cap._webrtc_frame() is not None
+    assert len(sleeps) == 1  # no additional sleep!
+
+
+def test_nte_browser_interaction_scroll_incremental_ticks_sign_and_cap(monkeypatch):
+    """NteBrowserInteraction.scroll() emits incremental +-120 wheel ticks with correct sign, caps at SCROLL_MAX_TICKS,
+    and brackets actions with begin_input_action()/end_input_action()."""
+    import asyncio
+    from plugins.headless_cloud.browser_interaction import (
+        NteBrowserInteraction,
+        SCROLL_MAX_TICKS,
+        SCROLL_TICK_DELTA_PX,
+    )
+
+    wheel_deltas: list[tuple[float, float]] = []
+    lifecycle: list[str] = []
+    orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_delay: float, *args: Any, **kwargs: Any):
+        return await orig_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    class _FakeMouse:
+        async def move(self, x, y):
+            pass
+
+        async def wheel(self, dx, dy):
+            wheel_deltas.append((float(dx), float(dy)))
+
+    class _FakePage:
+        mouse = _FakeMouse()
+
+    class _FakeCapture:
+        width = 1920
+        height = 1080
+        page = _FakePage()
+
+        def begin_input_action(self) -> None:
+            lifecycle.append("begin")
+
+        def end_input_action(self) -> None:
+            lifecycle.append("end")
+
+        def run_in_loop(self, coro):
+            return asyncio.run(coro)
+
+    inter = NteBrowserInteraction(_FakeCapture())
+
+    # 1. Negative count (-40, e.g. CinemaDateTask scroll down) -> 40 positive deltaY (+120) ticks
+    inter.scroll(960, 540, -40)
+    assert len(wheel_deltas) == 40
+    assert all(d == (0.0, float(SCROLL_TICK_DELTA_PX)) for d in wheel_deltas)
+    assert lifecycle == ["begin", "end"]
+
+    # 2. Positive count (+12, e.g. FurnitureTask scroll up) -> 12 negative deltaY (-120) ticks
+    wheel_deltas.clear()
+    lifecycle.clear()
+    inter.scroll(960, 540, 12)
+    assert len(wheel_deltas) == 12
+    assert all(d == (0.0, -float(SCROLL_TICK_DELTA_PX)) for d in wheel_deltas)
+    assert lifecycle == ["begin", "end"]
+
+    # 3. Zero scroll -> no-op
+    wheel_deltas.clear()
+    lifecycle.clear()
+    inter.scroll(960, 540, 0)
+    assert wheel_deltas == []
+    assert lifecycle == []
+
+    # 4. Huge scroll capped at SCROLL_MAX_TICKS (80)
+    wheel_deltas.clear()
+    inter.scroll(960, 540, -250)
+    assert len(wheel_deltas) == SCROLL_MAX_TICKS
+
+
+def test_anomaly_combat_reentry_on_visible_enemy_and_target_enemy_sound_pause(tmp_path: Path):
+    """do_combat_and_claim re-enters combat_once() once if enemy UI is still visible before treasure hunt,
+    and target_enemy extends wall_cap on turn=True & pauses wall budget on sound_action_seq dodge interrupts."""
+    import numpy as np
+    from ok import Box
+    from plugins.headless_cloud import hooks as hooks_mod
+    from src.combat.CombatCheck import CombatCheck
+    from src.tasks.onetime.AnomalyTask import AnomalyTask
+
+    class FakeCap:
+        frame_source = "WebRTC video"
+
+        def connected(self) -> bool:
+            return True
+
+    try:
+        install_hooks(capture_getter=lambda: FakeCap(), logs_dir=tmp_path)
+
+        # 1. Premature combat exit while enemy still alive -> re-enters combat_once() once, then claims chest
+        class PrematureExitAnomaly:
+            def __init__(self) -> None:
+                self.combat_calls = 0
+                self.rotate_calls = 0
+                self.clicked: list[Any] = []
+                self.frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+            def log_info(self, _msg: str) -> None:
+                pass
+
+            def walk_until_combat(self, **_kw) -> bool:
+                return True
+
+            def combat_once(self) -> None:
+                self.combat_calls += 1
+
+            def is_in_team(self) -> bool:
+                return True
+
+            def find_exit(self):
+                return Box(10, 10, 30, 30, 0.9, "exit_1")
+
+            def is_boss(self) -> bool:
+                return False
+
+            def has_health_bar(self) -> bool:
+                # Still alive after 1st combat_once(), dead after 2nd
+                return self.combat_calls < 2
+
+            def find_lv(self):
+                return []
+
+            def find_interac(self):
+                return [] if self.combat_calls < 2 else [Box(1176, 590, 40, 40, 0.9, "interactable")]
+
+            def find_treasure(self):
+                return None
+
+            def rotate_and_find_treasure(self) -> None:
+                self.rotate_calls += 1
+
+            def walk_to_treasure(self) -> bool:
+                return True
+
+            def send_key(self, _key: str, after_sleep: float = 0) -> None:
+                pass
+
+            def find_all_claim(self):
+                return [Box(500, 680, 50, 50, 0.95, "claim_icon")]
+
+            def wait_until(self, cond, pre_action=None, time_out=0, **_kw):
+                if pre_action is not None:
+                    pre_action()
+                return cond()
+
+            def retry_on_action(self, action, reset_action=None, attempt=1):
+                return action()
+
+            def operate_click(self, btn, *_a, **_kw) -> None:
+                self.clicked.append(btn)
+
+        t_re = PrematureExitAnomaly()
+        assert AnomalyTask.do_combat_and_claim(t_re, double=False) is True
+        assert t_re.combat_calls == 2
+        assert t_re.rotate_calls == 1
+        assert len(t_re.clicked) == 1
+
+        # 2. target_enemy(turn=True, in_combat=True) uses 12.0s wall_cap + sound_action_seq bonus
+        class FakeClock:
+            def __init__(self) -> None:
+                self.t = 0.0
+
+            def now(self) -> float:
+                return self.t
+
+            def timer(self, timeout: float):
+                start = self.t
+                clk = self
+
+                class _T:
+                    def expired(self_t) -> bool:
+                        return (clk.t - start) >= timeout
+
+                return _T()
+
+        class SoundInterruptedTargetTask:
+            _TARGET_MODEL = "target"
+
+            def __init__(self, *, trigger_sound_pause: bool) -> None:
+                self.clock = FakeClock()
+                self.target_enemy_time_out = 2
+                self._in_combat = True
+                self.sound_action_seq = 0
+                self._trigger_sound_pause = trigger_sound_pause
+                self.detect_calls = 0
+                self.observed_timeout: float | None = None
+                self.frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+            def is_in_team(self) -> bool:
+                return True
+
+            def is_boss(self) -> bool:
+                return False
+
+            def openvino_available(self, _m="target") -> bool:
+                return True
+
+            def send_key(self, _key: str, **_kw) -> None:
+                pass
+
+            def middle_click(self) -> None:
+                self.observed_timeout = self.target_enemy_time_out
+
+            def sleep(self, sec: float) -> None:
+                # On attempt 1, simulate a 5.0s pause (with or without sound_action_seq increment)
+                if self.detect_calls == 0 and self.clock.t == 0.0:
+                    if self._trigger_sound_pause:
+                        self.sound_action_seq += 1
+                    self.clock.t += 5.0
+                self.clock.t += sec
+
+            def next_frame(self) -> None:
+                self.clock.t += 0.1
+
+            def combat_detect(self, lv=True, **_kw) -> bool:
+                self.detect_calls += 1
+                self.clock.t += 4.0
+                # Attempt 1 ends at 9.75s, attempt 2 ends at 14.50s (>=12.0s cap, <18.0s with bonus!)
+                return self.detect_calls >= 3
+
+        t_no_bonus = SoundInterruptedTargetTask(trigger_sound_pause=False)
+        assert CombatCheck.target_enemy(t_no_bonus, wait=True, lv=True, turn=True) is False
+        assert t_no_bonus.observed_timeout == hooks_mod.HEADLESS_TARGET_ENEMY_TURN_WALL_CAP_SEC
+        assert t_no_bonus.detect_calls == 2
+
+        t_snd = SoundInterruptedTargetTask(trigger_sound_pause=True)
+        assert CombatCheck.target_enemy(t_snd, wait=True, lv=True, turn=True) is True
+        assert t_snd.observed_timeout == hooks_mod.HEADLESS_TARGET_ENEMY_TURN_WALL_CAP_SEC
+        assert t_snd.detect_calls == 3
+    finally:
+        uninstall_hooks()
+
+
+def test_click_map_teleport_timeout_bump_and_restore():
+    """BaseNTETask.click_map_teleport bumps time_out to HEADLESS_MAP_TELEPORT_TIMEOUT_SEC when connected,
+    and uninstall_hooks() restores the original method."""
+    from plugins.headless_cloud import hooks as hooks_mod
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_method = BaseNTETask.click_map_teleport
+    observed: list[float] = []
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class DummyTask:
+        def _execute_map_teleport(self, find_func, zoom="low", time_out=5):
+            observed.append(float(time_out))
+            return "ok"
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_map_teleport_timeout"] is True
+        res = BaseNTETask.click_map_teleport(DummyTask(), box=object(), zoom="low", time_out=5)
+        assert res == "ok"
+        assert observed == [hooks_mod.HEADLESS_MAP_TELEPORT_TIMEOUT_SEC]
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask.click_map_teleport is orig_method
+
+
+def test_daily_routine_surfaces_all_failed_subtasks_in_runtime_error(tmp_path: Path):
+    """_execute_single_ok_task surfaces ALL failed subtasks from DailyRoutineTask instead of hiding non-raising fails."""
+    import threading
+    import pytest
+
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud.json",
+        configs_dir=tmp_path / "cfg",
+        logs_dir=tmp_path / "logs",
+    )
+
+    class _FakeDailyRoutine:
+        name = "日常任务"
+        enabled = False
+
+        def __init__(self) -> None:
+            self.info: dict[str, Any] = {}
+
+        def run(self):
+            pass
+
+    _FakeDailyRoutine.__name__ = "DailyRoutineTask"
+    task_inst = _FakeDailyRoutine()
+
+    class _FakeStartController:
+        _last_device_error = ""
+
+        def do_start(self, obj, exit_after=False):
+            obj.info["failed"] = "['Anomaly Zone', 'Cinema Date', 'Fountain Check-in', 'Anomaly Furniture']"
+            obj.info["Error"] = "任务运行失败: 喷泉签到"
+            return True
+
+    class _FakeOk:
+        exit_event = threading.Event()
+        task_executor = type("Exec", (), {"current_task": None})()
+        headless_app = type("App", (), {"start_controller": _FakeStartController()})()
+
+        def get_task(self, _sel):
+            return task_inst, False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        rt._execute_single_ok_task(_FakeOk(), "DailyRoutineTask")
+    msg = str(exc_info.value)
+    assert "日常任务部分失败 (4 项)" in msg
+    for name in ("Anomaly Zone", "Cinema Date", "Fountain Check-in", "Anomaly Furniture"):
+        assert name in msg
+    assert "喷泉签到" in msg
+
+
+def test_standalone_index_html_wanmei_only_and_js_syntax():
+    """Standalone ok-nte WebUI drops browser phone/SMS login mode, keeps Wanmei Passport login, and passes node --check."""
+    import re
+    import shutil
+    import subprocess
+
+    html_path = Path(__file__).resolve().parents[3] / "plugins" / "headless_cloud" / "static" / "index.html"
+    html = html_path.read_text(encoding="utf-8")
+
+    # Removed browser stepwise phone login UI & handlers
+    for removed in (
+        "loginModeNativeBtn",
+        "loginModeBrowserBtn",
+        "loginBrowserPanel",
+        "浏览器弹窗分步登录",
+        "function switchLoginMode",
+        "function loginOpen",
+        "function loginPhone",
+        "function loginSendCode",
+        "function loginInputCode",
+        "function loginSubmit",
+        "function refreshCaptcha",
+    ):
+        assert removed not in html, f"Unexpected legacy browser-login reference remained: {removed}"
+
+    # Kept Wanmei Passport login UI & handlers
+    for kept in (
+        "loginNativePanel",
+        "wanmeiCaptchaBox",
+        "prepareWanmeiNative",
+        "sendWanmeiNativeSms",
+        "submitWanmeiNativeLogin",
+        "refreshLoginStatus",
+    ):
+        assert kept in html
+
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S)
+    assert scripts
+    node = shutil.which("node")
+    if node:
+        proc = subprocess.run(
+            [node, "--check"],
+            input=scripts[-1],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert proc.returncode == 0, f"index.html JS syntax error: {proc.stderr}"
+
 
 
 

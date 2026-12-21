@@ -1540,10 +1540,70 @@ class HeadlessRuntime:
                         err_keys = (*err_keys, str(app_obj.tr("Error")))
                     except Exception:
                         pass
+                first_err = ""
                 for ek in err_keys:
                     val = cur_info.get(ek)
                     if val and val != prev_info.get(ek):
-                        raise RuntimeError(str(val))
+                        first_err = str(val)
+                        break
+
+                if type(task_obj).__name__ == "DailyRoutineTask":
+                    failed_names = self._extract_daily_routine_failed_subtasks(task_obj, cur_info, prev_info)
+                    if failed_names:
+                        summary = f"日常任务部分失败 ({len(failed_names)} 项): {'、'.join(failed_names)}"
+                        if first_err and first_err not in summary:
+                            summary = f"{summary} ({first_err})"
+                        raise RuntimeError(summary)
+
+                if first_err:
+                    raise RuntimeError(first_err)
+
+    @staticmethod
+    def _extract_daily_routine_failed_subtasks(
+        task_obj: Any, cur_info: dict[str, Any], prev_info: dict[str, Any]
+    ) -> list[str]:
+        """Collect all failed subtask names recorded by DailyRoutineTask."""
+        import ast
+
+        names: list[str] = []
+        raw_failed = cur_info.get("failed")
+        if raw_failed and raw_failed != prev_info.get("failed"):
+            parsed: Any = raw_failed
+            if isinstance(raw_failed, str):
+                text = raw_failed.strip()
+                if text.startswith("[") and text.endswith("]"):
+                    try:
+                        parsed = ast.literal_eval(text)
+                    except (ValueError, SyntaxError):
+                        parsed = [text]
+                elif text:
+                    parsed = [text]
+                else:
+                    parsed = []
+            if isinstance(parsed, (list, tuple)):
+                for item in parsed:
+                    s = str(item).strip()
+                    if s and s not in names:
+                        names.append(s)
+
+        if not names:
+            status_map = getattr(task_obj, "task_status", None)
+            task_for_id = getattr(task_obj, "task_for_id", None)
+            if isinstance(status_map, dict):
+                for task_id, st in status_map.items():
+                    st_val = getattr(st, "value", st)
+                    if str(st_val).lower() == "failed":
+                        label = str(task_id)
+                        if callable(task_for_id):
+                            try:
+                                sub = task_for_id(task_id)
+                                if sub is not None and getattr(sub, "name", None):
+                                    label = str(sub.name)
+                            except Exception:
+                                pass
+                        if label not in names:
+                            names.append(label)
+        return names
 
     def stop_tasks(self, *, join_timeout: float = 6.0) -> dict[str, Any]:
         self._task_stop_event.set()

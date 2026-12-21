@@ -15,6 +15,9 @@ MIN_CLICK_HOLD_SEC = 0.05
 MIN_KEY_HOLD_SEC = 0.05
 MOUSE_DOWN_HOVER_SETTLE_SEC = 0.03
 SCROLL_HOVER_SETTLE_SEC = 0.02
+SCROLL_TICK_DELTA_PX = 120
+SCROLL_TICK_DELAY_SEC = 0.012
+SCROLL_MAX_TICKS = 80
 REPEAT_CLICK_DIAG_THRESHOLD = 5
 SLOW_INPUT_WARN_THRESHOLD_SEC = 1.5
 SLOW_INPUT_WARN_COOLDOWN_SEC = 10.0
@@ -113,10 +116,16 @@ class NteBrowserInteraction(_OkBrowserInteraction):
                 self._operating = was_operating
 
     def _run_action(self, action_coro: Any, *, op_name: str = "input") -> Any:
+        begin_fn = getattr(self.capture, "begin_input_action", None)
+        end_fn = getattr(self.capture, "end_input_action", None)
+        if callable(begin_fn):
+            begin_fn()
         t0 = time.monotonic()
         try:
             return super()._run_action(action_coro)
         finally:
+            if callable(end_fn):
+                end_fn()
             elapsed = time.monotonic() - t0
             if elapsed >= SLOW_INPUT_WARN_THRESHOLD_SEC:
                 now = time.monotonic()
@@ -287,7 +296,13 @@ class NteBrowserInteraction(_OkBrowserInteraction):
         self._run_action(_act(), op_name="move")
 
     def scroll(self, x: int, y: int, scroll_amount: int) -> None:
-        pixel_amount = scroll_amount * 100 * -1
+        raw_amount = int(scroll_amount)
+        ticks = min(abs(raw_amount), SCROLL_MAX_TICKS)
+        if ticks <= 0:
+            return
+        # Match upstream BrowserInteraction / Windows pydirect sign:
+        # positive scroll_amount scrolls UP (negative deltaY); negative scrolls DOWN (positive deltaY).
+        step_delta = -SCROLL_TICK_DELTA_PX if raw_amount > 0 else SCROLL_TICK_DELTA_PX
 
         async def _act() -> None:
             if x != -1 and y != -1:
@@ -296,7 +311,11 @@ class NteBrowserInteraction(_OkBrowserInteraction):
                 await asyncio.sleep(SCROLL_HOVER_SETTLE_SEC)
             else:
                 await self._ensure_pointer_inside_surface()
-            await self.capture.page.mouse.wheel(0, pixel_amount)
+            mouse = self.capture.page.mouse
+            for idx in range(ticks):
+                await mouse.wheel(0, step_delta)
+                if idx + 1 < ticks:
+                    await asyncio.sleep(SCROLL_TICK_DELAY_SEC)
 
         self._run_action(_act(), op_name="scroll")
         time.sleep(0.02)

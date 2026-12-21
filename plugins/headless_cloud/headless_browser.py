@@ -30,6 +30,25 @@ WEBRTC_MAX_CONSECUTIVE_NO_FRAME = 15
 SCREENSHOT_TIMEOUT_MS = 5000
 FRAME_SOURCE_TIMEOUT = 12.0
 TAP_RETRY_AFTER_FAILURE = 30.0
+DEFAULT_MAX_CAPTURE_FPS = 12.0
+INPUT_PRIORITY_WAIT_SEC = 0.08
+
+
+def _resolve_max_capture_fps(cfg: dict[str, Any] | None = None) -> float:
+    raw: Any = None
+    if isinstance(cfg, dict) and "max_capture_fps" in cfg and cfg["max_capture_fps"] is not None:
+        raw = cfg["max_capture_fps"]
+    elif "OKNTE_MAX_CAPTURE_FPS" in os.environ:
+        raw = os.environ["OKNTE_MAX_CAPTURE_FPS"]
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_MAX_CAPTURE_FPS
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CAPTURE_FPS
+    if val <= 0:
+        return 0.0
+    return max(1.0, min(60.0, val))
 
 PROFILE_LOCK_FILES = (
     "DevToolsActivePort",
@@ -164,11 +183,18 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
   const track = source.clone();
   const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
   const tap = {wsUrl, source, video, element, latest: null, ended: false, colorAware: true, videoColorSpace: null};
+  let cachedRect = null;
+  let cachedRectAt = 0;
+  let pooledBuf = null;
+  const onResize = () => { cachedRect = null; cachedRectAt = 0; };
+  try { window.addEventListener('resize', onResize, {passive: true}); } catch (e) {}
   tap.close = () => {
     tap.ended = true;
+    try { window.removeEventListener('resize', onResize); } catch (e) {}
     try { reader.cancel(); } catch (e) {}
     track.stop();
     if (tap.latest) { tap.latest.close(); tap.latest = null; }
+    pooledBuf = null;
     try { tap.ws.close(); } catch (e) {}
   };
   const recordColorSpace = (f) => {
@@ -198,6 +224,10 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
     tap.ended = true;
   })();
   const contentRect = () => {
+    const now = performance.now();
+    if (cachedRect && (now - cachedRectAt) < 2000) {
+      return cachedRect;
+    }
     const r = element ? element.getBoundingClientRect() :
       {left: 0, top: 0, width: window.innerWidth, height: window.innerHeight};
     const vw = video ? video.videoWidth : 0, vh = video ? video.videoHeight : 0;
@@ -208,7 +238,9 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
       const s = fit === 'none' ? 1 : (fit === 'cover' ? Math.max : Math.min)(r.width / vw, r.height / vh);
       w = vw * s; h = vh * s;
     }
-    return [r.left + (r.width - w) / 2, r.top + (r.height - h) / 2, w, h, r.left, r.top, r.width, r.height];
+    cachedRect = [r.left + (r.width - w) / 2, r.top + (r.height - h) / 2, w, h, r.left, r.top, r.width, r.height];
+    cachedRectAt = now;
+    return cachedRect;
   };
   const FORMATS = {BGRA: 1, BGRX: 1, I420: 2, NV12: 3};
   const encodeColorSpace = (f, useNative) => {
@@ -247,7 +279,11 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
       const supportedMatrix = !m || m === 'bt709' || m === 'smpte170m' || m === 'bt470bg' || m === 'fcc';
       const nativeFormat = (f.format === 'I420' || f.format === 'NV12') && supportedMatrix;
       const opts = nativeFormat ? {} : {format: 'BGRA'};
-      const buf = new ArrayBuffer(80 + f.allocationSize(opts));
+      const totalSize = 80 + f.allocationSize(opts);
+      if (!pooledBuf || pooledBuf.byteLength !== totalSize) {
+        pooledBuf = new ArrayBuffer(totalSize);
+      }
+      const buf = pooledBuf;
       const layout = await f.copyTo(new Uint8Array(buf, 80), opts);
       const header = new Uint32Array(buf, 0, 12);
       header.set([0x4f4b5450, 1, f.visibleRect.width, f.visibleRect.height,
@@ -592,6 +628,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._next_tap_check = 0.0
         self._tap_installed = False
         self._webrtc_no_frame_count = 0
+        self._last_frame_ts = 0.0
         self._frame_source: str | None = None
         self._video_color_space: dict[str, Any] | None = None
         self._logged_video_cs_sig: str | None = None
@@ -605,7 +642,14 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._audio_listeners: list[Any] = []
         self._audio_binding_page: Any = None
         self._audio_chunks_received: int = 0
-        self._audio_forwarding: bool = True
+        self._audio_forwarding: bool = False
+        self._max_capture_fps: float = _resolve_max_capture_fps(self.config)
+        self._last_frame_ts: float = 0.0
+        self._input_active_lock = threading.Lock()
+        self._input_active_count: int = 0
+        self._input_seq: int = 0
+        self._input_idle_event = threading.Event()
+        self._input_idle_event.set()
 
         # Win32-compat attributes expected by some ok-script helpers
         self.hwnd = 0
@@ -655,6 +699,36 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         except Exception as e:
             logger.debug("Playwright background call failed: %s", e)
             return None
+
+    def begin_input_action(self) -> None:
+        """Signal that a browser input action is executing so frame capture yields priority."""
+        lock = getattr(self, "_input_active_lock", None)
+        idle_ev = getattr(self, "_input_idle_event", None)
+        if lock is not None:
+            with lock:
+                self._input_active_count = int(getattr(self, "_input_active_count", 0) or 0) + 1
+                if idle_ev is not None:
+                    idle_ev.clear()
+        elif idle_ev is not None:
+            idle_ev.clear()
+
+    def end_input_action(self) -> None:
+        """Release input priority and invalidate capture throttle so next_frame() is immediate."""
+        lock = getattr(self, "_input_active_lock", None)
+        idle_ev = getattr(self, "_input_idle_event", None)
+        if lock is not None:
+            with lock:
+                cnt = max(0, int(getattr(self, "_input_active_count", 0) or 0) - 1)
+                self._input_active_count = cnt
+                if cnt == 0 and idle_ev is not None:
+                    idle_ev.set()
+        elif idle_ev is not None:
+            idle_ev.set()
+        self._input_seq = int(getattr(self, "_input_seq", 0) or 0) + 1
+        self._last_frame_ts = 0.0
+
+    def invalidate_capture_throttle(self) -> None:
+        self._last_frame_ts = 0.0
 
     def get_abs_cords(self, x: int, y: int) -> tuple[int, int]:
         return int(x), int(y)
@@ -744,7 +818,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
     def dispatch_audio_pcm(self, b64_data: str, sample_rate: int = 48000, *, fmt: str = "int16") -> bool:
         """Decode browser-pushed base64 PCM once and fan out to registered listeners."""
-        if not getattr(self, "_audio_forwarding", True):
+        if not getattr(self, "_audio_forwarding", False):
             return False
         with self._audio_lock:
             listeners = list(self._audio_listeners)
@@ -1102,15 +1176,16 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 pass
         if self.audio_capture_enabled:
             try:
-                from plugins.headless_cloud.browser_audio import AUDIO_TAP_INIT_JS
+                from plugins.headless_cloud.browser_audio import (
+                    AUDIO_TAP_INIT_JS,
+                    AUDIO_TAP_SET_FORWARDING_JS,
+                )
 
+                desired_forwarding = bool(getattr(self, "_audio_forwarding", False))
                 for frame in [self.page.main_frame] + [f for f in self.page.frames if f != self.page.main_frame]:
                     try:
                         await frame.evaluate(AUDIO_TAP_INIT_JS)
-                        if not getattr(self, "_audio_forwarding", True):
-                            from plugins.headless_cloud.browser_audio import AUDIO_TAP_SET_FORWARDING_JS
-
-                            await frame.evaluate(AUDIO_TAP_SET_FORWARDING_JS, False)
+                        await frame.evaluate(AUDIO_TAP_SET_FORWARDING_JS, desired_forwarding)
                     except Exception:
                         continue
             except Exception as exc:
@@ -1343,6 +1418,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._logged_video_cs_sig = None
         self._tap_installed = False
         self._webrtc_no_frame_count = 0
+        self._last_frame_ts = 0.0
 
     # ── Frame capture (OK-NTE BaseCaptureMethod interface) ──
 
@@ -1470,6 +1546,30 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
             return None
 
+        # Input priority gate: briefly wait if a browser input action is active so capture
+        # does not race Chromium renderer input ACKs.
+        idle_ev = getattr(self, "_input_idle_event", None)
+        if idle_ev is not None and not idle_ev.is_set():
+            idle_ev.wait(timeout=INPUT_PRIORITY_WAIT_SEC)
+            if (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+                return None
+
+        # Cap WebRTC capture FPS so tight wait_until loops never saturate Chromium's renderer
+        # main thread with back-to-back 3MB VideoFrame.copyTo() + WebSocket transfers.
+        max_fps = float(getattr(self, "_max_capture_fps", DEFAULT_MAX_CAPTURE_FPS) or 0.0)
+        if max_fps > 0.0:
+            last_ts = float(getattr(self, "_last_frame_ts", 0.0) or 0.0)
+            if last_ts > 0.0:
+                min_interval = 1.0 / max_fps
+                remaining = min_interval - (time.monotonic() - last_ts)
+                if remaining > 0.0:
+                    if self.exit_event is not None:
+                        if self.exit_event.wait(timeout=remaining):
+                            return None
+                    else:
+                        time.sleep(remaining)
+
+        input_seq_before = int(getattr(self, "_input_seq", 0) or 0)
         message = webrtc.request()
         if message is None:
             if getattr(webrtc, "sock", None) is None:
@@ -1495,6 +1595,9 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 self._webrtc_no_frame_count = 0
             return None
         self._webrtc_no_frame_count = 0
+        # Only stamp _last_frame_ts if no input action finished while request() was in flight.
+        if int(getattr(self, "_input_seq", 0) or 0) == input_seq_before:
+            self._last_frame_ts = time.monotonic()
         if self._logged_video_cs_sig is None:
             self._record_video_color_space(None, cs_flags=cs_flags)
         return place_in_viewport(frame, content_rect, element_rect, self._size, self._tap_offset)

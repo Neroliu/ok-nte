@@ -38,6 +38,8 @@ OPENVINO_HEADLESS_SYNC_TIMEOUT_SEC = 6.0
 OPENVINO_MAX_CONSECUTIVE_SYNC_TIMEOUTS = 5
 HEADLESS_TARGET_ROI_TOP = 0.02
 HEADLESS_TARGET_ENEMY_TIMEOUT_SEC = 16.0
+HEADLESS_TARGET_ENEMY_TURN_WALL_CAP_SEC = 12.0
+HEADLESS_TARGET_ENEMY_SOUND_PAUSE_CAP_SEC = 6.0
 HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS = 2
 HEADLESS_TARGET_ENEMY_MAX_ATTEMPTS = 20
 HEADLESS_TARGET_ENEMY_POST_CLICK_SLEEP_SEC = 0.35
@@ -49,15 +51,17 @@ HEADLESS_COMBAT_ONCE_UNWEDGE_HOLD_SEC = 0.3
 HEADLESS_COMBAT_UNCERTAIN_MIN_SEC = 2.5
 HEADLESS_COMBAT_UNCERTAIN_LATENCY_MULT = 1.8
 HEADLESS_SKILL_TIME_OUT_SEC = 25.0
-HEADLESS_CLAIM_WAIT_TIMEOUT_SEC = 6.0
+HEADLESS_ANOMALY_COMBAT_REENTRY_MAX = 1
+HEADLESS_CLAIM_WAIT_TIMEOUT_SEC = 10.0
 HEADLESS_CLAIM_INTERACT_INTERVAL_SEC = 1.2
 HEADLESS_CLAIM_PULSE_MIN_SEC = 0.25
 HEADLESS_CLAIM_PULSE_MAX_SEC = 0.45
 HEADLESS_CLAIM_PULSE_YIELD_SEC = 0.06
-HEADLESS_CLAIM_WALK_TIMEOUT_SEC = 24.0
+HEADLESS_CLAIM_WALK_TIMEOUT_SEC = 28.0
 HEADLESS_CLAIM_STEPBACK_MAX_PULSES = 3
 HEADLESS_CLAIM_STEPBACK_HOLD_SEC = 0.25
 HEADLESS_CLAIM_LALT_FALLBACK_AFTER_F = 2
+HEADLESS_MAP_TELEPORT_TIMEOUT_SEC = 10.0
 
 
 def _has_cloud_red_health_bar(task: Any) -> bool:
@@ -1611,14 +1615,15 @@ def install_hooks(
                 target_model = getattr(self_task, "_TARGET_MODEL", "target")
                 is_passive = _is_passive_autocombat_task(self_task)
                 is_initial_entry = not bool(getattr(self_task, "_in_combat", False))
-                base_wall_cap = (
-                    HEADLESS_TARGET_ENEMY_TIMEOUT_SEC
-                    if is_initial_entry
-                    else min(HEADLESS_TARGET_ENEMY_TIMEOUT_SEC, 6.0)
-                )
-                effective_timeout = max(float(orig_timeout), base_wall_cap)
-                if turn:
-                    effective_timeout += 2.5
+                if is_initial_entry:
+                    base_wall_cap = HEADLESS_TARGET_ENEMY_TIMEOUT_SEC
+                    effective_timeout = max(float(orig_timeout), base_wall_cap)
+                    if turn:
+                        effective_timeout += 2.5
+                elif turn:
+                    effective_timeout = max(float(orig_timeout) + 2.5, HEADLESS_TARGET_ENEMY_TURN_WALL_CAP_SEC)
+                else:
+                    effective_timeout = max(float(orig_timeout), min(HEADLESS_TARGET_ENEMY_TIMEOUT_SEC, 6.0))
                 self_task.target_enemy_time_out = effective_timeout
 
                 def _openvino_ok() -> bool:
@@ -1700,12 +1705,24 @@ def install_hooks(
                     turn,
                     lv,
                 )
+                clock_obj = getattr(self_task, "clock", None)
+                now_fn = getattr(clock_obj, "now", None)
+                start_clock = float(now_fn()) if callable(now_fn) else time.monotonic()
                 timer = self_task.clock.timer(timeout=effective_timeout)
+                sound_pause_bonus = 0.0
                 attempts = 0
-                while attempts < HEADLESS_TARGET_ENEMY_MAX_ATTEMPTS and (
-                    attempts < HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS or not timer.expired()
-                ):
+                while attempts < HEADLESS_TARGET_ENEMY_MAX_ATTEMPTS:
+                    now_clock = float(now_fn()) if callable(now_fn) else time.monotonic()
+                    budget_expired = (
+                        (now_clock - start_clock) >= (effective_timeout + sound_pause_bonus)
+                        if sound_pause_bonus > 0.0
+                        else timer.expired()
+                    )
+                    if attempts >= HEADLESS_TARGET_ENEMY_MIN_ATTEMPTS and budget_expired:
+                        break
                     attempts += 1
+                    iter_start = float(now_fn()) if callable(now_fn) else time.monotonic()
+                    seq_before = int(getattr(self_task, "sound_action_seq", 0) or 0)
                     if self_task.is_in_team():
                         if turn:
                             self_task.send_key("a", down_time=0.1)
@@ -1718,6 +1735,16 @@ def install_hooks(
                             return True
                     else:
                         self_task.next_frame()
+                    seq_after = int(getattr(self_task, "sound_action_seq", 0) or 0)
+                    if seq_after > seq_before and sound_pause_bonus < HEADLESS_TARGET_ENEMY_SOUND_PAUSE_CAP_SEC:
+                        iter_elapsed = max(
+                            0.0,
+                            (float(now_fn()) if callable(now_fn) else time.monotonic()) - iter_start,
+                        )
+                        sound_pause_bonus = min(
+                            HEADLESS_TARGET_ENEMY_SOUND_PAUSE_CAP_SEC,
+                            sound_pause_bonus + iter_elapsed,
+                        )
                 ret = False
                 return False
             except BaseException:
@@ -2143,6 +2170,28 @@ def install_hooks(
             self_task.walk_until_combat(run=True, delay=1)
             self_task.combat_once()
 
+            # Guard against premature combat exit (e.g. target_enemy interrupted by dodge
+            # while enemies remain alive): re-enter combat_once() before hunting for a chest.
+            for reentry in range(HEADLESS_ANOMALY_COMBAT_REENTRY_MAX):
+                if _is_domain_exited(self_task, confirm_frame=False):
+                    break
+                has_chest = False
+                try:
+                    has_chest = bool(self_task.find_interac()) or bool(self_task.find_treasure())
+                except Exception:
+                    has_chest = False
+                if has_chest:
+                    break
+                if _has_visible_combat_enemy(self_task):
+                    logger.warning(
+                        "Headless anomaly combat re-entry (%d/%d): enemy UI still visible after combat_once()",
+                        reentry + 1,
+                        HEADLESS_ANOMALY_COMBAT_REENTRY_MAX,
+                    )
+                    self_task.combat_once()
+                    continue
+                break
+
             self_task.log_info("战斗结束，正在前往领取奖励")
 
             claim_started_at = time.monotonic()
@@ -2350,6 +2399,39 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping AnomalyPilgrimage reward claim guard hook: %s", e)
         installed["nte_pilgrimage_claim_guard"] = False
+
+    # 12. Give BaseNTETask.click_map_teleport extra headroom under headless cloud latency
+    #     so FountainTask map zoom/icon detection doesn't starve on its 5s default timeout.
+    try:
+        from src.tasks.BaseNTETask import BaseNTETask
+
+        orig_click_map_teleport = _ORIGINALS.get(
+            (BaseNTETask, "click_map_teleport"), BaseNTETask.click_map_teleport
+        )
+
+        def _headless_click_map_teleport(
+            self_task: Any,
+            box: Any,
+            zoom: Any = "low",
+            threshold: float = 0.7,
+            time_out: float = 5,
+        ) -> Any:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                time_out = max(float(time_out), HEADLESS_MAP_TELEPORT_TIMEOUT_SEC)
+            return orig_click_map_teleport(
+                self_task,
+                box,
+                zoom=zoom,
+                threshold=threshold,
+                time_out=time_out,
+            )
+
+        _patch(BaseNTETask, "click_map_teleport", _headless_click_map_teleport)
+        installed["nte_map_teleport_timeout"] = True
+    except Exception as e:
+        logger.debug("Skipping click_map_teleport timeout hook: %s", e)
+        installed["nte_map_teleport_timeout"] = False
 
     _ACTIVE = True
     return installed

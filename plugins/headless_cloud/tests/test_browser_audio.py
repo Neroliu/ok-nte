@@ -178,6 +178,7 @@ def test_sound_listener_end_to_end_dodge_and_counter_triggers(tmp_path: Path):
     cap._audio_listeners = []
     cap._audio_binding_page = None
     cap._audio_chunks_received = 0
+    cap._audio_forwarding = True
     cap.audio_capture_enabled = True
 
     dodge_event = threading.Event()
@@ -246,6 +247,7 @@ def test_runtime_services_sound_context_and_game_window_monitor():
     cap._audio_listeners = []
     cap._audio_binding_page = None
     cap._audio_chunks_received = 0
+    cap._audio_forwarding = True
     cap.audio_capture_enabled = True
 
     rs = None
@@ -590,6 +592,7 @@ def test_live_headless_chromium_webrtc_audio_capture(tmp_path: Path):
     src = BrowserWebRTCAudioCaptureSource(capture_getter=lambda: cap, queue_max=8, poll_interval=0.05)
 
     try:
+        assert cap._audio_forwarding is False
         cap.start_browser()
         assert cap.connected() is True
         assert src.start(ready_timeout=2.0) is True
@@ -645,7 +648,11 @@ def test_live_headless_chromium_webrtc_audio_capture(tmp_path: Path):
                 }"""
             )
 
-        cap.run_in_loop(_setup_webrtc_sender(), timeout=15.0)
+        init_tap_status = cap.run_in_loop(_setup_webrtc_sender(), timeout=15.0)
+        assert isinstance(init_tap_status, dict)
+        assert init_tap_status["forwarding"] is False
+        # Enable forwarding for active combat audio capture -> resumes AudioContext & streams PCM
+        cap.set_audio_forwarding(True, sync=True)
 
         collected: list[np.ndarray] = []
         deadline = time.monotonic() + 5.0
@@ -667,6 +674,18 @@ def test_live_headless_chromium_webrtc_audio_capture(tmp_path: Path):
         assert rms > 0.15
         assert peak > 0.3
         assert abs(dom_hz - 440.0) < 20.0, f"Expected ~440Hz tone, got {dom_hz:.1f}Hz"
+
+        # Disabling forwarding suspends AudioContext so Chromium does zero idle DSP outside combat
+        cap.set_audio_forwarding(False, sync=True)
+        deadline_susp = time.monotonic() + 2.0
+        suspended_state = None
+        while time.monotonic() < deadline_susp:
+            ps = (cap.get_audio_tap_status().get("page_status") or {})
+            suspended_state = ps.get("contextState")
+            if suspended_state == "suspended":
+                break
+            time.sleep(0.05)
+        assert suspended_state == "suspended", f"Expected suspended AudioContext, got {cap.get_audio_tap_status()}"
 
         # Verify AUDIO_TAP_STOP_JS cleanly marks the tap stopped without throwing
         stopped_ok = cap.evaluate_js(AUDIO_TAP_STOP_JS)
@@ -803,6 +822,8 @@ def test_live_headless_chromium_csp_script_processor_fallback_and_dodge_wav(tmp_
         status = cap.run_in_loop(_play_dodge_over_webrtc_with_csp(), timeout=20.0)
         assert isinstance(status, dict)
         assert status["mode"] == "script_processor", f"Expected ScriptProcessorNode fallback under strict CSP, got {status}"
+        assert status["forwarding"] is False
+        cap.set_audio_forwarding(True, sync=True)
 
         assert dodge_triggered.wait(timeout=5.0), (
             f"Live Chromium WebRTC dodge.wav did not trigger SoundListener! tap_status={cap.get_audio_tap_status()}"

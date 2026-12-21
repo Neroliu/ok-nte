@@ -79,7 +79,7 @@ AUDIO_TAP_INIT_JS = r"""() => {
 
   const state = {
     stopped: false,
-    forwarding: window.__oknteAudioForwarding !== false,
+    forwarding: window.__oknteAudioForwarding === true,
     ctx: null,
     mixGain: null,
     zeroGain: null,
@@ -146,8 +146,12 @@ AUDIO_TAP_INIT_JS = r"""() => {
   function ensureAudioGraph() {
     if (state.stopped) return Promise.resolve(false);
     if (state.ctx && state.processor) {
-      if (state.ctx.state === 'suspended') {
-        state.ctx.resume().catch(() => {});
+      if (state.forwarding) {
+        if (state.ctx.state === 'suspended') {
+          state.ctx.resume().catch(() => {});
+        }
+      } else if (state.ctx.state === 'running') {
+        state.ctx.suspend().catch(() => {});
       }
       return Promise.resolve(true);
     }
@@ -168,8 +172,12 @@ AUDIO_TAP_INIT_JS = r"""() => {
         }
       }
       const ctx = state.ctx;
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
+      if (state.forwarding) {
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+      } else if (ctx.state === 'running') {
+        ctx.suspend().catch(() => {});
       }
 
       if (!state.mixGain) {
@@ -335,8 +343,12 @@ AUDIO_TAP_INIT_JS = r"""() => {
         const source = state.ctx.createMediaStreamSource(stream);
         source.connect(state.mixGain);
         entry.source = source;
-        if (state.ctx.state === 'suspended') {
-          state.ctx.resume().catch(() => {});
+        if (state.forwarding) {
+          if (state.ctx.state === 'suspended') {
+            state.ctx.resume().catch(() => {});
+          }
+        } else if (state.ctx.state === 'running') {
+          state.ctx.suspend().catch(() => {});
         }
       } catch (e) {
         detachTrack(tid);
@@ -411,8 +423,12 @@ AUDIO_TAP_INIT_JS = r"""() => {
       }
     } catch (e) {}
 
-    if (state.ctx && state.ctx.state === 'suspended' && state.tracks.size > 0) {
-      state.ctx.resume().catch(() => {});
+    if (state.ctx) {
+      if (state.forwarding && state.ctx.state === 'suspended' && state.tracks.size > 0) {
+        state.ctx.resume().catch(() => {});
+      } else if (!state.forwarding && state.ctx.state === 'running') {
+        state.ctx.suspend().catch(() => {});
+      }
     }
   }
 
@@ -483,6 +499,18 @@ AUDIO_TAP_INIT_JS = r"""() => {
       const flag = Boolean(enabled);
       window.__oknteAudioForwarding = flag;
       state.forwarding = flag;
+      if (state.ctx) {
+        if (flag) {
+          if (state.ctx.state === 'suspended') {
+            state.ctx.resume().catch(() => {});
+          }
+        } else if (state.ctx.state === 'running') {
+          state.ctx.suspend().catch(() => {});
+        }
+      }
+      if (flag && !state.stopped) {
+        try { scan(); } catch (e) {}
+      }
       return state.forwarding;
     },
     scan,
