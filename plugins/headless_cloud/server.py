@@ -418,6 +418,10 @@ class HeadlessApiService:
                 )
                 st = self.runtime.login_cloud.login_status()
                 ok = bool(inj.get("ok")) and bool(st.get("logged_in"))
+                if ok:
+                    self.runtime.login_cloud.save_session_snapshot(account_tag=tag)
+                elif inj.get("ok") and isinstance(payload.get("cookies"), list) and payload.get("cookies"):
+                    self.runtime.login_cloud.save_cookies_snapshot(payload["cookies"], account_tag=tag)
                 return (200 if ok else 400), envelope(ok, st.get("message", ""), {**inj, **st})
 
             # Multimodal LLM vision

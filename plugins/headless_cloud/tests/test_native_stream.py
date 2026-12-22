@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import shutil
 import socket
+import sqlite3
 import struct
 import threading
 import time
@@ -44,13 +46,23 @@ from plugins.headless_cloud.native_stream import (
     CGMA_MAGIC_BE,
     CGMF_FORMAT_BGR24,
     CGMF_MAGIC_BE,
+    WANMEI_APP_ID,
+    WANMEI_APP_VERSION,
+    WANMEI_BID,
+    WANMEI_CHANNEL_ID,
+    WANMEI_ONE_APP_ID,
+    WANMEI_ONE_PLATFORM_ID_PC,
+    WANMEI_SDK_VERSION,
+    WELINK_CODEC_H264,
     NativeStreamAudioCaptureSource,
     NativeStreamCaptureMethod,
     NativeStreamInteraction,
     WanmeiCloudHttpClient,
     check_sidecar_health,
+    load_cookies_from_chromium_profile,
     parse_cgma_audio,
     parse_cgmf_frame,
+    parse_wanmei_user_info_quota,
 )
 from plugins.headless_cloud.runtime import HeadlessRuntime
 
@@ -84,21 +96,29 @@ class MockWanmeiServer:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.received_cookies: list[str] = []
 
-        # Configurable scenarios
+        # Configurable scenarios (matching live yh.wanmei.com/cloud/js/index-min.js)
         self.require_auth_cookie = True
         self.maintenance = False
+        self.auth_error_code = 10004
+        self.auth_error_message = "登录态失效"
+        self.isp_response_type = "CUCC"
         self.user_info_payload: dict[str, Any] = {
-            "uid": "10086123",
+            "userId": "10086123",
+            "remainedVipDuration": 0,
+            "remainedFreeDuration": 120,
+            "remainedRechargeDuration": 60,
+            "remainedDuration": 180,
+            "perDayFirstLoginGiveDuration": 15,
+        }
+        self.login_payload: dict[str, Any] = {
             "oneUid": "one_10086123",
             "oneToken": "tok_wanmei_abc",
             "clientIp": "198.51.100.42",
-            "hasPass": False,
-            "freeMinutes": 120,
-            "paidMinutes": 60,
         }
         self.nodes: list[dict[str, Any]] = [
-            {"nodeId": "node-bj-1", "name": "华北节点", "status": "online", "queueCount": 25},
-            {"nodeId": "node-sh-2", "name": "华东推荐节点", "status": "online", "recommend": True, "queueCount": 2},
+            {"node": 101, "nodeName": "华北节点", "nodeStatus": 2},
+            {"node": 202, "nodeName": "华东空闲节点", "nodeStatus": 0},
+            {"node": 303, "nodeName": "华南良好节点", "nodeStatus": 1},
         ]
         self.queue_polls_before_dispatch = 2
         self.start_calls = 0
@@ -106,9 +126,10 @@ class MockWanmeiServer:
         self.schedule_payload: dict[str, Any] = {
             "gsIp": "203.0.113.77",
             "webRtcPort": 19456,
-            "ispUrl": "https://paas-sdk.vlinkcloud.cn",
+            "codecType": "18",
+            "userId": "10086123",
+            "gsmToken": "gsm_tok_live_999",
             "packedData": "packed_base64_blob_xyz",
-            "sdpInfo": {"iceUfrag": "ufrag1", "icePwd": "pwd1"},
             "auth": "auth_sig_123",
             "verify": "verify_sig_456",
         }
@@ -151,6 +172,20 @@ class MockWanmeiServer:
                 parent.received_cookies.append(cookie_hdr)
                 parent.calls.append((method, path, params))
 
+                if path == "/sdk_api/web/getIsp":
+                    self._send_json(
+                        200,
+                        {
+                            "code": 200,
+                            "data": {"type": parent.isp_response_type, "city": "Shanghai", "region": "Shanghai"},
+                        },
+                    )
+                    return
+
+                if parent.require_auth_cookie and ("showLogon=" not in cookie_hdr and "logon=" not in cookie_hdr):
+                    self._send_json(200, {"code": parent.auth_error_code, "message": parent.auth_error_message})
+                    return
+
                 if path == "/cloud/game/initConfig":
                     if parent.maintenance:
                         self._send_json(
@@ -169,31 +204,18 @@ class MockWanmeiServer:
                         {
                             "code": 0,
                             "result": {
-                                "wsUrl": "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy",
-                                "ispUrl": "https://paas-sdk.vlinkcloud.cn",
-                                "aesKey": "mrdyqnlcx2n87iy9",
-                                "aesIv": "PwrdCloudGame000",
+                                "appTenantKey": "wanmei_yh_tenant_key",
+                                "appAccessDomain": parent.base_url,
+                                "firstGameGiveDuration": 60,
+                                "perDayFirstLoginGiveDuration": 15,
+                                "perDayResetTimePoint": 4,
                             },
                         },
                     )
-                    return
-
-                if parent.require_auth_cookie and ("showLogon=" not in cookie_hdr and "logon=" not in cookie_hdr):
-                    self._send_json(200, {"code": 10001, "message": "未登录或登录已过期"})
                     return
 
                 if path == "/cloud/game/login":
-                    self._send_json(
-                        200,
-                        {
-                            "code": 0,
-                            "result": {
-                                "oneToken": parent.user_info_payload.get("oneToken", "tok_wanmei_abc"),
-                                "oneUid": parent.user_info_payload.get("oneUid", "one_10086123"),
-                                "clientIp": parent.user_info_payload.get("clientIp", "198.51.100.42"),
-                            },
-                        },
-                    )
+                    self._send_json(200, {"code": 0, "result": dict(parent.login_payload)})
                     return
 
                 if path == "/cloud/game/getUserInfo":
@@ -201,10 +223,13 @@ class MockWanmeiServer:
                     return
 
                 if path == "/cloud/game/query/nodeList":
-                    self._send_json(200, {"code": 0, "result": {"nodeList": list(parent.nodes)}})
+                    self._send_json(200, {"code": 0, "result": list(parent.nodes)})
                     return
 
                 if path == "/cloud/game/start":
+                    if method != "GET":
+                        self._send_json(405, {"code": 405, "message": "method must be GET"})
+                        return
                     parent.start_calls += 1
                     if parent.start_calls <= parent.queue_polls_before_dispatch:
                         q_status = 9001 if parent.start_calls == 1 else 9002
@@ -235,6 +260,9 @@ class MockWanmeiServer:
                     return
 
                 if path == "/cloud/game/queue/quit":
+                    if method != "GET":
+                        self._send_json(405, {"code": 405, "message": "method must be GET"})
+                        return
                     parent.quit_queue_calls += 1
                     self._send_json(200, {"code": 0, "result": {"quit": True}})
                     return
@@ -641,31 +669,74 @@ def test_wanmei_cloud_http_client_login_quota_queue_dispatch_and_guards(tmp_path
         assert welink["gs_ip"] == "203.0.113.77"
         assert welink["webrtc_port"] == 19456
         assert welink["gs_url"] == "ws://203.0.113.77:19456"
-        assert welink["isp_url"] == "https://paas-sdk.vlinkcloud.cn"
+        assert welink["isp_url"] == wanmei.base_url
+        assert welink["tenant_key"] == "wanmei_yh_tenant_key"
         assert welink["packed_data"] == "packed_base64_blob_xyz"
-        assert welink["sdp_info"] == {"iceUfrag": "ufrag1", "icePwd": "pwd1"}
         assert welink["auth"] == "auth_sig_123"
         assert welink["verify"] == "verify_sig_456"
-        assert welink["onesdk_login"] == {
-            "aes_key": "mrdyqnlcx2n87iy9",
-            "aes_iv": "PwrdCloudGame000",
-            "token": "tok_wanmei_abc",
-            "user_id": "one_10086123",
-            "user_ip": "198.51.100.42",
-        }
-        # Verify recommended node was picked
-        start_call_params = [p for _, path, p in wanmei.calls if path == "/cloud/game/start"]
-        assert start_call_params and start_call_params[0]["nodeId"] == "node-sh-2"
+        # Client-built sdpInfo matching WelinkCloudGame 5.15.3 getSDPInfo()
+        assert welink["sdp_info"]["local"]["v"] == WANMEI_SDK_VERSION
+        assert welink["sdp_info"]["local"]["decode"] == WELINK_CODEC_H264
+        assert welink["sdp_info"]["local"]["screen_width"] == 1920
+        assert welink["sdp_info"]["local"]["screen_height"] == 1080
+        assert welink["sdp_info"]["user"]["u"] == "10086123"
+        assert welink["sdp_info"]["user"]["t"] == "gsm_tok_live_999"
+        assert welink["sdp_info"]["function"]["support_cmd_v2"] is True
+        # OneSDK login & live _t device_info
+        assert welink["onesdk_login"]["aes_key"] == "mrdyqnlcx2n87iy9"
+        assert welink["onesdk_login"]["aes_iv"] == "PwrdCloudGame000"
+        assert welink["onesdk_login"]["token"] == "tok_wanmei_abc"
+        assert welink["onesdk_login"]["user_id"] == "one_10086123"
+        assert welink["onesdk_login"]["user_ip"] == "198.51.100.42"
+        dev_info = welink["onesdk_login"]["device_info"]
+        assert dev_info["deviceSys"] == 6
+        assert dev_info["platformOS"] == WANMEI_ONE_PLATFORM_ID_PC
+        assert dev_info["channelMediaId"] == f"9_{WANMEI_CHANNEL_ID}"
+        assert dev_info["channelPlatform"] == "laohu_9"
 
-        # 2. Early no_playtime abort before nodeList/start
+        # Verify exact live HTTP methods & query/form params on all control-plane endpoints
+        login_calls = [(m, p) for m, path, p in wanmei.calls if path == "/cloud/game/login"]
+        assert login_calls and login_calls[0][0] == "POST"
+        assert login_calls[0][1]["oneAppId"] == str(WANMEI_ONE_APP_ID)
+        assert login_calls[0][1]["onePlatformId"] == str(WANMEI_ONE_PLATFORM_ID_PC)
+        assert login_calls[0][1]["userId"] == "10086123"
+        assert login_calls[0][1]["provider"] == "0"
+        assert login_calls[0][1]["version"] == WANMEI_APP_VERSION
+        assert login_calls[0][1]["sdkVersion"] == WANMEI_SDK_VERSION
+
+        ui_calls = [(m, p) for m, path, p in wanmei.calls if path == "/cloud/game/getUserInfo"]
+        assert ui_calls and ui_calls[0][0] == "GET" and ui_calls[0][1]["userId"] == "10086123"
+
+        nl_calls = [(m, p) for m, path, p in wanmei.calls if path == "/cloud/game/query/nodeList"]
+        assert nl_calls and nl_calls[0][0] == "GET" and nl_calls[0][1]["userId"] == "10086123"
+
+        # Verify GET /cloud/game/start with node=202 (nodeStatus=0 idle picked), clientSubmit & clientExt
+        start_calls = [(m, p) for m, path, p in wanmei.calls if path == "/cloud/game/start"]
+        assert start_calls and start_calls[0][0] == "GET"
+        sp = start_calls[0][1]
+        assert sp["node"] == "202"
+        assert sp["userId"] == "10086123"
+        assert sp["appId"] == str(WANMEI_APP_ID)
+        assert sp["bid"] == WANMEI_BID
+        cs = json.loads(sp["clientSubmit"])
+        assert cs["fps"] == 60
+        assert cs["resolution"] == "1920x1080"
+        assert cs["codecType"] == WELINK_CODEC_H264
+        assert cs["bitRate"] == 9000
+        biz = json.loads(cs["bizData"])
+        assert biz["clientVer"] == WANMEI_SDK_VERSION
+        assert biz["isOneLine"] == 1
+        ce = json.loads(sp["clientExt"])
+        assert ce["cmdLine"] == "-windowed  -ResX=1920 -ResY=1080"
+
+        # 2. Early no_playtime abort before nodeList/start using exact live getUserInfo keys
         wanmei.calls.clear()
         wanmei.user_info_payload = {
-            "uid": "10086123",
-            "oneUid": "one_10086123",
-            "oneToken": "tok_wanmei_abc",
-            "hasPass": False,
-            "freeMinutes": 0,
-            "paidMinutes": 0,
+            "userId": "10086123",
+            "remainedVipDuration": 0,
+            "remainedFreeDuration": 0,
+            "remainedRechargeDuration": 0,
+            "remainedDuration": 0,
         }
         client_zero = WanmeiCloudHttpClient.from_session_snapshot(snap, base_url=wanmei.base_url)
         try:
@@ -679,14 +750,14 @@ def test_wanmei_cloud_http_client_login_quota_queue_dispatch_and_guards(tmp_path
         finally:
             client_zero.close()
 
-        # 3. Queue cancel calls /cloud/game/queue/quit when stop_event is set
+        # 3. Queue cancel calls GET /cloud/game/queue/quit with node & userId when stop_event is set
+        wanmei.calls.clear()
         wanmei.user_info_payload = {
-            "uid": "10086123",
-            "oneUid": "one_10086123",
-            "oneToken": "tok_wanmei_abc",
-            "hasPass": True,
-            "passDaysLeft": 15,
-            "freeMinutes": 0,
+            "userId": "10086123",
+            "remainedVipDuration": 15,
+            "remainedFreeDuration": 0,
+            "remainedRechargeDuration": 0,
+            "remainedDuration": 0,
         }
         wanmei.start_calls = 0
         wanmei.quit_queue_calls = 0
@@ -702,10 +773,14 @@ def test_wanmei_cloud_http_client_login_quota_queue_dispatch_and_guards(tmp_path
             assert res_cancel["ok"] is False
             assert res_cancel["stopped"] is True
             assert wanmei.quit_queue_calls == 1
+            quit_calls = [(m, p) for m, path, p in wanmei.calls if path == "/cloud/game/queue/quit"]
+            assert quit_calls and quit_calls[0][0] == "GET"
+            assert quit_calls[0][1]["node"] == "202"
+            assert quit_calls[0][1]["userId"] == "10086123"
         finally:
             client_cancel.close()
 
-        # 4. Maintenance detection & missing auth cookie detection
+        # 4. Maintenance detection & live code=10004 / "登录态失效" auth error detection
         wanmei.maintenance = True
         client_maint = WanmeiCloudHttpClient.from_session_snapshot(snap, base_url=wanmei.base_url)
         try:
@@ -718,7 +793,9 @@ def test_wanmei_cloud_http_client_login_quota_queue_dispatch_and_guards(tmp_path
         client_no_auth = WanmeiCloudHttpClient(base_url=wanmei.base_url, cookies=[])
         try:
             with pytest.raises(CloudLoginRequiredError):
-                client_no_auth.login()
+                client_no_auth.init_config()
+            with pytest.raises(CloudLoginRequiredError):
+                client_no_auth.acquire_session_dispatch(poll_interval=0.05)
         finally:
             client_no_auth.close()
     finally:
@@ -1043,12 +1120,11 @@ def test_runtime_end_to_end_native_mode_no_chromium_and_browser_fallbacks(
 
         # 2. no_playtime in native mode -> EXIT_NO_PLAYTIME without creating a sidecar session or browser
         wanmei.user_info_payload = {
-            "uid": "10086123",
-            "oneUid": "one_10086123",
-            "oneToken": "tok_wanmei_abc",
-            "hasPass": False,
-            "freeMinutes": 0,
-            "paidMinutes": 0,
+            "userId": "10086123",
+            "remainedVipDuration": 0,
+            "remainedFreeDuration": 0,
+            "remainedRechargeDuration": 0,
+            "remainedDuration": 0,
         }
         rt_zero = HeadlessRuntime(settings_path=settings_path, configs_dir=configs_dir, logs_dir=logs_dir)
         rt_zero._native_http_client_factory = lambda account_tag, settings: WanmeiCloudHttpClient.from_session_snapshot(
@@ -1150,4 +1226,298 @@ def test_hooks_preserve_native_capture_and_route_device_manager_and_task_calls()
         uninstall_hooks()
         cap.close()
         sidecar.stop()
+
+
+def _encrypt_chromium_linux_v10(value: str, host_key: str, *, include_host_sha256: bool = False) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    key = hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, dklen=16)
+    iv = b" " * 16
+    raw = value.encode("utf-8")
+    if include_host_sha256:
+        raw = hashlib.sha256(host_key.encode("utf-8")).digest() + raw
+    pad_len = 16 - (len(raw) % 16)
+    padded = raw + bytes([pad_len] * pad_len)
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return b"v10" + enc.update(padded) + enc.finalize()
+
+
+def _create_mock_chromium_cookies_db(
+    profile_dir: Path,
+    rows: list[tuple[str, str, str, bytes, str, int, int, int]],
+    *,
+    meta_version: int = 24,
+) -> Path:
+    db_path = profile_dir / "Default" / "Cookies"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+        conn.execute("INSERT INTO meta (key, value) VALUES ('version', ?)", (str(meta_version),))
+        conn.execute(
+            """CREATE TABLE cookies (
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                encrypted_value BLOB NOT NULL,
+                path TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL
+            )"""
+        )
+        conn.executemany(
+            "INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def test_chromium_profile_cookies_fallback_plaintext_v10_and_v24_sha256(tmp_path: Path):
+    """Verify Native Mode loads existing Chromium cookies (plaintext + Linux v10 + v24 SHA256 prefix)."""
+    future_chrome_us = int((time.time() + 86400.0 + 11644473600.0) * 1_000_000)
+    expired_chrome_us = int((time.time() - 3600.0 + 11644473600.0) * 1_000_000)
+    uid_b64 = base64.b64encode(b"99887766").decode("ascii")
+    show_val = f"{uid_b64}|dXNlcg==|dG9rZW4="
+
+    profile_dir = tmp_path / "profiles" / "acc_chrome"
+    _create_mock_chromium_cookies_db(
+        profile_dir,
+        [
+            # Chromium >=130 v10 encrypted with 32-byte SHA256(host_key) prefix
+            (
+                ".wanmei.com",
+                "logon",
+                "",
+                _encrypt_chromium_linux_v10("secret_logon_v24", ".wanmei.com", include_host_sha256=True),
+                "/",
+                future_chrome_us,
+                1,
+                1,
+            ),
+            # Legacy Linux v10 encrypted without SHA256 prefix
+            (
+                ".wanmei.com",
+                "showLogon",
+                "",
+                _encrypt_chromium_linux_v10(show_val, ".wanmei.com", include_host_sha256=False),
+                "/",
+                0,  # session cookie
+                1,
+                0,
+            ),
+            # Plaintext wanmei cookie
+            ("id.wanmei.com", "JSESSIONID", "plain_jsess_1", b"", "/", future_chrome_us, 1, 1),
+            # Expired cookie (must be skipped)
+            (".wanmei.com", "expired_tok", "old", b"", "/", expired_chrome_us, 0, 0),
+            # Unrelated domain (must be filtered out)
+            (".example.com", "other", "val", b"", "/", future_chrome_us, 0, 0),
+        ],
+        meta_version=24,
+    )
+
+    loaded = load_cookies_from_chromium_profile(profile_dir)
+    by_name = {c["name"]: c for c in loaded}
+    assert set(by_name.keys()) == {"logon", "showLogon", "JSESSIONID"}
+    assert by_name["logon"]["value"] == "secret_logon_v24"
+    assert by_name["showLogon"]["value"] == show_val
+    assert by_name["JSESSIONID"]["value"] == "plain_jsess_1"
+
+    # HeadlessRuntime._build_native_http_client automatically falls back when snapshot JSON is absent!
+    configs_dir = tmp_path / "configs"
+    logs_dir = tmp_path / "logs"
+    rt = HeadlessRuntime(settings_path=configs_dir / "headless_cloud.json", configs_dir=configs_dir, logs_dir=logs_dir)
+    try:
+        client = rt._build_native_http_client(
+            "acc_chrome",
+            {"cloud": {"profile_root": str(tmp_path / "profiles")}, "maintenance": {}},
+        )
+        try:
+            assert client.has_auth_cookies() is True
+            assert client.uid == "99887766"
+            cookie_map = {c.name: c.value for c in client.session.cookies}
+            assert cookie_map["logon"] == "secret_logon_v24"
+            assert cookie_map["showLogon"] == show_val
+        finally:
+            client.close()
+    finally:
+        rt.shutdown()
+
+
+def test_wanmei_multi_isp_gsip_gsver5_gsport_and_live_quota_fields():
+    """Verify multi-ISP gsIp JSON array + getIsp + fallback, gsVer>=5 gsPort override, and live quota parsing."""
+    wanmei = MockWanmeiServer()
+    wanmei.queue_polls_before_dispatch = 0
+    wanmei.isp_response_type = "CUCC"
+    wanmei.schedule_payload = {
+        "gsIp": json.dumps(
+            [
+                {"type": "CTCC", "lineIp": "198.51.100.10"},
+                {"type": "CUCC", "lineIp": "198.51.100.20"},
+            ]
+        ),
+        "webRtcPort": 19456,
+        "gsVer": "5.2.1",
+        "gsPort": 29999,
+        "codecType": "18",
+        "userId": "10086123",
+        "gsmToken": "gsm_tok_v5",
+        "packedData": "packed_v5",
+        "auth": "a5",
+        "verify": "v5",
+    }
+    wanmei.start()
+    try:
+        uid_b64 = base64.b64encode(b"10086123").decode("ascii")
+        cookies = [
+            {"name": "showLogon", "value": f"{uid_b64}|u|t", "domain": ".wanmei.com", "path": "/"},
+            {"name": "logon", "value": "sec", "domain": ".wanmei.com", "path": "/"},
+        ]
+        client = WanmeiCloudHttpClient(base_url=wanmei.base_url, cookies=cookies)
+        try:
+            dispatch = client.acquire_session_dispatch(width=1920, height=1080, poll_interval=0.05)
+            welink = dispatch["welink"]
+            # Multi-ISP matched CUCC -> 198.51.100.20
+            assert welink["gs_ip"] == "198.51.100.20"
+            # gsVer 5.2.1 >= 5 -> gsPort 29999 overrides webRtcPort 19456
+            assert welink["webrtc_port"] == 29999
+            assert welink["gs_port"] == 29999
+            assert welink["gs_ver"] == "5.2.1"
+            assert welink["gs_url"] == "ws://198.51.100.20:29999"
+
+            # Fallback to first lineIp when getIsp endpoint is unreachable
+            dead_port = _alloc_free_port()
+            ip_fb, ip_list = client._resolve_welink_gs_ip(
+                wanmei.schedule_payload["gsIp"],
+                isp_url=f"http://127.0.0.1:{dead_port}",
+            )
+            assert ip_fb == "198.51.100.10"
+            assert len(ip_list) == 2
+        finally:
+            client.close()
+    finally:
+        wanmei.stop()
+
+    # Live getUserInfo quota parsing edge cases
+    q_vip = parse_wanmei_user_info_quota(
+        {"remainedVipDuration": 12, "remainedFreeDuration": 0, "remainedRechargeDuration": 0, "remainedDuration": 0}
+    )
+    assert q_vip["checked"] is True
+    assert q_vip["has_pass"] is True
+    assert q_vip["pass_days_left"] == 12
+    assert q_vip["can_play"] is True
+    assert q_vip["exhausted"] is False
+
+    q_zero = parse_wanmei_user_info_quota(
+        {"remainedVipDuration": 0, "remainedFreeDuration": 0, "remainedRechargeDuration": 0, "remainedDuration": 0}
+    )
+    assert q_zero["checked"] is True
+    assert q_zero["has_pass"] is False
+    assert q_zero["remaining_minutes"] == 0
+    assert q_zero["can_play"] is False
+    assert q_zero["exhausted"] is True
+
+    q_free = parse_wanmei_user_info_quota(
+        {"remainedVipDuration": 0, "remainedFreeDuration": 45, "remainedRechargeDuration": 15, "remainedDuration": 60}
+    )
+    assert q_free["checked"] is True
+    assert q_free["has_pass"] is False
+    assert q_free["free_minutes"] == 45
+    assert q_free["paid_minutes"] == 15
+    assert q_free["remaining_minutes"] == 60
+    assert q_free["can_play"] is True
+    assert q_free["exhausted"] is False
+
+
+def test_browserless_wanmei_login_submit_and_session_inject_save_snapshot(tmp_path: Path):
+    """Verify both wanmei_login_submit (no browser) and POST /api/cloudgame/session/inject persist snapshot JSON."""
+    from plugins.headless_cloud.server import HeadlessApiService
+
+    configs_dir = tmp_path / "configs"
+    logs_dir = tmp_path / "logs"
+    rt = HeadlessRuntime(settings_path=configs_dir / "headless_cloud.json", configs_dir=configs_dir, logs_dir=logs_dir)
+    try:
+        # 1. Browserless wanmei_login_submit saves configs/cloud_sessions/{tag}.json
+        uid_b64 = base64.b64encode(b"55667788").decode("ascii")
+        fake_cookies = [
+            {"name": "showLogon", "value": f"{uid_b64}|u|t", "domain": ".wanmei.com", "path": "/"},
+            {"name": "logon", "value": "logon_direct_val", "domain": ".wanmei.com", "path": "/"},
+        ]
+
+        class _FakePassportClient:
+            def login_by_sms(self, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "result": {},
+                    "cookies": fake_cookies,
+                    "cookie_names": ["showLogon", "logon"],
+                    "uid": "55667788",
+                }
+
+        fake_sess = type(
+            "_FakeSess",
+            (),
+            {
+                "client": _FakePassportClient(),
+                "cap_ticket": "cap1",
+                "expires_at": time.time() + 600.0,
+                "is_expired": False,
+            },
+        )()
+        rt.cloud.passport_store._sessions["sid1"] = fake_sess  # type: ignore[assignment]
+
+        res = rt.cloud.wanmei_login_submit(
+            session_id="sid1",
+            phone="13800138000",
+            sms_code="123456",
+            cap_ticket="cap1",
+            sec_code="sec1",
+            account_tag="direct_acc",
+            browser_starter=None,
+        )
+        assert res["ok"] is True
+        assert res["stage"] == "logged_in_cookies_ready"
+        assert res["snapshot_saved"] is True
+        snap_direct = configs_dir / "cloud_sessions" / "direct_acc.json"
+        assert snap_direct.is_file()
+        client_direct = WanmeiCloudHttpClient.from_session_snapshot(snap_direct)
+        try:
+            assert client_direct.has_auth_cookies() is True
+            assert client_direct.uid == "55667788"
+        finally:
+            client_direct.close()
+
+        # 2. POST /api/cloudgame/session/inject persists configs/cloud_sessions/{tag}.json
+        class _FakeCapture:
+            def connected(self) -> bool:
+                return True
+
+            def inject_storage_session(self, **_kw: Any) -> dict[str, Any]:
+                return {"ok": True}
+
+            def export_storage_state(self) -> dict[str, Any]:
+                return {"cookies": fake_cookies, "origins": []}
+
+        rt._browser_capture = _FakeCapture()  # type: ignore[assignment]
+        rt.cloud.login_status = lambda: {"ok": True, "logged_in": True, "message": "已登录", "uid": "55667788"}  # type: ignore[method-assign]
+        srv = HeadlessApiService(rt, access_token="")
+        status_code, body = srv.handle_json(
+            "POST",
+            "/api/cloudgame/session/inject",
+            body={"account_tag": "inject_acc", "cookies": fake_cookies},
+        )
+        assert status_code == 200
+        assert body["success"] is True
+        snap_inject = configs_dir / "cloud_sessions" / "inject_acc.json"
+        assert snap_inject.is_file()
+        client_inject = WanmeiCloudHttpClient.from_session_snapshot(snap_inject)
+        try:
+            assert client_inject.has_auth_cookies() is True
+            assert client_inject.uid == "55667788"
+        finally:
+            client_inject.close()
+    finally:
+        rt.shutdown()
 

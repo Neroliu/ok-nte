@@ -50,6 +50,7 @@ from plugins.headless_cloud.config_overlay import (
 from plugins.headless_cloud.headless_browser import (
     HeadlessBrowserCaptureMethod,
     ensure_loopback_no_proxy,
+    resolve_profile_dir,
     sanitize_account_tag,
 )
 from plugins.headless_cloud.hooks import (
@@ -652,9 +653,13 @@ class HeadlessRuntime:
             return self._native_http_client_factory(account_tag=account_tag, settings=settings)
         safe = sanitize_account_tag(account_tag)
         snapshot_path = self.cloud.sessions_dir / f"{safe}.json"
+        cloud_cfg = settings.get("cloud") or {}
+        profile_root = cloud_cfg.get("profile_root") or "cache/playwright_headless"
+        profile_dir = resolve_profile_dir(profile_root, safe)
         mcfg = settings.get("maintenance") or {}
-        return WanmeiCloudHttpClient.from_session_snapshot(
+        return WanmeiCloudHttpClient.from_persisted_auth(
             snapshot_path,
+            profile_dir=profile_dir,
             maintenance_keywords=mcfg.get("keywords"),
         )
 

@@ -1940,6 +1940,43 @@ class WanmeiCloudManager:
             logger.debug("Saving session snapshot failed: %s", e)
             return None
 
+    def save_cookies_snapshot(
+        self,
+        cookies: list[dict[str, Any]],
+        *,
+        account_tag: str = "default",
+        ttl_days: int = 30,
+    ) -> Path | None:
+        """Persist Playwright-format cookie dicts directly to ``configs/cloud_sessions/{tag}.json``."""
+        if not isinstance(cookies, list) or not cookies:
+            return None
+        try:
+            persist_exp = time.time() + max(1, int(ttl_days)) * 86400.0
+            prepared: list[dict[str, Any]] = []
+            for raw_c in cookies:
+                if not isinstance(raw_c, dict) or not raw_c.get("name"):
+                    continue
+                item = dict(raw_c)
+                raw_exp = item.get("expires")
+                try:
+                    exp_val = float(raw_exp) if raw_exp is not None else -1.0
+                except (TypeError, ValueError):
+                    exp_val = -1.0
+                if exp_val <= 0:
+                    item["expires"] = persist_exp
+                prepared.append(item)
+            if not prepared:
+                return None
+            safe = sanitize_account_tag(account_tag)
+            self.sessions_dir.mkdir(parents=True, exist_ok=True)
+            out = self.sessions_dir / f"{safe}.json"
+            payload = {"cookies": prepared, "origins": []}
+            out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            return out
+        except Exception as e:
+            logger.debug("Saving cookies snapshot failed: %s", e)
+            return None
+
     # ── Mode 1: NTEUID-style Direct Wanmei Passport SMS Login (official browser WanmeiCaptcha) ──
 
     def wanmei_login_prepare(self, session_id: str = "") -> dict[str, Any]:
@@ -2068,29 +2105,7 @@ class WanmeiCloudManager:
             with self._lock:
                 self.uid = uid
 
-        # Ensure headless Chromium is running so we can persist cookies into its Profile
-        cap = self._capture()
-        if (cap is None or not cap.connected()) and callable(browser_starter):
-            browser_starter(account_tag)
-            cap = self._capture()
-
-        if cap is None or not cap.connected():
-            self.passport_store.remove(session_id)
-            return self._login_result(
-                True,
-                True,
-                "logged_in_cookies_ready",
-                "完美通行证登录成功（浏览器尚未启动，请启动浏览器后重新登录或注入 Cookie）",
-                uid=uid,
-                cookie_names=auth_res["cookie_names"],
-                cookies_injected=False,
-            )
-
-        cur_url = str(cap.get_current_url() or "")
-        target_url = str(((self._settings_getter() or {}).get("cloud") or {}).get("url") or DEFAULT_CLOUD_URL)
-        on_cloud_page = "yh.wanmei.com" in cur_url.lower()
-
-        # Ensure all Wanmei auth cookies have a future expires so Chromium persists them across restarts
+        # Ensure all Wanmei auth cookies have a future expires so Chromium / Native Mode persist them
         persist_exp = time.time() + 30.0 * 86400.0
         persistent_cookies: list[dict[str, Any]] = []
         for raw_c in cookies or []:
@@ -2105,6 +2120,30 @@ class WanmeiCloudManager:
             if exp_val <= 0:
                 item["expires"] = persist_exp
             persistent_cookies.append(item)
+
+        # Ensure headless Chromium is running so we can persist cookies into its Profile
+        cap = self._capture()
+        if (cap is None or not cap.connected()) and callable(browser_starter):
+            browser_starter(account_tag)
+            cap = self._capture()
+
+        if cap is None or not cap.connected():
+            snap_path = self.save_cookies_snapshot(persistent_cookies, account_tag=account_tag)
+            self.passport_store.remove(session_id)
+            return self._login_result(
+                True,
+                True,
+                "logged_in_cookies_ready",
+                "完美通行证登录成功，会话快照已保存（浏览器未启动，原生模式可直接使用）",
+                uid=uid,
+                cookie_names=auth_res["cookie_names"],
+                cookies_injected=False,
+                snapshot_saved=bool(snap_path),
+            )
+
+        cur_url = str(cap.get_current_url() or "")
+        target_url = str(((self._settings_getter() or {}).get("cloud") or {}).get("url") or DEFAULT_CLOUD_URL)
+        on_cloud_page = "yh.wanmei.com" in cur_url.lower()
 
         inj = cap.inject_storage_session(cookies=persistent_cookies, reload=on_cloud_page)
         if not inj.get("ok"):

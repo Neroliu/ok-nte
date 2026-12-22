@@ -19,13 +19,22 @@ Provides drop-in replacements for the Playwright browser stack when
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import os
 import queue
+import re
+import secrets
+import shutil
+import sqlite3
 import struct
+import sys
+import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -71,17 +80,34 @@ from plugins.headless_cloud.wanmei_cloud import (
 
 logger = logging.getLogger("headless_cloud.native_stream")
 
-# Wanmei Cloud Gaming (异环) control-plane constants
+# Wanmei Cloud Gaming (异环) control-plane constants (verified against live yh.wanmei.com/cloud/js/index-min.js)
 WANMEI_APP_ID = 10607
 WANMEI_ONE_APP_ID = 1289
+WANMEI_ONE_PLATFORM_ID_PC = 22
 WANMEI_CHANNEL_ID = 6800
+WANMEI_PROVIDER = 0
 WANMEI_BID = "com.pwrd.cloud.yh.laohuweb"
+WANMEI_APP_VERSION = "1.1.5"
+WANMEI_SDK_VERSION = "5.15.3.260622023945-wlweb-release"
+WANMEI_DEVICE_SYS = 6
+WANMEI_DEVICE_TYPE = "Windows"
+WANMEI_DEVICE_MODEL = "Chrome/131.0.0.0 Safari/537.36"
+WANMEI_DEVICE_NAME = "Chrome/131.0.0.0"
 WANMEI_QUEUE_STATUS_CODES = frozenset({9001, 9002})
+WANMEI_AUTH_ERROR_CODES = frozenset({-1, 401, 403, 1001, 10001, 10004})
 
 WELINK_DEFAULT_WS_URL = "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy"
 WELINK_DEFAULT_ISP_URL = "https://paas-sdk.vlinkcloud.cn"
+WELINK_CODEC_H264 = 18
+WELINK_DEFAULT_FPS = 60
+WELINK_DEFAULT_BITRATE = 9000
 ONESDK_DEFAULT_AES_KEY = "mrdyqnlcx2n87iy9"
 ONESDK_DEFAULT_AES_IV = "PwrdCloudGame000"
+
+# Chromium epoch offset: seconds between 1601-01-01 and 1970-01-01
+_CHROMIUM_EPOCH_OFFSET_SEC = 11644473600.0
+_CHROMIUM_LINUX_V10_KEY = hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, dklen=16)
+_CHROMIUM_LINUX_V10_IV = b" " * 16
 
 # cgm-webrtc binary frame / audio wire protocol
 CGMF_MAGIC_BE = b"CGMF"  # 0x43474D46 big-endian / ASCII
@@ -97,6 +123,9 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AUTH_ERROR_MARKERS = (
     "未登录",
     "登录失效",
+    "登录态失效",
+    "登录态已失效",
+    "登录状态失效",
     "登录已过期",
     "请先登录",
     "请重新登录",
@@ -287,6 +316,320 @@ def _first_present(d: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return None
 
 
+def _strip_pkcs7_padding(data: bytes, block_size: int = 16) -> bytes:
+    if not data or len(data) % block_size != 0:
+        return data
+    pad_len = data[-1]
+    if 1 <= pad_len <= block_size and all(b == pad_len for b in data[-pad_len:]):
+        return data[:-pad_len]
+    return data
+
+
+def _decrypt_chromium_linux_v10(ciphertext: bytes, host_key: str, *, meta_version: int = 0) -> str | None:
+    """Decrypt Chromium Linux ``v10``/``v11`` AES-128-CBC (PBKDF2 ``peanuts``) cookie value."""
+    if not ciphertext or len(ciphertext) % 16 != 0:
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        decryptor = Cipher(
+            algorithms.AES(_CHROMIUM_LINUX_V10_KEY),
+            modes.CBC(_CHROMIUM_LINUX_V10_IV),
+        ).decryptor()
+        plain = decryptor.update(ciphertext) + decryptor.finalize()
+        plain = _strip_pkcs7_padding(plain, 16)
+    except Exception:
+        return None
+
+    # Chromium >= 130 (cookie DB meta version >= 24) prepends SHA-256(host_key) before the value.
+    if len(plain) >= 32 and host_key:
+        expected_hash = hashlib.sha256(host_key.encode("utf-8")).digest()
+        if plain[:32] == expected_hash:
+            plain = plain[32:]
+        elif meta_version >= 24:
+            # Some Chromium builds hash the stripped domain without leading dot; check that too.
+            alt_hash = hashlib.sha256(host_key.lstrip(".").encode("utf-8")).digest()
+            if plain[:32] == alt_hash:
+                plain = plain[32:]
+
+    try:
+        return plain.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _decrypt_chromium_windows_cookie(
+    encrypted_value: bytes,
+    local_state_path: Path | None,
+    host_key: str,
+    *,
+    meta_version: int = 0,
+) -> str | None:
+    """Best-effort Windows Chromium DPAPI / AES-256-GCM cookie decryption."""
+    if sys.platform != "win32" or not encrypted_value:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        def _dpapi_unprotect(blob_bytes: bytes) -> bytes | None:
+            buf = ctypes.create_string_buffer(blob_bytes, len(blob_bytes))
+            in_blob = _DATA_BLOB(len(blob_bytes), buf)
+            out_blob = _DATA_BLOB()
+            if not ctypes.windll.crypt32.CryptUnprotectData(
+                ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+            ):
+                return None
+            try:
+                return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            finally:
+                ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+
+        if encrypted_value[:3] in (b"v10", b"v11") and local_state_path and local_state_path.is_file():
+            raw_state = json.loads(local_state_path.read_text(encoding="utf-8"))
+            enc_key_b64 = ((raw_state.get("os_crypt") or {}).get("encrypted_key") or "").strip()
+            if enc_key_b64:
+                enc_key = base64.b64decode(enc_key_b64)
+                if enc_key.startswith(b"DPAPI"):
+                    enc_key = enc_key[5:]
+                master_key = _dpapi_unprotect(enc_key)
+                if master_key and len(encrypted_value) > 15:
+                    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+                    nonce = encrypted_value[3:15]
+                    ct_and_tag = encrypted_value[15:]
+                    plain = AESGCM(master_key).decrypt(nonce, ct_and_tag, None)
+                    if len(plain) >= 32 and host_key:
+                        expected_hash = hashlib.sha256(host_key.encode("utf-8")).digest()
+                        if plain[:32] == expected_hash or (
+                            meta_version >= 24
+                            and plain[:32] == hashlib.sha256(host_key.lstrip(".").encode("utf-8")).digest()
+                        ):
+                            plain = plain[32:]
+                    return plain.decode("utf-8")
+        else:
+            plain = _dpapi_unprotect(encrypted_value)
+            if plain is not None:
+                return plain.decode("utf-8")
+    except Exception:
+        return None
+    return None
+
+
+def _decrypt_chromium_cookie_value(
+    plain_value: Any,
+    encrypted_value: Any,
+    host_key: str,
+    *,
+    meta_version: int = 0,
+    local_state_path: Path | None = None,
+) -> str:
+    if isinstance(plain_value, str) and plain_value:
+        return plain_value
+    if not encrypted_value:
+        return ""
+    if isinstance(encrypted_value, memoryview):
+        raw = encrypted_value.tobytes()
+    elif isinstance(encrypted_value, (bytes, bytearray)):
+        raw = bytes(encrypted_value)
+    elif isinstance(encrypted_value, str):
+        return encrypted_value
+    else:
+        return ""
+
+    if not raw:
+        return ""
+    prefix = raw[:3]
+    if prefix in (b"v10", b"v11"):
+        if sys.platform == "win32":
+            dec_win = _decrypt_chromium_windows_cookie(
+                raw, local_state_path, host_key, meta_version=meta_version
+            )
+            if dec_win is not None:
+                return dec_win
+        dec_linux = _decrypt_chromium_linux_v10(raw[3:], host_key, meta_version=meta_version)
+        if dec_linux is not None:
+            return dec_linux
+        return ""
+    # Plaintext bytes stored in encrypted_value (or Windows legacy DPAPI)
+    if sys.platform == "win32":
+        dec_win = _decrypt_chromium_windows_cookie(
+            raw, local_state_path, host_key, meta_version=meta_version
+        )
+        if dec_win is not None:
+            return dec_win
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
+def _find_chromium_cookies_db(profile_dir: str | Path) -> Path | None:
+    root = Path(profile_dir)
+    if not root.exists():
+        return None
+    if root.is_file():
+        return root
+    for rel in (
+        Path("Default") / "Cookies",
+        Path("Default") / "Network" / "Cookies",
+        Path("Network") / "Cookies",
+        Path("Cookies"),
+    ):
+        candidate = root / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_cookies_from_chromium_profile(
+    profile_dir: str | Path,
+    *,
+    domains: tuple[str, ...] = ("wanmei.com",),
+) -> list[dict[str, Any]]:
+    """Read cookies for ``domains`` from a Chromium profile SQLite ``Cookies`` database.
+
+    Safely copies the SQLite file (plus ``-wal`` / ``-shm`` if present) into a temporary
+    directory so reading never blocks or corrupts a running Chromium instance. Supports
+    plaintext values, Linux Chromium headless ``v10``/``v11`` AES-128-CBC (``peanuts``
+    PBKDF2-SHA1 1-iter) with Chromium >=130 (meta v24+) SHA-256 host-key prefix stripping,
+    and best-effort Windows DPAPI/AES-GCM decryption.
+    """
+    db_path = _find_chromium_cookies_db(profile_dir)
+    if db_path is None:
+        return []
+
+    root = Path(profile_dir)
+    local_state_path = (root / "Local State") if (root / "Local State").is_file() else None
+    domain_filters = tuple(d.lstrip(".").lower() for d in domains if d)
+    now = time.time()
+    out: list[dict[str, Any]] = []
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="oknte_cookies_") as tmp_dir:
+            tmp_db = Path(tmp_dir) / "Cookies"
+            shutil.copy2(db_path, tmp_db)
+            for suffix in ("-wal", "-shm", "-journal"):
+                side = db_path.parent / (db_path.name + suffix)
+                if side.is_file():
+                    try:
+                        shutil.copy2(side, Path(tmp_dir) / (tmp_db.name + suffix))
+                    except OSError:
+                        pass
+
+            conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True, timeout=2.0)
+            try:
+                cur = conn.cursor()
+                meta_version = 0
+                try:
+                    row = cur.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+                    if row and row[0] is not None:
+                        meta_version = int(row[0])
+                except Exception:
+                    meta_version = 0
+
+                rows = cur.execute(
+                    "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly "
+                    "FROM cookies"
+                ).fetchall()
+            finally:
+                conn.close()
+    except Exception as exc:
+        logger.debug("Reading Chromium cookies DB %s failed: %s", db_path, exc)
+        return []
+
+    for host_key, name, plain_val, enc_val, path, expires_utc, is_secure, is_httponly in rows:
+        host = str(host_key or "").strip()
+        cname = str(name or "").strip()
+        if not host or not cname:
+            continue
+        host_clean = host.lstrip(".").lower()
+        if domain_filters and not any(
+            host_clean == dom or host_clean.endswith("." + dom) for dom in domain_filters
+        ):
+            continue
+
+        exp_unix = -1.0
+        if expires_utc:
+            try:
+                raw_exp = int(expires_utc)
+                if raw_exp > 0:
+                    exp_unix = (raw_exp / 1_000_000.0) - _CHROMIUM_EPOCH_OFFSET_SEC
+                    if exp_unix > 0 and exp_unix < now:
+                        continue
+            except (TypeError, ValueError):
+                exp_unix = -1.0
+
+        val = _decrypt_chromium_cookie_value(
+            plain_val,
+            enc_val,
+            host,
+            meta_version=meta_version,
+            local_state_path=local_state_path,
+        )
+        if not val:
+            continue
+
+        entry: dict[str, Any] = {
+            "name": cname,
+            "value": val,
+            "domain": host,
+            "path": str(path or "/"),
+            "secure": bool(is_secure),
+            "httpOnly": bool(is_httponly),
+        }
+        if exp_unix > 0:
+            entry["expires"] = exp_unix
+        out.append(entry)
+
+    return out
+
+
+def _extract_device_model_from_ua(user_agent: str) -> str:
+    ua = str(user_agent or "").strip()
+    if not ua:
+        return WANMEI_DEVICE_MODEL
+    m = re.search(r"\)(?!.*\))\s*(.+)$", ua)
+    val = m.group(1).strip() if m and m.group(1) else ua
+    return val[-63:] if len(val) > 63 else val
+
+
+def _extract_device_name_from_ua(user_agent: str) -> str:
+    ua = str(user_agent or "").strip()
+    if not ua:
+        return WANMEI_DEVICE_NAME
+    for pat in (r"Edg/[\d.]+", r"Chrome/[\d.]+", r"Chromium/[\d.]+", r"Firefox/[\d.]+"):
+        m = re.search(pat, ua, re.IGNORECASE)
+        if m:
+            return m.group(0)
+    return WANMEI_DEVICE_NAME
+
+
+def _extract_device_id_from_snapshot(raw_snapshot: Any) -> str:
+    """Extract persisted ``10607-cyh-deviceid`` from Playwright storage_state origins if present."""
+    if not isinstance(raw_snapshot, dict):
+        return ""
+    origins = raw_snapshot.get("origins")
+    if not isinstance(origins, list):
+        return ""
+    target_key = f"{WANMEI_APP_ID}-cyh-deviceid"
+    for origin in origins:
+        if not isinstance(origin, dict):
+            continue
+        ls = origin.get("localStorage")
+        if not isinstance(ls, list):
+            continue
+        for item in ls:
+            if isinstance(item, dict) and item.get("name") == target_key:
+                val = str(item.get("value") or "").strip().strip('"')
+                if val:
+                    return val
+    return ""
+
+
 def parse_wanmei_user_info_quota(info: dict[str, Any]) -> dict[str, Any]:
     """Convert a ``cloud/game/getUserInfo`` JSON result into the unified ``cloud_quota`` schema."""
     quota = default_cloud_quota(supported=True)
@@ -302,10 +645,22 @@ def parse_wanmei_user_info_quota(info: dict[str, Any]) -> dict[str, Any]:
                 merged.setdefault(k, v)
 
     # 1. Pass / VIP detection
+    # Live yh.wanmei.com/cloud/js/index-min.js uses ``remainedVipDuration`` (remaining VIP pass days, > 0 => active).
     has_pass: bool | None = None
     pass_name = str(_first_present(merged, ("passName", "pass_name", "cardName", "vipName")) or "").strip()
     pass_days_left = _coerce_nonneg_int(
-        _first_present(merged, ("passDaysLeft", "pass_days_left", "cardRemainDays", "passDays", "vipDays", "remainDays"))
+        _first_present(
+            merged,
+            (
+                "remainedVipDuration",
+                "passDaysLeft",
+                "pass_days_left",
+                "cardRemainDays",
+                "passDays",
+                "vipDays",
+                "remainDays",
+            ),
+        )
     )
     pass_expire_text = str(
         _first_present(merged, ("passExpireText", "pass_expire_text", "cardExpireTime", "vipEndTime", "passExpireTime"))
@@ -346,18 +701,27 @@ def parse_wanmei_user_info_quota(info: dict[str, Any]) -> dict[str, Any]:
     if pass_days_left is not None and pass_days_left > 0 and not pass_expire_text:
         pass_expire_text = f"剩余{pass_days_left}天"
 
-    # 2. Playtime extraction (explicit *_seconds vs *_minutes vs generic *Time)
+    # 2. Playtime extraction
+    # Live yh.wanmei.com/cloud/js/index-min.js returns minutes in:
+    #   ``remainedFreeDuration``, ``remainedRechargeDuration``, ``remainedDuration``
     time_unit = str(merged.get("timeUnit") or merged.get("time_unit") or "").strip().lower()
     generic_is_seconds = time_unit in ("s", "sec", "secs", "second", "seconds")
 
-    free_minutes = _coerce_nonneg_int(_first_present(merged, ("freeMinutes", "free_minutes", "freeMin")))
+    free_minutes = _coerce_nonneg_int(
+        _first_present(merged, ("remainedFreeDuration", "freeMinutes", "free_minutes", "freeMin"))
+    )
     if free_minutes is None:
         free_minutes = _seconds_to_minutes(_first_present(merged, ("freeSeconds", "free_seconds", "freeSec")))
     if free_minutes is None:
         raw_free = _first_present(merged, ("freeTime", "freeDuration", "dailyFreeTime", "giftTime"))
         free_minutes = _seconds_to_minutes(raw_free) if generic_is_seconds else _coerce_nonneg_int(raw_free)
 
-    paid_minutes = _coerce_nonneg_int(_first_present(merged, ("paidMinutes", "paid_minutes", "payMinutes", "paidMin")))
+    paid_minutes = _coerce_nonneg_int(
+        _first_present(
+            merged,
+            ("remainedRechargeDuration", "paidMinutes", "paid_minutes", "payMinutes", "paidMin"),
+        )
+    )
     if paid_minutes is None:
         paid_minutes = _seconds_to_minutes(_first_present(merged, ("paidSeconds", "paid_seconds", "paySeconds", "paidSec")))
     if paid_minutes is None:
@@ -365,7 +729,17 @@ def parse_wanmei_user_info_quota(info: dict[str, Any]) -> dict[str, Any]:
         paid_minutes = _seconds_to_minutes(raw_paid) if generic_is_seconds else _coerce_nonneg_int(raw_paid)
 
     remaining_minutes = _coerce_nonneg_int(
-        _first_present(merged, ("remainingMinutes", "remaining_minutes", "remainMinutes", "totalMinutes", "leftMinutes"))
+        _first_present(
+            merged,
+            (
+                "remainedDuration",
+                "remainingMinutes",
+                "remaining_minutes",
+                "remainMinutes",
+                "totalMinutes",
+                "leftMinutes",
+            ),
+        )
     )
     if remaining_minutes is None:
         remaining_minutes = _seconds_to_minutes(
@@ -444,8 +818,13 @@ class WanmeiCloudHttpClient:
         cookies: list[dict[str, Any]] | dict[str, Any] | None = None,
         app_id: int = WANMEI_APP_ID,
         one_app_id: int = WANMEI_ONE_APP_ID,
+        one_platform_id: int = WANMEI_ONE_PLATFORM_ID_PC,
         channel_id: int = WANMEI_CHANNEL_ID,
+        provider: int = WANMEI_PROVIDER,
         bid: str = WANMEI_BID,
+        app_version: str = WANMEI_APP_VERSION,
+        sdk_version: str = WANMEI_SDK_VERSION,
+        device_id: str = "",
         timeout: float = 15.0,
         user_agent: str = DEFAULT_USER_AGENT,
         maintenance_keywords: list[str] | tuple[str, ...] | None = None,
@@ -453,8 +832,17 @@ class WanmeiCloudHttpClient:
         self.base_url = str(base_url or WANMEI_ID_ORIGIN).strip().rstrip("/")
         self.app_id = int(app_id)
         self.one_app_id = int(one_app_id)
+        self.one_platform_id = int(one_platform_id)
         self.channel_id = int(channel_id)
+        self.provider = int(provider)
         self.bid = str(bid or WANMEI_BID)
+        self.app_version = str(app_version or WANMEI_APP_VERSION)
+        self.sdk_version = str(sdk_version or WANMEI_SDK_VERSION)
+        self.device_sys = WANMEI_DEVICE_SYS
+        self.device_type = WANMEI_DEVICE_TYPE
+        self.device_model = _extract_device_model_from_ua(user_agent)
+        self.device_name = _extract_device_name_from_ua(user_agent)
+        self.device_id = str(device_id or "").strip() or f"yhweb_{secrets.token_hex(4)}"
         self.timeout = max(1.0, float(timeout))
         self.maintenance_keywords = list(maintenance_keywords or DEFAULT_MAINTENANCE_KEYWORDS)
 
@@ -464,7 +852,7 @@ class WanmeiCloudHttpClient:
         self.session.headers.update(
             {
                 "User-Agent": user_agent,
-                "Accept": "application/json, text/plain, */*",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
                 "Origin": WANMEI_CLOUD_ORIGIN,
                 "Referer": WANMEI_CLOUD_REFERER,
                 "X-Requested-With": "XMLHttpRequest",
@@ -476,6 +864,7 @@ class WanmeiCloudHttpClient:
         self.one_token: str = ""
         self.one_uid: str = ""
         self.client_ip: str = ""
+        self.tenant_key: str = ""
         self.ws_url: str = WELINK_DEFAULT_WS_URL
         self.isp_url: str = WELINK_DEFAULT_ISP_URL
         self.aes_key: str = ONESDK_DEFAULT_AES_KEY
@@ -497,22 +886,58 @@ class WanmeiCloudHttpClient:
     def from_session_snapshot(
         cls,
         snapshot_path: str | Path,
+        *,
+        profile_dir: str | Path | None = None,
         **kwargs: Any,
     ) -> "WanmeiCloudHttpClient":
         path = Path(snapshot_path)
-        if not path.is_file():
-            raise CloudLoginRequiredError(
-                f"未找到已保存的完美云游戏会话快照 ({path.name})，请先登录账号"
-            )
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise CloudLoginRequiredError(f"读取完美云游戏会话快照失败: {exc}") from exc
+        snapshot_err: str | None = None
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                cookies: Any = raw.get("cookies") if isinstance(raw, dict) else raw
+                if isinstance(cookies, list) and cookies:
+                    dev_id = kwargs.get("device_id") or _extract_device_id_from_snapshot(raw)
+                    kw = dict(kwargs)
+                    if dev_id:
+                        kw["device_id"] = dev_id
+                    client = cls(cookies=cookies, **kw)
+                    if client.has_auth_cookies():
+                        return client
+                    client.close()
+                    snapshot_err = "完美云游戏会话快照缺少有效登录 Cookie（showLogon / logon）"
+                else:
+                    snapshot_err = "完美云游戏会话快照缺少有效 Cookie"
+            except Exception as exc:
+                snapshot_err = f"读取完美云游戏会话快照失败: {exc}"
+        else:
+            snapshot_err = f"未找到已保存的完美云游戏会话快照 ({path.name})"
 
-        cookies: Any = raw.get("cookies") if isinstance(raw, dict) else raw
-        if not isinstance(cookies, list) or not cookies:
-            raise CloudLoginRequiredError("完美云游戏会话快照缺少有效 Cookie，请重新登录")
-        return cls(cookies=cookies, **kwargs)
+        if profile_dir is not None:
+            chrome_cookies = load_cookies_from_chromium_profile(profile_dir, domains=("wanmei.com",))
+            if chrome_cookies:
+                client = cls(cookies=chrome_cookies, **kwargs)
+                if client.has_auth_cookies():
+                    logger.info(
+                        "Loaded %d persisted Wanmei cookie(s) from Chromium profile %s",
+                        len(chrome_cookies),
+                        profile_dir,
+                    )
+                    return client
+                client.close()
+
+        raise CloudLoginRequiredError(f"{snapshot_err}，请先登录账号")
+
+    @classmethod
+    def from_persisted_auth(
+        cls,
+        snapshot_path: str | Path,
+        *,
+        profile_dir: str | Path | None = None,
+        **kwargs: Any,
+    ) -> "WanmeiCloudHttpClient":
+        """Load persisted ``.wanmei.com`` cookies from snapshot JSON with Chromium SQLite fallback."""
+        return cls.from_session_snapshot(snapshot_path, profile_dir=profile_dir, **kwargs)
 
     def load_cookies(self, cookies: list[dict[str, Any]] | dict[str, Any]) -> int:
         """Load Playwright cookie dicts, storage_state dict, or ``{name: value}`` mapping."""
@@ -568,12 +993,38 @@ class WanmeiCloudHttpClient:
         names = {str(c.name).lower() for c in self.session.cookies}
         return bool(names & {"showlogon", "logon"})
 
+    def _effective_uid(self) -> str:
+        return str(self.uid or self.one_uid or "").strip()
+
+    def _build_device_info(self) -> dict[str, Any]:
+        """Build the ``_t`` deviceInfo payload returned by ``yh.wanmei.com/cloud`` for ``onesdkGetDeviceInfo``."""
+        return {
+            "deviceId": self.device_id,
+            "deviceModel": self.device_model,
+            "deviceSys": self.device_sys,
+            "platformOS": self.one_platform_id,
+            "deviceRAM": 8192,
+            "channelMediaId": f"9_{self.channel_id}",
+            "channelPlatform": "laohu_9",
+            "gameDeviceModel": self.device_model,
+        }
+
     def _common_params(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Assemble the common ``Ce()`` parameters sent by live ``yh.wanmei.com/cloud/js/index-min.js``."""
         params: dict[str, Any] = {
             "appId": self.app_id,
-            "oneAppId": self.one_app_id,
-            "channelId": self.channel_id,
+            "deviceId": self.device_id,
             "bid": self.bid,
+            "provider": self.provider,
+            "channelId": self.channel_id,
+            "version": self.app_version,
+            "sdkVersion": self.sdk_version,
+            "env": 0,
+            "deviceModel": self.device_model,
+            "deviceSys": self.device_sys,
+            "deviceType": self.device_type,
+            "deviceName": self.device_name,
+            "t": int(time.time() * 1000),
         }
         if extra:
             for k, v in extra.items():
@@ -589,7 +1040,13 @@ class WanmeiCloudHttpClient:
         msg_lower = msg.lower()
         if any(m in msg or m in msg_lower for m in _NO_PLAYTIME_ERROR_MARKERS):
             raise CloudPlaytimeExhaustedError(msg or CLOUD_NO_PLAYTIME_MESSAGE, cloud_quota=self.last_quota)
-        if code in (-1, 401, 403, 1001, 10001) or any(m in msg or m in msg_lower for m in _AUTH_ERROR_MARKERS):
+        try:
+            code_int: int | None = int(code)
+        except (TypeError, ValueError):
+            code_int = None
+        if (code_int is not None and code_int in WANMEI_AUTH_ERROR_CODES) or any(
+            m in msg or m in msg_lower for m in _AUTH_ERROR_MARKERS
+        ):
             raise CloudLoginRequiredError(msg or f"完美云游戏登录态已失效 ({path}, code={code})")
         raise RuntimeError(f"完美云游戏接口 {path} 失败 (code={code}): {msg or payload}")
 
@@ -657,7 +1114,7 @@ class WanmeiCloudHttpClient:
         return payload
 
     def init_config(self) -> dict[str, Any]:
-        """Fetch ``/cloud/game/initConfig`` for WeLink/OneSDK parameters & maintenance check."""
+        """Fetch ``GET /cloud/game/initConfig`` for WeLink tenant/ISP domain & maintenance check."""
         payload = self._request_json(
             "GET",
             "/cloud/game/initConfig",
@@ -674,10 +1131,14 @@ class WanmeiCloudHttpClient:
         if maint_hit:
             raise ServerMaintenanceError(f"检测到服务器维护: {maint_hit}", detail=notice)
 
+        tenant_key = str(_first_present(cfg, ("appTenantKey", "tenantKey", "tenant_key")) or "").strip()
+        if tenant_key:
+            self.tenant_key = tenant_key
+        isp_domain = str(_first_present(cfg, ("appAccessDomain", "ispUrl", "isp_url")) or "").strip()
+        if isp_domain:
+            self.isp_url = isp_domain.rstrip("/")
         if cfg.get("wsUrl") or cfg.get("ws_url"):
             self.ws_url = str(cfg.get("wsUrl") or cfg.get("ws_url")).strip()
-        if cfg.get("ispUrl") or cfg.get("isp_url"):
-            self.isp_url = str(cfg.get("ispUrl") or cfg.get("isp_url")).strip()
         if cfg.get("aesKey") or cfg.get("aes_key"):
             self.aes_key = str(cfg.get("aesKey") or cfg.get("aes_key")).strip()
         if cfg.get("aesIv") or cfg.get("aes_iv"):
@@ -686,10 +1147,17 @@ class WanmeiCloudHttpClient:
 
     def login(self) -> dict[str, Any]:
         """Authenticate cloud gaming session via ``POST /cloud/game/login``."""
+        extra: dict[str, Any] = {
+            "oneAppId": self.one_app_id,
+            "onePlatformId": self.one_platform_id,
+        }
+        uid = self._effective_uid()
+        if uid:
+            extra["userId"] = uid
         payload = self._request_json(
             "POST",
             "/cloud/game/login",
-            data=self._common_params(),
+            data=self._common_params(extra),
         )
         res = self._unwrap_result(payload)
         data = res if isinstance(res, dict) else {}
@@ -715,10 +1183,11 @@ class WanmeiCloudHttpClient:
         return data
 
     def get_user_info(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Query ``/cloud/game/getUserInfo`` and parse unified ``cloud_quota``."""
+        """Query ``GET /cloud/game/getUserInfo`` and parse unified ``cloud_quota``."""
         extra: dict[str, Any] = {}
-        if self.one_token:
-            extra["token"] = self.one_token
+        uid = self._effective_uid()
+        if uid:
+            extra["userId"] = uid
         payload = self._request_json(
             "GET",
             "/cloud/game/getUserInfo",
@@ -741,11 +1210,15 @@ class WanmeiCloudHttpClient:
         return info, quota
 
     def query_node_list(self) -> list[dict[str, Any]]:
-        """Fetch available cloud gaming server nodes from ``/cloud/game/query/nodeList``."""
+        """Fetch available cloud gaming server nodes from ``GET /cloud/game/query/nodeList``."""
+        extra: dict[str, Any] = {}
+        uid = self._effective_uid()
+        if uid:
+            extra["userId"] = uid
         payload = self._request_json(
             "GET",
             "/cloud/game/query/nodeList",
-            params=self._common_params(),
+            params=self._common_params(extra),
         )
         res = self._unwrap_result(payload)
         raw_list: Any = res
@@ -760,11 +1233,19 @@ class WanmeiCloudHttpClient:
 
     @staticmethod
     def pick_node(nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Select the best available cloud gaming node (preferring recommended / lowest queue)."""
+        """Select the best available cloud gaming node.
+
+        Live ``id.wanmei.com/cloud/game/query/nodeList`` returns ``nodeStatus`` where:
+        ``0`` = 空闲 (best), ``1`` = 良好, ``2`` = 拥挤, ``3`` = 爆满.
+        """
         if not nodes:
             return None
 
         def _is_available(node: dict[str, Any]) -> bool:
+            if "nodeStatus" in node and node["nodeStatus"] is not None:
+                # 0..3 are all valid selectable load levels; only negative values would mean disabled
+                ns = _coerce_nonneg_int(node["nodeStatus"])
+                return ns is not None
             st = node.get("status")
             if st is None:
                 return True
@@ -776,11 +1257,14 @@ class WanmeiCloudHttpClient:
 
         candidates = [n for n in nodes if _is_available(n)] or list(nodes)
 
-        def _score(node: dict[str, Any]) -> tuple[int, int, int]:
+        def _score(node: dict[str, Any]) -> tuple[int, int, int, int]:
+            raw_ns = node.get("nodeStatus")
+            ns = _coerce_nonneg_int(raw_ns) if raw_ns is not None else None
+            ns_rank = ns if ns is not None else 99
             is_rec = 0 if (node.get("recommend") or node.get("isDefault") or node.get("default")) else 1
             q_cnt = _coerce_nonneg_int(_first_present(node, ("queueCount", "queueSize", "waitNum", "queue")))
-            ping = _coerce_nonneg_int(_first_present(node, ("ping", "latency", "rtt")))
-            return (is_rec, q_cnt if q_cnt is not None else 999999, ping if ping is not None else 999999)
+            ping = _coerce_nonneg_int(_first_present(node, ("pingResult", "ping", "latency", "rtt")))
+            return (ns_rank, is_rec, q_cnt if q_cnt is not None else 999999, ping if ping is not None else 999999)
 
         return min(candidates, key=_score)
 
@@ -788,12 +1272,138 @@ class WanmeiCloudHttpClient:
     def _extract_node_id(node: dict[str, Any] | None) -> Any:
         if not isinstance(node, dict):
             return None
-        return _first_present(node, ("nodeId", "id", "regionId", "areaId", "code", "nodeCode"))
+        return _first_present(node, ("node", "nodeId", "id", "regionId", "areaId", "code", "nodeCode"))
+
+    def _resolve_welink_gs_ip(
+        self,
+        raw_gs_ip: Any,
+        *,
+        isp_url: str = "",
+        tenant_key: str = "",
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Resolve single-IP or multi-ISP JSON array ``gsIp`` (``[{"type":"CTCC","lineIp":"..."}]``)."""
+        ip_list: list[dict[str, Any]] = []
+        if isinstance(raw_gs_ip, list):
+            ip_list = [item for item in raw_gs_ip if isinstance(item, dict)]
+        elif isinstance(raw_gs_ip, dict):
+            ip = str(_first_present(raw_gs_ip, ("lineIp", "ip", "host")) or "").strip()
+            return ip, [raw_gs_ip] if ip else []
+        elif isinstance(raw_gs_ip, str):
+            text = raw_gs_ip.strip()
+            if not text:
+                return "", []
+            if text.startswith("[") or ("type" in text and "lineIp" in text):
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, list):
+                        ip_list = [item for item in parsed if isinstance(item, dict)]
+                    elif isinstance(parsed, dict):
+                        ip = str(_first_present(parsed, ("lineIp", "ip", "host")) or "").strip()
+                        return ip, [parsed] if ip else []
+                except ValueError:
+                    return text, []
+            else:
+                return text, []
+        else:
+            return "", []
+
+        if not ip_list:
+            return "", []
+
+        # If multiple ISP lines exist and isp_url is configured, query /sdk_api/web/getIsp (matching WelinkCloudGame.min.js)
+        matched_ip = ""
+        base_isp = str(isp_url or "").strip().rstrip("/")
+        if len(ip_list) > 1 and base_isp:
+            try:
+                isp_sess = self.session
+                if _is_loopback_url(base_isp) and isp_sess.trust_env:
+                    isp_sess = requests.Session()
+                    isp_sess.trust_env = False
+                resp = isp_sess.post(
+                    f"{base_isp}/sdk_api/web/getIsp",
+                    files={
+                        "requestId": (None, uuid.uuid4().hex),
+                        "tenantKey": (None, str(tenant_key or self.tenant_key or "12346579916134")),
+                    },
+                    timeout=2.0,
+                )
+                if resp.status_code == 200:
+                    j = resp.json()
+                    if isinstance(j, dict) and j.get("code") == 200 and isinstance(j.get("data"), dict):
+                        client_isp = str(j["data"].get("type") or "").strip()
+                        if client_isp:
+                            for entry in ip_list:
+                                if str(entry.get("type") or "").strip() == client_isp:
+                                    cand = str(_first_present(entry, ("lineIp", "ip")) or "").strip()
+                                    if cand:
+                                        matched_ip = cand
+                                        break
+            except Exception as exc:
+                logger.debug("WeLink getIsp lookup failed (falling back to first lineIp): %s", exc)
+
+        if matched_ip:
+            return matched_ip, ip_list
+        for entry in ip_list:
+            cand = str(_first_present(entry, ("lineIp", "ip")) or "").strip()
+            if cand:
+                return cand, ip_list
+        return "", ip_list
+
+    def _build_client_sdp_info(
+        self,
+        schedule: dict[str, Any],
+        *,
+        width: int = 1920,
+        height: int = 1080,
+    ) -> dict[str, Any]:
+        """Build the client-side ``sdpInfo`` JSON matching ``WelinkCloudGame.5.15.3.getSDPInfo()``."""
+        raw_codec = _first_present(schedule, ("codecType", "codec_type"))
+        try:
+            codec_num = int(raw_codec) if raw_codec is not None else WELINK_CODEC_H264
+        except (TypeError, ValueError):
+            codec_num = WELINK_CODEC_H264
+
+        player_role: Any = schedule.get("playerRole")
+        if player_role is None:
+            player_role = ""
+
+        return {
+            "local": {
+                "v": self.sdk_version,
+                "os": self.device_type,
+                "t": "h5",
+                "dpi": 0,
+                "decode": codec_num,
+                "sample_rate": 48000,
+                "channel": 2,
+                "audio_format": "opus",
+                "screen_width": int(width),
+                "screen_height": int(height),
+            },
+            "user": {
+                "u": str(_first_present(schedule, ("userId", "user_id")) or self._effective_uid()),
+                "t": str(_first_present(schedule, ("gsmToken", "gsm_token")) or ""),
+                "p": str(_first_present(schedule, ("playerId", "player_id")) or ""),
+                "r": player_role,
+            },
+            "function": {
+                "tr_file_pb": 0,
+                "tr_json_pb": 0,
+                "input_ver": [1, 2, 3],
+                "support_cmd_v2": True,
+            },
+            "net": {
+                "t": "connected",
+            },
+        }
 
     def _parse_schedule_to_welink(
         self,
         raw_schedule: Any,
         outer_data: dict[str, Any],
+        *,
+        width: int = 1920,
+        height: int = 1080,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if isinstance(raw_schedule, str):
             text = raw_schedule.strip()
@@ -811,28 +1421,46 @@ class WanmeiCloudHttpClient:
         if not isinstance(schedule, dict):
             raise RuntimeError("schedule 解析结果不是 JSON 对象")
 
-        gs_ip = str(_first_present(schedule, ("gsIp", "gs_ip", "ip", "host")) or "").strip()
+        isp_url = str(
+            _first_present(schedule, ("ispUrl", "isp_url", "appAccessDomain"))
+            or _first_present(outer_data, ("ispUrl", "isp_url", "appAccessDomain"))
+            or self.isp_url
+            or WELINK_DEFAULT_ISP_URL
+        ).strip().rstrip("/")
+
+        raw_gs_ip = _first_present(schedule, ("gsIp", "gs_ip", "ip", "host"))
+        gs_ip, _ = self._resolve_welink_gs_ip(raw_gs_ip, isp_url=isp_url, tenant_key=self.tenant_key)
+
+        gs_ver = str(_first_present(schedule, ("gsVer", "gs_ver")) or "").strip()
+        try:
+            gs_ver_major = int(gs_ver.split(".", 1)[0]) if gs_ver else 0
+        except (TypeError, ValueError):
+            gs_ver_major = 0
+
         raw_port = _first_present(schedule, ("webRtcPort", "webrtc_port", "rtcPort", "port"))
         try:
             webrtc_port = int(raw_port) if raw_port is not None else 0
         except (TypeError, ValueError):
             webrtc_port = 0
 
+        raw_gs_port = _first_present(schedule, ("gsPort", "gs_port"))
+        try:
+            gs_port = int(raw_gs_port) if raw_gs_port is not None else 0
+        except (TypeError, ValueError):
+            gs_port = 0
+
+        # Live WelinkCloudGame 5.15.3: when gsVer >= 5.x and gsPort is provided, webRtcPort = gsPort
+        effective_port = gs_port if (gs_ver_major >= 5 and gs_port > 0) else (webrtc_port or gs_port)
+
         gs_url = str(_first_present(schedule, ("gsUrl", "gs_url")) or "").strip()
-        if not gs_url and gs_ip and webrtc_port > 0:
-            gs_url = f"ws://{gs_ip}:{webrtc_port}"
+        if not gs_url and gs_ip and effective_port > 0:
+            gs_url = f"ws://{gs_ip}:{effective_port}"
 
         ws_url = str(
             _first_present(schedule, ("wsUrl", "ws_url", "signalingUrl"))
             or _first_present(outer_data, ("wsUrl", "ws_url"))
             or self.ws_url
             or WELINK_DEFAULT_WS_URL
-        ).strip()
-        isp_url = str(
-            _first_present(schedule, ("ispUrl", "isp_url"))
-            or _first_present(outer_data, ("ispUrl", "isp_url"))
-            or self.isp_url
-            or WELINK_DEFAULT_ISP_URL
         ).strip()
 
         raw_packed = _first_present(schedule, ("packedData", "packed_data"))
@@ -846,13 +1474,15 @@ class WanmeiCloudHttpClient:
         if isinstance(raw_sdp, str) and raw_sdp.strip():
             try:
                 parsed_sdp = json.loads(raw_sdp)
-                sdp_info = parsed_sdp if isinstance(parsed_sdp, dict) else {"raw": raw_sdp}
+                sdp_info = parsed_sdp if isinstance(parsed_sdp, dict) and parsed_sdp else self._build_client_sdp_info(
+                    schedule, width=width, height=height
+                )
             except ValueError:
-                sdp_info = {"raw": raw_sdp}
-        elif isinstance(raw_sdp, dict):
+                sdp_info = self._build_client_sdp_info(schedule, width=width, height=height)
+        elif isinstance(raw_sdp, dict) and raw_sdp:
             sdp_info = dict(raw_sdp)
         else:
-            sdp_info = {}
+            sdp_info = self._build_client_sdp_info(schedule, width=width, height=height)
 
         auth = str(_first_present(schedule, ("auth", "authToken")) or "")
         verify = str(_first_present(schedule, ("verify", "verifyToken")) or "")
@@ -881,7 +1511,7 @@ class WanmeiCloudHttpClient:
             "ws_url": ws_url,
             "gs_url": gs_url,
             "gs_ip": gs_ip,
-            "webrtc_port": webrtc_port,
+            "webrtc_port": effective_port,
             "isp_url": isp_url,
             "packed_data": packed_data,
             "sdp_info": sdp_info,
@@ -893,9 +1523,32 @@ class WanmeiCloudHttpClient:
                 "token": one_token,
                 "user_id": one_uid,
                 "user_ip": client_ip,
+                "device_info": self._build_device_info(),
             },
         }
+        if gs_ver:
+            welink["gs_ver"] = gs_ver
+        if gs_port > 0:
+            welink["gs_port"] = gs_port
+        if self.tenant_key:
+            welink["tenant_key"] = self.tenant_key
         return welink, schedule
+
+    def _build_biz_data(self) -> str:
+        """Build WeLink ``getBizData()`` JSON string sent inside ``clientSubmit.bizData``."""
+        return json.dumps(
+            {
+                "btype": "",
+                "os": self.device_type,
+                "osVer": self.device_model,
+                "clientVer": self.sdk_version,
+                "osCategory": "H5",
+                "isOneLine": 1,
+                "extSDK": json.dumps({"certHash": True}, separators=(",", ":")),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
     def start_game(
         self,
@@ -903,19 +1556,41 @@ class WanmeiCloudHttpClient:
         node_id: Any = None,
         width: int = 1920,
         height: int = 1080,
+        fps: int = WELINK_DEFAULT_FPS,
+        bit_rate: int = WELINK_DEFAULT_BITRATE,
+        codec_type: int = WELINK_CODEC_H264,
     ) -> dict[str, Any]:
-        """Invoke ``POST /cloud/game/start`` (returns queued state on 9001/9002 or WeLink dispatch)."""
-        body = self._common_params(
+        """Invoke ``GET /cloud/game/start`` (returns queued state on 9001/9002 or WeLink dispatch)."""
+        w, h = int(width), int(height)
+        client_submit = json.dumps(
             {
-                "nodeId": node_id,
-                "resolution": f"{int(width)}x{int(height)}",
-                "token": self.one_token or None,
-            }
+                "fps": int(fps),
+                "resolution": f"{w}x{h}",
+                "codecType": int(codec_type),
+                "bizData": self._build_biz_data(),
+                "bitRate": int(bit_rate),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
         )
+        client_ext = json.dumps(
+            {
+                "cmdLine": f"-windowed  -ResX={w} -ResY={h}",
+                "extData": "",
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        extra: dict[str, Any] = {
+            "userId": self._effective_uid() or None,
+            "node": node_id,
+            "clientSubmit": client_submit,
+            "clientExt": client_ext,
+        }
         payload = self._request_json(
-            "POST",
+            "GET",
             "/cloud/game/start",
-            data=body,
+            params=self._common_params(extra),
             allow_status_codes=WANMEI_QUEUE_STATUS_CODES,
         )
         res = self._unwrap_result(payload)
@@ -945,7 +1620,7 @@ class WanmeiCloudHttpClient:
                 "total": total,
                 "eta": eta_str,
                 "queue_id": str(_first_present(data, ("queueId", "ticketId", "taskId")) or ""),
-                "node": str((self.last_node or {}).get("name") or (self.last_node or {}).get("nodeName") or ""),
+                "node": str((self.last_node or {}).get("nodeName") or (self.last_node or {}).get("name") or ""),
             }
             self.last_queue_info = queue_info
             return {
@@ -959,10 +1634,10 @@ class WanmeiCloudHttpClient:
         raw_schedule = _first_present(data, ("schedule",))
         if raw_schedule is None:
             raw_schedule = payload.get("schedule")
-        if raw_schedule is None and any(k in data for k in ("gsIp", "packedData", "webRtcPort")):
+        if raw_schedule is None and any(k in data for k in ("gsIp", "packedData", "webRtcPort", "gsPort")):
             raw_schedule = data
 
-        welink, schedule = self._parse_schedule_to_welink(raw_schedule, data)
+        welink, schedule = self._parse_schedule_to_welink(raw_schedule, data, width=w, height=h)
         self.last_queue_info = None
         return {
             "queued": False,
@@ -974,16 +1649,16 @@ class WanmeiCloudHttpClient:
         }
 
     def quit_queue(self, *, node_id: Any = None, queue_id: str = "") -> dict[str, Any]:
-        """Cancel an active cloud queue via ``POST /cloud/game/queue/quit``."""
-        body = self._common_params(
+        """Cancel an active cloud queue via ``GET /cloud/game/queue/quit``."""
+        _ = queue_id
+        params = self._common_params(
             {
-                "nodeId": node_id,
-                "queueId": queue_id or None,
-                "token": self.one_token or None,
+                "node": node_id,
+                "userId": self._effective_uid() or None,
             }
         )
         try:
-            return self._request_json("POST", "/cloud/game/queue/quit", data=body)
+            return self._request_json("GET", "/cloud/game/queue/quit", params=params)
         except Exception as exc:
             logger.debug("cloud/game/queue/quit ignored error: %s", exc)
             return {"ok": False, "error": str(exc)}
@@ -1000,10 +1675,10 @@ class WanmeiCloudHttpClient:
         on_queue: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Run full Wanmei HTTP control-plane handshake -> quota guard -> queue poll -> WeLink dispatch."""
-        # 1. initConfig (best-effort if optional, still enforces maintenance checks)
+        # 1. initConfig (enforces maintenance and auth-expired checks; continues on transient non-auth errors)
         try:
             self.init_config()
-        except ServerMaintenanceError:
+        except (ServerMaintenanceError, CloudLoginRequiredError):
             raise
         except Exception as exc:
             logger.debug("cloud/game/initConfig skipped/failed (continuing with defaults): %s", exc)
