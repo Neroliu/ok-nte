@@ -45,6 +45,7 @@ from plugins.headless_cloud.config_overlay import (
     DEFAULT_CLOUD_URL,
     PluginSettingsStore,
     build_headless_ok_config,
+    normalize_transport_mode,
 )
 from plugins.headless_cloud.headless_browser import (
     HeadlessBrowserCaptureMethod,
@@ -56,6 +57,12 @@ from plugins.headless_cloud.hooks import (
     install_hooks,
     install_non_gui_upstream_patches,
     uninstall_hooks,
+)
+from plugins.headless_cloud.native_stream import (
+    NativeStreamCaptureMethod,
+    NativeStreamInteraction,
+    WanmeiCloudHttpClient,
+    check_sidecar_health,
 )
 from plugins.headless_cloud.wanmei_cloud import CLOUD_NO_PLAYTIME_MESSAGE, WanmeiCloudManager
 from plugins.headless_cloud.llm_vision import LlmVision
@@ -160,8 +167,10 @@ class HeadlessRuntime:
         self._worker_cloud_status: dict[str, Any] | None = None
         self._ok_instance: Any = None
         self._browser_lock = threading.RLock()
-        self._browser_capture: HeadlessBrowserCaptureMethod | None = None
+        self._browser_capture: HeadlessBrowserCaptureMethod | NativeStreamCaptureMethod | None = None
         self._login_browser_capture: HeadlessBrowserCaptureMethod | None = None
+        self._active_transport_mode: str = "browser"
+        self._native_http_client_factory: Any = None
         self._hooks_installed = False
 
         self.cloud = WanmeiCloudManager(
@@ -609,6 +618,151 @@ class HeadlessRuntime:
             self._stop_login_browser_locked()
         self._trim_process_memory()
 
+    def _resolve_effective_transport_mode(self) -> tuple[str, str, str]:
+        """Resolve effective task transport mode (``browser`` or ``native``) with health-check fallback."""
+        cloud_cfg = self.settings_store.get().get("cloud") or {}
+        configured = normalize_transport_mode(cloud_cfg.get("transport_mode"))
+        if configured != "native":
+            return "browser", "", ""
+        sidecar_url = str(cloud_cfg.get("native_sidecar_url") or "").strip()
+        sidecar_token = str(cloud_cfg.get("native_sidecar_token") or "").strip()
+        if not sidecar_url:
+            logger.warning(
+                "Native transport mode requested (transport_mode=native), but native_sidecar_url "
+                "is not configured; falling back to browser mode."
+            )
+            return "browser", "", ""
+        healthy, info = check_sidecar_health(sidecar_url, sidecar_token)
+        if not healthy:
+            logger.warning(
+                "Native cgm-webrtc sidecar at %s is unreachable or unhealthy (%s); "
+                "falling back to browser mode.",
+                sidecar_url,
+                info.get("error") or info,
+            )
+            return "browser", "", ""
+        return "native", sidecar_url, sidecar_token
+
+    def _build_native_http_client(
+        self,
+        account_tag: str,
+        settings: dict[str, Any],
+    ) -> WanmeiCloudHttpClient:
+        if callable(self._native_http_client_factory):
+            return self._native_http_client_factory(account_tag=account_tag, settings=settings)
+        safe = sanitize_account_tag(account_tag)
+        snapshot_path = self.cloud.sessions_dir / f"{safe}.json"
+        mcfg = settings.get("maintenance") or {}
+        return WanmeiCloudHttpClient.from_session_snapshot(
+            snapshot_path,
+            maintenance_keywords=mcfg.get("keywords"),
+        )
+
+    def _enter_game_native(
+        self,
+        *,
+        account_tag: str,
+        sidecar_url: str,
+        sidecar_token: str,
+        stop_event: threading.Event,
+        on_quota: Any = None,
+        status_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Run pure-HTTP Wanmei control plane + cgm-webrtc native session (zero Chromium)."""
+        self.bootstrap()
+        self.cloud.reset_maintenance()
+        self.stop_browser(purpose="task")
+
+        settings = self.settings_store.get()
+        cloud_cfg = settings.get("cloud") or {}
+        res = tuple(cloud_cfg.get("resolution") or (1920, 1080))
+        w, h = int(res[0]), int(res[1])
+        if w < 1920 or h < 1080:
+            w, h = 1920, 1080
+        queue_timeout = float(cloud_cfg.get("queue_timeout", 3600))
+
+        def _on_quota(q: dict[str, Any]) -> None:
+            with self.cloud._lock:
+                self.cloud.cloud_quota = dict(q)
+                self.cloud.last_checked_at = time.time()
+            if callable(on_quota):
+                on_quota(dict(q))
+
+        def _on_queue(qinfo: dict[str, Any]) -> None:
+            with self.cloud._lock:
+                self.cloud.state = "queuing"
+                self.cloud.queue_info = dict(qinfo)
+                pos = qinfo.get("position")
+                total = qinfo.get("total")
+                pos_txt = f"第 {pos}/{total} 名" if (pos is not None and total is not None) else (
+                    f"第 {pos} 名" if pos is not None else "排队中"
+                )
+                self.cloud.detail = f"原生协议排队中：{pos_txt}"
+                self.cloud.last_checked_at = time.time()
+            self._write_worker_status(status_path)
+
+        http_client = self._build_native_http_client(account_tag, settings)
+        try:
+            dispatch = http_client.acquire_session_dispatch(
+                width=w,
+                height=h,
+                queue_timeout=queue_timeout,
+                stop_event=stop_event,
+                on_quota=_on_quota,
+                on_queue=_on_queue,
+            )
+        finally:
+            http_client.close()
+
+        uid = str(dispatch.get("uid") or "")
+        if uid:
+            with self.cloud._lock:
+                self.cloud.uid = uid
+        if dispatch.get("stopped") or not dispatch.get("ok"):
+            return {
+                "ok": False,
+                "state": "stopped",
+                "transport_mode": "native",
+                "message": str(dispatch.get("message") or "任务已停止"),
+            }
+
+        native_cfg = {
+            "url": cloud_cfg.get("url") or DEFAULT_CLOUD_URL,
+            "resolution": (w, h),
+            "account_tag": sanitize_account_tag(account_tag),
+            "audio_capture": bool(cloud_cfg.get("audio_capture", True)),
+            "native_sidecar_url": sidecar_url,
+            "native_sidecar_token": sidecar_token,
+        }
+        cap = NativeStreamCaptureMethod(native_cfg, self.exit_event)
+        try:
+            cap.start_session(dispatch["welink"], game_id="oknte", stop_event=stop_event)
+        except BaseException:
+            try:
+                cap.close()
+            except Exception as close_err:
+                logger.debug("Error closing failed native stream capture: %s", close_err)
+            raise
+
+        with self._browser_lock:
+            self._browser_capture = cap
+            self._active_transport_mode = "native"
+
+        with self.cloud._lock:
+            self.cloud.state = "in_game"
+            self.cloud.queue_info = None
+            self.cloud.url = str(native_cfg["url"])
+            self.cloud.detail = "已进入《异环云游戏》实时画面 (Native WebRTC)"
+            self.cloud.last_checked_at = time.time()
+
+        return {
+            "ok": True,
+            "state": "in_game",
+            "transport_mode": "native",
+            "session_id": cap.session_id,
+            "message": "已通过原生协议进入《异环云游戏》",
+        }
+
     def stop_browser(self, *, purpose: str = "all") -> None:
         p = str(purpose or "all").strip().lower()
         with self._browser_lock:
@@ -625,6 +779,7 @@ class HeadlessRuntime:
                 if self._browser_capture is not None:
                     task_cap = self._browser_capture
                     self._browser_capture = None
+                    self._active_transport_mode = "browser"
                     if str(purpose or "all").strip().lower() == "login":
                         self._promote_capture_session_cookies(task_cap)
                     try:
@@ -715,7 +870,10 @@ class HeadlessRuntime:
                 and dm.capture_method is not self._browser_capture
             ):
                 dm.capture_method = self._browser_capture
-                dm.interaction = NteBrowserInteraction(self._browser_capture)
+                if isinstance(self._browser_capture, NativeStreamCaptureMethod):
+                    dm.interaction = NativeStreamInteraction(self._browser_capture)
+                else:
+                    dm.interaction = NteBrowserInteraction(self._browser_capture)
                 if "browser" in getattr(dm, "device_dict", {}):
                     dm.device_dict["browser"]["connected"] = True
             return self._ok_instance
@@ -741,7 +899,10 @@ class HeadlessRuntime:
         dm.config["preferred"] = "browser"
         if self._browser_capture is not None and self._browser_capture.connected():
             dm.capture_method = self._browser_capture
-            dm.interaction = NteBrowserInteraction(self._browser_capture)
+            if isinstance(self._browser_capture, NativeStreamCaptureMethod):
+                dm.interaction = NativeStreamInteraction(self._browser_capture)
+            else:
+                dm.interaction = NteBrowserInteraction(self._browser_capture)
             if "browser" in dm.device_dict:
                 dm.device_dict["browser"]["connected"] = True
         self._ok_instance = ok_inst
@@ -1014,9 +1175,25 @@ class HeadlessRuntime:
             self._sync_worker_status()
             if isinstance(self._worker_cloud_status, dict):
                 return dict(self._worker_cloud_status)
+        if isinstance(self._browser_capture, NativeStreamCaptureMethod):
+            native_st = self._browser_capture.get_status() if live else dict(self._browser_capture._last_status)
+            with self.cloud._lock:
+                if self._browser_capture.connected():
+                    self.cloud.state = "in_game"
+                elif self.cloud.state == "in_game":
+                    self.cloud.state = "stopped"
+                self.cloud.last_checked_at = time.time()
+            st = self.cloud.get_status()
+            st["transport_mode"] = "native"
+            st["session_id"] = self._browser_capture.session_id
+            st["connected"] = self._browser_capture.connected()
+            st["frame_source"] = self._browser_capture.frame_source
+            st["sidecar_status"] = native_st
+            return st
         st = self.cloud.inspect_state() if live else self.cloud.get_status()
         if self._browser_capture is not None:
             st.setdefault("frame_source", getattr(self._browser_capture, "_frame_source", "none"))
+        st.setdefault("transport_mode", self._active_transport_mode)
         return st
 
     def get_worker_preview_bytes(self) -> bytes | None:
@@ -1298,18 +1475,29 @@ class HeadlessRuntime:
                     self._write_worker_status(status_path)
 
             self._write_worker_status(status_path)
-            self.ensure_browser_started(account_tag=tag, persist_tag=False)
-            self._write_worker_status(status_path)
-            enter_kwargs: dict[str, Any] = {"stop_event": self._task_stop_event, "account_tag": tag}
-            try:
-                sig = inspect.signature(self.cloud.enter_game)
-                if "on_quota" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    enter_kwargs["on_quota"] = _on_quota_update
-            except (TypeError, ValueError):
-                pass
-            enter_res = self.cloud.enter_game(**enter_kwargs)
+            effective_mode, sidecar_url, sidecar_token = self._resolve_effective_transport_mode()
+            if effective_mode == "native":
+                enter_res = self._enter_game_native(
+                    account_tag=tag,
+                    sidecar_url=sidecar_url,
+                    sidecar_token=sidecar_token,
+                    stop_event=self._task_stop_event,
+                    on_quota=_on_quota_update,
+                    status_path=status_path,
+                )
+            else:
+                self.ensure_browser_started(account_tag=tag, persist_tag=False)
+                self._write_worker_status(status_path)
+                enter_kwargs: dict[str, Any] = {"stop_event": self._task_stop_event, "account_tag": tag}
+                try:
+                    sig = inspect.signature(self.cloud.enter_game)
+                    if "on_quota" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        enter_kwargs["on_quota"] = _on_quota_update
+                except (TypeError, ValueError):
+                    pass
+                enter_res = self.cloud.enter_game(**enter_kwargs)
             if (
                 isinstance(getattr(self.cloud, "cloud_quota", None), dict)
                 and self.cloud.cloud_quota.get("checked")
@@ -1841,6 +2029,8 @@ class HeadlessRuntime:
             "python": platform.python_version(),
             "pid": os.getpid(),
             "ok_initialized": self._ok_instance is not None,
+            "transport_mode": normalize_transport_mode((settings.get("cloud") or {}).get("transport_mode")),
+            "active_transport_mode": self._active_transport_mode,
             "worker_isolated": self._should_isolate_task_worker(),
             "worker_pid": self._worker_proc.pid if (worker_alive and self._worker_proc is not None) else None,
             "cloud": self.get_cloud_status(live=False),

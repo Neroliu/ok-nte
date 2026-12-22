@@ -19,12 +19,17 @@ from typing import Any, Callable
 from plugins.headless_cloud import ServerMaintenanceError
 from plugins.headless_cloud.browser_interaction import NteBrowserInteraction
 from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+from plugins.headless_cloud.native_stream import (
+    NativeStreamAudioCaptureSource,
+    NativeStreamCaptureMethod,
+    NativeStreamInteraction,
+)
 
 logger = logging.getLogger("headless_cloud.hooks")
 
 _ORIGINALS: dict[tuple[Any, str], Any] = {}
 _ACTIVE = False
-_ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None
+_ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | NativeStreamCaptureMethod | None] | None = None
 _ORIG_CV2_THREADS: int | None = None
 _ABORT_DOMAIN_EXITED = object()
 _OPPOSITE_DIRECTION: dict[str, str] = {"w": "s", "s": "w", "a": "d", "d": "a"}
@@ -914,7 +919,7 @@ def are_hooks_installed() -> bool:
     return _ACTIVE
 
 
-def _get_active_capture() -> HeadlessBrowserCaptureMethod | None:
+def _get_active_capture() -> HeadlessBrowserCaptureMethod | NativeStreamCaptureMethod | None:
     if _ACTIVE_CAPTURE_GETTER is not None:
         try:
             cap = _ACTIVE_CAPTURE_GETTER()
@@ -926,7 +931,7 @@ def _get_active_capture() -> HeadlessBrowserCaptureMethod | None:
         from ok import og
 
         cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
-        if isinstance(cm, HeadlessBrowserCaptureMethod):
+        if isinstance(cm, (HeadlessBrowserCaptureMethod, NativeStreamCaptureMethod)):
             return cm
     except Exception:
         pass
@@ -1086,7 +1091,7 @@ def install_hooks(
             width, height = self_dm.browser_config.get("resolution", (1920, 1080))
             nick = self_dm.browser_config.get("nick", "云·异环 (Headless)")
             connected = False
-            if isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
+            if isinstance(self_dm.capture_method, (HeadlessBrowserCaptureMethod, NativeStreamCaptureMethod)):
                 connected = self_dm.capture_method.connected()
             self_dm.device_dict["browser"] = {
                 "address": self_dm.browser_config.get("url"),
@@ -1106,6 +1111,20 @@ def install_hooks(
                 preferred = self_dm.device_dict["browser"]
 
             if preferred and preferred.get("device") == "browser":
+                if isinstance(self_dm.capture_method, NativeStreamCaptureMethod):
+                    if not isinstance(self_dm.interaction, NativeStreamInteraction):
+                        self_dm.interaction = NativeStreamInteraction(self_dm.capture_method)
+                    else:
+                        self_dm.interaction.capture = self_dm.capture_method
+                    preferred["connected"] = self_dm.capture_method.connected()
+                    if notify:
+                        try:
+                            from ok.core.events import communicate
+
+                            communicate.adb_devices.emit(True)
+                        except Exception:
+                            pass
+                    return None
                 created_new = False
                 if not isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
                     if self_dm.capture_method is not None:
@@ -1167,6 +1186,14 @@ def install_hooks(
             from ok import og
 
             cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
+            if isinstance(cm, NativeStreamCaptureMethod):
+                if not cm.connected():
+                    msg = "原生云游戏会话未连接或已断开"
+                    self_sc._last_device_error = msg
+                    return msg
+                err = orig_check_device_error(self_sc)
+                self_sc._last_device_error = str(err) if err else ""
+                return err
             if isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
                 try:
                     cm.start_browser()
@@ -1275,6 +1302,13 @@ def install_hooks(
         ) -> Any:
             if mode != sound_capture_mod.MODE_PROCESS:
                 raise ValueError(f"Unsupported audio capture mode: {mode}")
+            cap_now = _get_active_capture()
+            if isinstance(cap_now, NativeStreamCaptureMethod):
+                return NativeStreamAudioCaptureSource(
+                    capture_getter=_get_active_capture,
+                    process_name=process_name or "native-webrtc",
+                    hwnd=hwnd,
+                )
             return BrowserWebRTCAudioCaptureSource(
                 capture_getter=_get_active_capture,
                 process_name=process_name or "headless-browser",

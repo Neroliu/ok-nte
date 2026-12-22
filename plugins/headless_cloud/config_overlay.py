@@ -43,6 +43,9 @@ DEFAULT_MAINTENANCE_KEYWORDS = [
 DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
     "cloud": {
         "url": "",  # empty -> DEFAULT_CLOUD_URL
+        "transport_mode": "browser",  # browser | native
+        "native_sidecar_url": "",
+        "native_sidecar_token": "",
         "headless": True,
         "mute_audio": True,
         "audio_capture": True,
@@ -124,6 +127,10 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 def _parse_bool(val: str) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def normalize_transport_mode(val: Any) -> str:
+    return "native" if str(val or "").strip().lower() == "native" else "browser"
 
 
 def _get_cipher(key_path: Path = DEFAULT_KEY_FILE):
@@ -220,6 +227,9 @@ class PluginSettingsStore:
         merged["llm_vision"]["api_key"] = decrypt_secret(llm_key, self.key_path)
         tg_tok = merged["notify"].get("telegram_bot_token", "")
         merged["notify"]["telegram_bot_token"] = decrypt_secret(tg_tok, self.key_path)
+        sidecar_tok = merged["cloud"].get("native_sidecar_token", "")
+        merged["cloud"]["native_sidecar_token"] = decrypt_secret(sidecar_tok, self.key_path)
+        merged["cloud"]["transport_mode"] = normalize_transport_mode(merged["cloud"].get("transport_mode"))
         self._disk_data = copy.deepcopy(merged)
         effective = copy.deepcopy(self._disk_data)
         self._apply_env_overrides(effective)
@@ -235,6 +245,12 @@ class PluginSettingsStore:
             locked.add(("cloud", "cdp_url"))
         if "OKNTE_LOGIN_CDP_URL" in env or "CGM_LOGIN_BROWSER_CDP_URL" in env:
             locked.add(("cloud", "login_cdp_url"))
+        if "OKNTE_TRANSPORT_MODE" in env or "CGM_TRANSPORT_MODE" in env:
+            locked.add(("cloud", "transport_mode"))
+        if "OKNTE_NATIVE_SIDECAR_URL" in env or "CGM_NATIVE_SIDECAR_URL" in env:
+            locked.add(("cloud", "native_sidecar_url"))
+        if "OKNTE_NATIVE_SIDECAR_TOKEN" in env or "CGM_NATIVE_SIDECAR_TOKEN" in env:
+            locked.add(("cloud", "native_sidecar_token"))
         if "OKNTE_ISOLATE_TASK_WORKER" in env:
             locked.add(("cloud", "isolate_task_worker"))
         if env.get("OKNTE_PROFILE_ROOT"):
@@ -270,6 +286,21 @@ class PluginSettingsStore:
             if raw_login_cdp is None:
                 raw_login_cdp = env.get("CGM_LOGIN_BROWSER_CDP_URL")
             data["cloud"]["login_cdp_url"] = (raw_login_cdp or "").strip()
+        if "OKNTE_TRANSPORT_MODE" in env or "CGM_TRANSPORT_MODE" in env:
+            raw_mode = env.get("OKNTE_TRANSPORT_MODE")
+            if raw_mode is None or not raw_mode.strip():
+                raw_mode = env.get("CGM_TRANSPORT_MODE")
+            data["cloud"]["transport_mode"] = normalize_transport_mode(raw_mode)
+        if "OKNTE_NATIVE_SIDECAR_URL" in env or "CGM_NATIVE_SIDECAR_URL" in env:
+            raw_sidecar_url = env.get("OKNTE_NATIVE_SIDECAR_URL")
+            if raw_sidecar_url is None:
+                raw_sidecar_url = env.get("CGM_NATIVE_SIDECAR_URL")
+            data["cloud"]["native_sidecar_url"] = (raw_sidecar_url or "").strip()
+        if "OKNTE_NATIVE_SIDECAR_TOKEN" in env or "CGM_NATIVE_SIDECAR_TOKEN" in env:
+            raw_sidecar_tok = env.get("OKNTE_NATIVE_SIDECAR_TOKEN")
+            if raw_sidecar_tok is None:
+                raw_sidecar_tok = env.get("CGM_NATIVE_SIDECAR_TOKEN")
+            data["cloud"]["native_sidecar_token"] = (raw_sidecar_tok or "").strip()
         if env.get("OKNTE_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKNTE_PROFILE_ROOT"].strip()
         if env.get("OKNTE_ACCOUNT_TAG"):
@@ -320,6 +351,9 @@ class PluginSettingsStore:
         tg_tok = public["notify"].get("telegram_bot_token", "")
         public["notify"]["telegram_bot_token_set"] = bool(tg_tok)
         public["notify"]["telegram_bot_token"] = mask_secret(tg_tok)
+        sidecar_tok = public["cloud"].get("native_sidecar_token", "")
+        public["cloud"]["native_sidecar_token_set"] = bool(sidecar_tok)
+        public["cloud"]["native_sidecar_token"] = mask_secret(sidecar_tok)
         return public
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -335,6 +369,15 @@ class PluginSettingsStore:
             if isinstance(incoming_tg, str) and "****" in incoming_tg:
                 cleaned["notify"].pop("telegram_bot_token", None)
             cleaned["notify"].pop("telegram_bot_token_set", None)
+        if isinstance(cleaned.get("cloud"), dict):
+            incoming_sc = cleaned["cloud"].get("native_sidecar_token")
+            if isinstance(incoming_sc, str) and "****" in incoming_sc:
+                cleaned["cloud"].pop("native_sidecar_token", None)
+            cleaned["cloud"].pop("native_sidecar_token_set", None)
+            if "transport_mode" in cleaned["cloud"]:
+                cleaned["cloud"]["transport_mode"] = normalize_transport_mode(
+                    cleaned["cloud"].get("transport_mode")
+                )
 
         # Strip orchestration env-controlled keys before persisting to disk
         disk_patch = copy.deepcopy(cleaned)
@@ -363,6 +406,21 @@ class PluginSettingsStore:
             if raw_login_cdp is None:
                 raw_login_cdp = env.get("CGM_LOGIN_BROWSER_CDP_URL")
             data["cloud"]["login_cdp_url"] = (raw_login_cdp or "").strip()
+        if "OKNTE_TRANSPORT_MODE" in env or "CGM_TRANSPORT_MODE" in env:
+            raw_mode = env.get("OKNTE_TRANSPORT_MODE")
+            if raw_mode is None or not raw_mode.strip():
+                raw_mode = env.get("CGM_TRANSPORT_MODE")
+            data["cloud"]["transport_mode"] = normalize_transport_mode(raw_mode)
+        if "OKNTE_NATIVE_SIDECAR_URL" in env or "CGM_NATIVE_SIDECAR_URL" in env:
+            raw_sidecar_url = env.get("OKNTE_NATIVE_SIDECAR_URL")
+            if raw_sidecar_url is None:
+                raw_sidecar_url = env.get("CGM_NATIVE_SIDECAR_URL")
+            data["cloud"]["native_sidecar_url"] = (raw_sidecar_url or "").strip()
+        if "OKNTE_NATIVE_SIDECAR_TOKEN" in env or "CGM_NATIVE_SIDECAR_TOKEN" in env:
+            raw_sidecar_tok = env.get("OKNTE_NATIVE_SIDECAR_TOKEN")
+            if raw_sidecar_tok is None:
+                raw_sidecar_tok = env.get("CGM_NATIVE_SIDECAR_TOKEN")
+            data["cloud"]["native_sidecar_token"] = (raw_sidecar_tok or "").strip()
         if env.get("OKNTE_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKNTE_PROFILE_ROOT"].strip()
         if env.get("OKNTE_ISOLATE_TASK_WORKER") is not None:
@@ -382,6 +440,9 @@ class PluginSettingsStore:
         )
         to_write["notify"]["telegram_bot_token"] = encrypt_secret(
             to_write["notify"].get("telegram_bot_token", ""), self.key_path
+        )
+        to_write["cloud"]["native_sidecar_token"] = encrypt_secret(
+            to_write["cloud"].get("native_sidecar_token", ""), self.key_path
         )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(to_write, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -467,6 +528,9 @@ def build_headless_ok_config(
     browser_cfg["account_tag"] = cloud.get("account_tag") or "default"
     browser_cfg["profile_root"] = cloud.get("profile_root") or "cache/playwright_headless"
     browser_cfg["cdp_url"] = str(cloud.get("cdp_url") or "").strip()
+    browser_cfg["transport_mode"] = normalize_transport_mode(cloud.get("transport_mode"))
+    browser_cfg["native_sidecar_url"] = str(cloud.get("native_sidecar_url") or "").strip()
+    browser_cfg["native_sidecar_token"] = str(cloud.get("native_sidecar_token") or "").strip()
     browser_cfg["navigation_timeout"] = int(cloud.get("navigation_timeout", 120))
     if cloud.get("executable_path"):
         browser_cfg["executable_path"] = cloud["executable_path"]
