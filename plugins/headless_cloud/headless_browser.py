@@ -172,20 +172,32 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
   const old = window.__okWebRtcTap;
   const current = pick();
   if (old) {
-    if (old.colorAware && old.wsUrl === wsUrl && old.ws.readyState === WebSocket.OPEN && !old.ended && current &&
+    if (old.colorAware && old.wsUrl === wsUrl && old.ws && old.ws.readyState === WebSocket.OPEN && !old.ended && current &&
         current.source === old.source && current.element === old.element) {
-      return {status: 'ok', videoColorSpace: old.videoColorSpace || null};
+      return {status: 'ok', videoColorSpace: old.videoColorSpace || null, transport: old.transport || 'direct-ws'};
     }
     old.close();
   }
-  if (!current) return {status: 'no-video', videoColorSpace: null};
+  if (!current) return {status: 'no-video', videoColorSpace: null, transport: null};
   const {source, video, element} = current;
   const track = source.clone();
   const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
-  const tap = {wsUrl, source, video, element, latest: null, ended: false, colorAware: true, videoColorSpace: null};
+  const tap = {
+    wsUrl,
+    source,
+    video,
+    element,
+    latest: null,
+    ended: false,
+    colorAware: true,
+    videoColorSpace: null,
+    transport: 'direct-ws',
+    ws: null,
+  };
   let cachedRect = null;
   let cachedRectAt = 0;
   let pooledBuf = null;
+  let pooledBufSize = 0;
   const onResize = () => { cachedRect = null; cachedRectAt = 0; };
   try { window.addEventListener('resize', onResize, {passive: true}); } catch (e) {}
   tap.close = () => {
@@ -195,7 +207,8 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
     track.stop();
     if (tap.latest) { tap.latest.close(); tap.latest = null; }
     pooledBuf = null;
-    try { tap.ws.close(); } catch (e) {}
+    pooledBufSize = 0;
+    try { if (tap.ws) tap.ws.close(); } catch (e) {}
   };
   const recordColorSpace = (f) => {
     if (!f) return;
@@ -264,14 +277,14 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
   const reply = (status) => {
     const buf = new ArrayBuffer(80);
     new Uint32Array(buf, 0, 2).set([0x4f4b5450, status]);
-    tap.ws.send(buf);
+    if (tap.ws) tap.ws.send(buf, false);
   };
-  tap.ws = new WebSocket(wsUrl);
-  tap.ws.binaryType = 'arraybuffer';
-  tap.ws.onmessage = async () => {
+  const handleRequest = async () => {
     if (tap.ended) return reply(3);
     if (!tap.latest) return reply(2);
     const f = tap.latest.clone();
+    let buf = null;
+    let transferred = false;
     try {
       recordColorSpace(f);
       const cs = f.colorSpace || {};
@@ -280,10 +293,13 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
       const nativeFormat = (f.format === 'I420' || f.format === 'NV12') && supportedMatrix;
       const opts = nativeFormat ? {} : {format: 'BGRA'};
       const totalSize = 80 + f.allocationSize(opts);
-      if (!pooledBuf || pooledBuf.byteLength !== totalSize) {
-        pooledBuf = new ArrayBuffer(totalSize);
+      if (pooledBuf && pooledBuf.byteLength === totalSize) {
+        buf = pooledBuf;
+        pooledBuf = null;
+      } else {
+        buf = new ArrayBuffer(totalSize);
       }
-      const buf = pooledBuf;
+      pooledBufSize = totalSize;
       const layout = await f.copyTo(new Uint8Array(buf, 80), opts);
       const header = new Uint32Array(buf, 0, 12);
       header.set([0x4f4b5450, 1, f.visibleRect.width, f.visibleRect.height,
@@ -291,22 +307,199 @@ WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
       layout.forEach((p, i) => { header[5 + i * 2] = p.offset; header[6 + i * 2] = p.stride; });
       header[11] = encodeColorSpace(f, nativeFormat);
       new Float32Array(buf, 48, 8).set(contentRect());
-      tap.ws.send(buf);
+      transferred = tap.ws ? tap.ws.send(buf, true) === true : false;
+      if (!transferred && !tap.ended && buf.byteLength === pooledBufSize) {
+        pooledBuf = buf;
+      }
     } catch (e) {
+      if (buf && !transferred && !tap.ended && buf.byteLength === pooledBufSize) {
+        pooledBuf = buf;
+      }
       reply(2);
     } finally {
       f.close();
     }
   };
-  tap.ws.onclose = () => { tap.ended = true; };
-  const opened = await new Promise(resolve => {
-    tap.ws.onopen = () => resolve(true);
-    tap.ws.onerror = () => resolve(false);
-    setTimeout(() => resolve(false), 3000);
-  });
-  if (!opened) { tap.close(); return {status: 'ws-failed', videoColorSpace: null}; }
+
+  // Tier 1: SharedWorker WebSocket avoids Chromium CDP Network.webSocketFrameSent
+  // base64-encoding 3.1MB binary frames onto Playwright's single CDP/Node pipe.
+  const connectSharedWorker = async () => {
+    if (typeof SharedWorker !== 'function' || typeof Blob !== 'function' || typeof URL === 'undefined') {
+      return null;
+    }
+    const workerCode = [
+      'let port = null, ws = null;',
+      'onconnect = (e) => {',
+      '  if (ws) { try { ws.close(); } catch (err) {} ws = null; }',
+      '  port = e.ports[0];',
+      '  port.onmessage = (ev) => {',
+      '    const d = ev.data;',
+      '    if (!d) return;',
+      '    if (d.cmd === "init") {',
+      '      try {',
+      '        ws = new WebSocket(d.wsUrl);',
+      '        ws.binaryType = "arraybuffer";',
+      '        ws.onopen = () => port.postMessage({type: "open"});',
+      '        ws.onerror = () => port.postMessage({type: "error"});',
+      '        ws.onclose = () => port.postMessage({type: "close"});',
+      '        ws.onmessage = () => port.postMessage({type: "req"});',
+      '      } catch (err) {',
+      '        port.postMessage({type: "error"});',
+      '      }',
+      '    } else if (d.cmd === "send" && ws && ws.readyState === 1) {',
+      '      try {',
+      '        ws.send(d.buf);',
+      '        if (d.recycle && d.buf instanceof ArrayBuffer) {',
+      '          port.postMessage({type: "recycle", buf: d.buf}, [d.buf]);',
+      '        }',
+      '      } catch (err) {}',
+      '    } else if (d.cmd === "close") {',
+      '      if (ws) { try { ws.close(); } catch (err) {} ws = null; }',
+      '      try { self.close(); } catch (err) {}',
+      '    }',
+      '  };',
+      '};',
+    ].join('\n');
+    let sw = null;
+    let blobUrl = null;
+    const revokeBlob = () => {
+      if (blobUrl) {
+        try { URL.revokeObjectURL(blobUrl); } catch (err) {}
+        blobUrl = null;
+      }
+    };
+    try {
+      blobUrl = URL.createObjectURL(new Blob([workerCode], {type: 'application/javascript'}));
+      const swName = 'ok-webrtc-tap-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      sw = new SharedWorker(blobUrl, {name: swName});
+      sw.port.start();
+    } catch (e) {
+      revokeBlob();
+      return null;
+    }
+    let wasOpen = false;
+    const adapter = {
+      readyState: WebSocket.CONNECTING,
+      send(buf, recycle) {
+        if (adapter.readyState !== WebSocket.OPEN) return false;
+        try {
+          if (buf instanceof ArrayBuffer) {
+            sw.port.postMessage({cmd: 'send', buf, recycle: !!recycle}, [buf]);
+            return true;
+          }
+          sw.port.postMessage({cmd: 'send', buf, recycle: false});
+          return false;
+        } catch (e) {
+          return false;
+        }
+      },
+      close() {
+        adapter.readyState = WebSocket.CLOSED;
+        revokeBlob();
+        try { sw.onerror = null; } catch (e) {}
+        try { sw.port.onmessage = null; } catch (e) {}
+        try { sw.port.postMessage({cmd: 'close'}); } catch (e) {}
+        try { sw.port.close(); } catch (e) {}
+      },
+    };
+    const opened = await new Promise(resolve => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        revokeBlob();
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), 2000);
+      sw.onerror = () => { clearTimeout(timer); done(false); };
+      sw.port.onmessage = (ev) => {
+        const m = ev.data;
+        if (!m) return;
+        if (m.type === 'open') {
+          clearTimeout(timer);
+          wasOpen = true;
+          adapter.readyState = WebSocket.OPEN;
+          done(true);
+        } else if (m.type === 'error') {
+          clearTimeout(timer);
+          adapter.readyState = WebSocket.CLOSED;
+          done(false);
+        } else if (m.type === 'close') {
+          clearTimeout(timer);
+          adapter.readyState = WebSocket.CLOSED;
+          if (wasOpen) tap.ended = true;
+          done(false);
+        } else if (m.type === 'recycle') {
+          if (!tap.ended && m.buf instanceof ArrayBuffer && m.buf.byteLength === pooledBufSize) {
+            pooledBuf = m.buf;
+          }
+        } else if (m.type === 'req') {
+          handleRequest();
+        }
+      };
+      try {
+        sw.port.postMessage({cmd: 'init', wsUrl});
+      } catch (e) {
+        clearTimeout(timer);
+        done(false);
+      }
+    });
+    if (!opened) {
+      adapter.close();
+      return null;
+    }
+    return adapter;
+  };
+
+  // Tier 2: Direct page WebSocket fallback (for opaque origins or strict worker-src CSP).
+  const connectDirectWs = async () => {
+    const rawWs = new WebSocket(wsUrl);
+    rawWs.binaryType = 'arraybuffer';
+    let wasOpen = false;
+    const adapter = {
+      get readyState() { return rawWs.readyState; },
+      send(buf, _recycle) {
+        if (rawWs.readyState === WebSocket.OPEN) {
+          rawWs.send(buf);
+        }
+        return false;
+      },
+      close() {
+        try { rawWs.onclose = null; } catch (e) {}
+        try { rawWs.close(); } catch (e) {}
+      },
+    };
+    rawWs.onmessage = () => { handleRequest(); };
+    rawWs.onclose = () => { if (wasOpen) tap.ended = true; };
+    const opened = await new Promise(resolve => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), 3000);
+      rawWs.onopen = () => { clearTimeout(timer); wasOpen = true; done(true); };
+      rawWs.onerror = () => { clearTimeout(timer); done(false); };
+    });
+    if (!opened) {
+      adapter.close();
+      return null;
+    }
+    return adapter;
+  };
+
+  let wsAdapter = await connectSharedWorker();
+  if (wsAdapter) {
+    tap.transport = 'shared-worker';
+  } else {
+    wsAdapter = await connectDirectWs();
+    tap.transport = 'direct-ws';
+  }
+  tap.ws = wsAdapter;
+  if (!wsAdapter) { tap.close(); return {status: 'ws-failed', videoColorSpace: null, transport: null}; }
   window.__okWebRtcTap = tap;
-  return {status: 'ok', videoColorSpace: tap.videoColorSpace || null};
+  return {status: 'ok', videoColorSpace: tap.videoColorSpace || null, transport: tap.transport};
 }"""
 
 # Exact ITU-R YUV -> BGR 3x4 affine matrices for cv2.transform(yuv3_uint8, M) -> bgr_uint8.
@@ -627,6 +820,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._tap_offset = (0.0, 0.0)
         self._next_tap_check = 0.0
         self._tap_installed = False
+        self._tap_transport: str | None = None
         self._webrtc_no_frame_count = 0
         self._last_frame_ts = 0.0
         self._frame_source: str | None = None
@@ -1305,6 +1499,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                             await asyncio.wait_for(
                                 old_page.evaluate(
                                     "() => { try { window.onbeforeunload = null; } catch (e) {} "
+                                    "try { if (window.__okWebRtcTap) window.__okWebRtcTap.close(); } catch (e) {} "
                                     "try { for (const pc of (window.__okPeerConnections || [])) { "
                                     "try { pc.close(); } catch (e) {} } } catch (e) {} }"
                                 ),
@@ -1417,6 +1612,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._video_color_space = None
         self._logged_video_cs_sig = None
         self._tap_installed = False
+        self._tap_transport = None
         self._webrtc_no_frame_count = 0
         self._last_frame_ts = 0.0
 
@@ -1581,6 +1777,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         if status == STATUS_ENDED:
             webrtc.disconnect()
             self._tap_installed = False
+            self._tap_transport = None
             self._next_tap_check = 0.0
             self._webrtc_no_frame_count = 0
             self._logged_video_cs_sig = None
@@ -1621,15 +1818,20 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 if isinstance(eval_res, dict):
                     status = str(eval_res.get("status") or "no-video")
                     cs_info = eval_res.get("videoColorSpace")
+                    transport = eval_res.get("transport")
                 else:
                     status = str(eval_res or "no-video")
                     cs_info = None
+                    transport = None
                 if status == "ws-failed":
                     result = status
                 if status != "ok":
                     continue
                 if isinstance(cs_info, dict):
                     self._record_video_color_space(cs_info)
+                if transport and transport != getattr(self, "_tap_transport", None):
+                    self._tap_transport = str(transport)
+                    logger.info("WebRTC frame tap connected via %s", self._tap_transport)
                 if frame == page.main_frame:
                     return "ok", (0.0, 0.0)
                 box = await (await frame.frame_element()).bounding_box()

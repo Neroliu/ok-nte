@@ -6625,6 +6625,686 @@ def test_is_main_npc_dialog_escape_gates_modes_and_restore():
     assert BaseNTETask.is_main is orig_method
 
 
+def test_webrtc_tap_shared_worker_zero_cdp_flood_and_low_input_latency():
+    """Live headless Chromium verification of WEBRTC_COLOR_AWARE_TAP_JS:
+    - Tier 1 SharedWorker WebSocket streams 1920x1080 frames at 12 FPS via real WebRtcFrameReceiver
+      with ZERO CDP Network.webSocketFrameSent events, ZERO Playwright ws framesent events,
+      and sub-200ms concurrent page.keyboard.down/up latency.
+    - Tier 2 direct-ws fallback still delivers frames when SharedWorker is unavailable."""
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from pathlib import Path
+    import threading
+    import time
+
+    from ok.device.capture_methods.browser_webrtc import WebRtcFrameReceiver
+    from playwright.async_api import async_playwright
+    from plugins.headless_cloud.headless_browser import (
+        WEBRTC_COLOR_AWARE_TAP_JS,
+        WEBRTC_STATUS_FRAME,
+        parse_webrtc_message,
+    )
+
+    html = (
+        "<!doctype html><html><body style='margin:0;background:#000'>"
+        "<canvas id='c' width='1920' height='1080' style='display:none'></canvas>"
+        "<video id='v' width='1920' height='1080' autoplay muted playsinline></video>"
+        "<script>"
+        "const c = document.getElementById('c');"
+        "const ctx = c.getContext('2d');"
+        "let tick = 0;"
+        "function draw() {"
+        "  tick++;"
+        "  ctx.fillStyle = (tick % 2 === 0) ? '#224488' : '#336699';"
+        "  ctx.fillRect(0, 0, 1920, 1080);"
+        "  ctx.fillStyle = '#ffffff';"
+        "  ctx.fillRect((tick * 17) % 1800, 100, 120, 120);"
+        "}"
+        "draw();"
+        "setInterval(draw, 33);"
+        "const v = document.getElementById('v');"
+        "v.srcObject = c.captureStream(30);"
+        "v.play().catch(() => {});"
+        "</script></body></html>"
+    ).encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, _fmt, *_args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_thread.start()
+
+    chromium_path = "/usr/local/bin/chromium-container"
+    launch_kwargs: dict[str, Any] = {
+        "headless": True,
+        "args": ["--no-sandbox", "--disable-dev-shm-usage", "--autoplay-policy=no-user-gesture-required"],
+    }
+    if Path(chromium_path).exists():
+        launch_kwargs["executable_path"] = chromium_path
+
+    async def _run() -> dict[str, Any]:
+        receiver_sw = WebRtcFrameReceiver()
+        receiver_direct = WebRtcFrameReceiver()
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(**launch_kwargs)
+                try:
+                    context = await browser.new_context(viewport={"width": 1920, "height": 1080})
+                    page = await context.new_page()
+
+                    cdp = await context.new_cdp_session(page)
+                    await cdp.send("Network.enable")
+                    cdp_ws_sent: list[int] = []
+                    pw_ws_sent: list[int] = []
+
+                    def _on_cdp_ws(ev: dict[str, Any]) -> None:
+                        payload = (ev.get("response") or {}).get("payloadData") or ""
+                        cdp_ws_sent.append(len(payload))
+
+                    cdp.on("Network.webSocketFrameSent", _on_cdp_ws)
+                    page.on("websocket", lambda ws: ws.on("framesent", lambda payload: pw_ws_sent.append(len(payload))))
+
+                    await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                    await page.wait_for_function(
+                        "() => { const v = document.getElementById('v'); return !!(v && v.videoWidth === 1920 && v.videoHeight === 1080); }",
+                        timeout=10000,
+                    )
+                    # Let a couple of VideoFrames arrive into the track before tapping.
+                    await asyncio.sleep(0.15)
+
+                    res_sw = await page.evaluate(WEBRTC_COLOR_AWARE_TAP_JS, {"wsUrl": receiver_sw.url})
+                    assert res_sw["status"] == "ok", f"unexpected tap install result: {res_sw}"
+                    assert res_sw["transport"] == "shared-worker", f"expected shared-worker, got {res_sw}"
+
+                    # Wait briefly for reader to capture first VideoFrame, then stream 24 frames at 12 FPS
+                    # while concurrently issuing Playwright keyboard down/up inputs.
+                    frames_ok = 0
+                    payload_bytes: list[int] = []
+                    key_latencies_ms: list[float] = []
+                    stream_done = asyncio.Event()
+
+                    def _pull_frames() -> None:
+                        nonlocal frames_ok
+                        deadline = time.monotonic() + 10.0
+                        while frames_ok < 24 and time.monotonic() < deadline:
+                            t0 = time.monotonic()
+                            msg = receiver_sw.request()
+                            if msg is None:
+                                time.sleep(0.02)
+                                continue
+                            status, frame, _cr, _er, _cs = parse_webrtc_message(msg)
+                            if status == WEBRTC_STATUS_FRAME and frame is not None:
+                                assert frame.shape == (1080, 1920, 3)
+                                frames_ok += 1
+                                payload_bytes.append(len(msg))
+                            dt = (1.0 / 12.0) - (time.monotonic() - t0)
+                            if dt > 0:
+                                time.sleep(dt)
+
+                    pull_task = asyncio.create_task(asyncio.to_thread(_pull_frames))
+                    # Issue 8 keyboard down/up cycles across the 12 FPS burst.
+                    for _ in range(8):
+                        await asyncio.sleep(0.18)
+                        kt0 = time.monotonic()
+                        await page.keyboard.down("w")
+                        await page.keyboard.up("w")
+                        key_latencies_ms.append((time.monotonic() - kt0) * 1000.0)
+                    await pull_task
+                    stream_done.set()
+
+                    # Close Tier-1 tap cleanly before testing Tier-2 fallback.
+                    await page.evaluate("() => { if (window.__okWebRtcTap) window.__okWebRtcTap.close(); }")
+                    sw_cdp_count = len(cdp_ws_sent)
+                    sw_pw_count = len(pw_ws_sent)
+
+                    # Tier 2 fallback: hide SharedWorker and verify direct-ws delivers frames cleanly.
+                    await page.evaluate("() => { window.SharedWorker = undefined; }")
+                    res_direct = await page.evaluate(WEBRTC_COLOR_AWARE_TAP_JS, {"wsUrl": receiver_direct.url})
+                    assert res_direct["status"] == "ok", f"direct-ws fallback failed: {res_direct}"
+                    assert res_direct["transport"] == "direct-ws", f"expected direct-ws, got {res_direct}"
+
+                    direct_ok = 0
+                    for _ in range(10):
+                        msg = await asyncio.to_thread(receiver_direct.request)
+                        if msg is None:
+                            await asyncio.sleep(0.05)
+                            continue
+                        status, frame, _cr, _er, _cs = parse_webrtc_message(msg)
+                        if status == WEBRTC_STATUS_FRAME and frame is not None:
+                            assert frame.shape == (1080, 1920, 3)
+                            direct_ok += 1
+                            if direct_ok >= 2:
+                                break
+                        await asyncio.sleep(0.05)
+
+                    await page.evaluate("() => { if (window.__okWebRtcTap) window.__okWebRtcTap.close(); }")
+                    return {
+                        "frames_ok": frames_ok,
+                        "min_payload_bytes": min(payload_bytes) if payload_bytes else 0,
+                        "max_key_ms": max(key_latencies_ms) if key_latencies_ms else 9999.0,
+                        "sw_cdp_count": sw_cdp_count,
+                        "sw_pw_count": sw_pw_count,
+                        "direct_ok": direct_ok,
+                    }
+                finally:
+                    await browser.close()
+        finally:
+            receiver_sw.close()
+            receiver_direct.close()
+
+    try:
+        stats = asyncio.run(_run())
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert stats["frames_ok"] == 24, f"expected 24 frames, got {stats}"
+    assert stats["min_payload_bytes"] >= 1920 * 1080 * 3 // 2, f"unexpected small payload: {stats}"
+    assert stats["sw_cdp_count"] == 0, f"SharedWorker leaked CDP Network.webSocketFrameSent events: {stats}"
+    assert stats["sw_pw_count"] == 0, f"SharedWorker leaked Playwright ws framesent events: {stats}"
+    assert stats["max_key_ms"] < 200.0, f"keyboard latency too high under 12 FPS load: {stats}"
+    assert stats["direct_ok"] >= 2, f"direct-ws fallback did not deliver frames: {stats}"
+
+
+def test_open_map_guard_uses_5s_interval_and_reopens_on_late_close():
+    """Hook #12b: BaseNTETask.open_map uses >=5s 'm' interval, applies zoom, reopens once if
+    map_zoom_in vanishes right after zoom, and restores cleanly on uninstall_hooks()."""
+    from plugins.headless_cloud import hooks as hooks_mod
+    from src.Labels import Labels
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_method = BaseNTETask.open_map
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeMapTask:
+        def __init__(self) -> None:
+            self.key_calls: list[tuple[str, float]] = []
+            self.clicks: list[tuple[float, float]] = []
+            self.wait_calls: list[dict[str, Any]] = []
+            self.find_seq = [False, True, False, True]  # wait_open1 (F,T), post-zoom check (F -> reopen!), wait_open2 (T)
+
+        def find_one(self, label, **_kw):
+            assert label == Labels.map_zoom_in
+            if self.find_seq:
+                return object() if self.find_seq.pop(0) else None
+            return object()
+
+        def send_key(self, key, interval=0, **_kw):
+            self.key_calls.append((key, float(interval)))
+
+        def wait_until(self, cond, pre_action=None, **kw):
+            self.wait_calls.append(dict(kw))
+            for _ in range(5):
+                if pre_action is not None:
+                    pre_action()
+                if cond():
+                    return True
+            raise AssertionError("wait_until never satisfied")
+
+        def operate_click(self, x, y):
+            self.clicks.append((x, y))
+
+        def sleep(self, _sec):
+            pass
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_open_map_guard"] is True
+
+        t = FakeMapTask()
+        BaseNTETask.open_map(t, zoom="low")
+        # Both wait_open calls fired; send_key("m") used HEADLESS_OPEN_MAP_KEY_INTERVAL_SEC (5.0s)
+        assert len(t.wait_calls) == 2
+        assert all(w.get("settle_time") == 0.4 for w in t.wait_calls)
+        assert t.key_calls and all(k == "m" and iv == hooks_mod.HEADLESS_OPEN_MAP_KEY_INTERVAL_SEC for k, iv in t.key_calls)
+        assert t.clicks == [(0.050, 0.590), (0.050, 0.590)]
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask.open_map is orig_method
+
+
+def test_is_main_exit_anomaly_modal_escape_and_restore():
+    """Hook #14 extension: BaseNTETask.is_main confirms '是否退出异象空间?' modal immediately when
+    check_exit=True, after >=4s when check_exit=False, stays passive when esc=False, and restores."""
+    from plugins.headless_cloud import hooks as hooks_mod
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_method = BaseNTETask.is_main
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def now(self) -> float:
+            return self.t
+
+    class FakeBox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class FakeDialogIcon:
+        def to_box(self):
+            return (0.84, 0.04, 0.97, 0.08)
+
+    class FakeModalTask:
+        def __init__(self, *, has_confirm_btn: bool = False, has_confirm_ocr: bool = True) -> None:
+            self.clock = FakeClock()
+            self.pos = type("Pos", (), {"screen": type("Scr", (), {"dialog_icon": FakeDialogIcon()})()})()
+            self.scene = type("Scene", (), {"set_logged_in": lambda _s: None})()
+            self.in_team_flag = False
+            self.has_confirm_btn = has_confirm_btn
+            self.has_confirm_ocr = has_confirm_ocr
+            self.events: list[tuple[Any, ...]] = []
+
+        def in_team_and_world(self):
+            return self.in_team_flag
+
+        def is_in_team(self):
+            return self.in_team_flag
+
+        def find_exit(self):
+            return False
+
+        def handle_monthly_card(self, log=False):
+            return False
+
+        def check_login(self):
+            return False
+
+        def box_of_screen(self, x1, y1, x2, y2, **kw):
+            return (x1, y1, x2, y2, kw.get("name"))
+
+        def find_one(self, _label, **_kw):
+            return None
+
+        def find_confirm(self, box=None, **_kw):
+            return FakeBox("confirm_btn") if self.has_confirm_btn else None
+
+        def ocr(self, box=None, match=None, **_kw):
+            name = box[4] if isinstance(box, tuple) and len(box) > 4 else ""
+            if name == "headless_exit_anomaly_modal":
+                return [FakeBox("是否退出异象空间?")]
+            if name == "headless_exit_confirm_ocr":
+                return [FakeBox("确认")] if self.has_confirm_ocr else []
+            return []
+
+        def send_key(self, key, **_kw):
+            self.events.append(("send_key", key))
+
+        def operate_click(self, target, y=-1):
+            if y != -1:
+                self.events.append(("operate_click_xy", round(float(target), 3), round(float(y), 3)))
+            else:
+                self.events.append(("operate_click", getattr(target, "name", target)))
+
+        def sleep(self, _sec):
+            pass
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_main_dialog_escape"] is True
+
+        # 1. check_exit=True confirms immediately without waiting 4s (via OCR when find_confirm is None)
+        t_imm = FakeModalTask(has_confirm_btn=False, has_confirm_ocr=True)
+        BaseNTETask.is_main(t_imm, esc=True, in_world=False, check_exit=True)
+        assert ("operate_click", "确认") in t_imm.events
+
+        # 2. check_exit=False waits >=4.0s, then falls back to fixed (0.603, 0.659) if btn+OCR both miss
+        t_delay = FakeModalTask(has_confirm_btn=False, has_confirm_ocr=False)
+        BaseNTETask.is_main(t_delay, esc=True, in_world=False, check_exit=False)
+        t_delay.clock.t = 3.0
+        BaseNTETask.is_main(t_delay, esc=True, in_world=False, check_exit=False)
+        assert not any(ev[0].startswith("operate_click") for ev in t_delay.events)
+        t_delay.clock.t = hooks_mod.HEADLESS_DIALOG_ESCAPE_DELAY_SEC + 0.2
+        BaseNTETask.is_main(t_delay, esc=True, in_world=False, check_exit=False)
+        assert ("operate_click_xy", 0.603, 0.659) in t_delay.events
+
+        # 3. esc=False stays completely passive
+        t_passive = FakeModalTask(has_confirm_btn=True)
+        BaseNTETask.is_main(t_passive, esc=False, in_world=False, check_exit=True)
+        assert t_passive.events == []
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask.is_main is orig_method
+
+
+def test_exit_anomaly_guard_precheck_ocr_fallback_min_cycles_and_restore():
+    """Hook #15: BaseNTETask.exit_anomaly skips ESC when modal is already open, uses 3s confirm
+    timeout + OCR fallback, guarantees >=2 full cycles even if clock passes 35s on cycle 1,
+    and restores cleanly on uninstall_hooks()."""
+    from plugins.headless_cloud import hooks as hooks_mod
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_method = BaseNTETask.exit_anomaly
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def now(self) -> float:
+            return self.t
+
+    class FakeBox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class FakeExitTask:
+        def __init__(self, *, modal_open_initially: bool = True, clock_jump_on_cycle1: bool = False) -> None:
+            self.clock = FakeClock()
+            self.modal_open = modal_open_initially
+            self.clock_jump_on_cycle1 = clock_jump_on_cycle1
+            self.exited = False
+            self.esc_count = 0
+            self.wait_confirm_timeouts: list[float] = []
+            self.clicked_targets: list[str] = []
+
+        def is_in_team(self):
+            return self.exited
+
+        def find_exit(self):
+            return not self.exited
+
+        def wait_until(self, cond, **_kw):
+            return bool(cond())
+
+        def box_of_screen(self, x1, y1, x2, y2, **kw):
+            return (x1, y1, x2, y2, kw.get("name"))
+
+        def find_confirm(self, box=None, **_kw):
+            return None
+
+        def ocr(self, box=None, match=None, **_kw):
+            if not self.modal_open:
+                return []
+            name = box[4] if isinstance(box, tuple) and len(box) > 4 else ""
+            if name == "headless_exit_anomaly_modal":
+                return [FakeBox("确认退出")]
+            if name == "headless_exit_confirm_ocr":
+                return [FakeBox("确认")]
+            return []
+
+        def send_key(self, key, **_kw):
+            if key == "esc":
+                self.esc_count += 1
+                self.modal_open = True
+                if self.clock_jump_on_cycle1 and self.esc_count == 1:
+                    # Simulate an extreme stall jumping past the 35s deadline during cycle 1.
+                    self.clock.t += 40.0
+
+        def wait_click_confirm(self, range=None, raise_if_not_found=False, time_out=1, **_kw):
+            self.wait_confirm_timeouts.append(float(time_out))
+            # Force OCR fallback path
+            return False
+
+        def operate_click(self, target, y=-1):
+            self.clicked_targets.append(getattr(target, "name", f"{target},{y}"))
+            self.modal_open = False
+            self.exited = True
+
+        def sleep(self, _sec):
+            pass
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_exit_anomaly_guard"] is True
+
+        # 1. Modal already open: skips ESC, tries 3s wait_click_confirm, falls back to OCR click -> exits on cycle 2
+        t1 = FakeExitTask(modal_open_initially=True)
+        assert BaseNTETask.exit_anomaly(t1) is True
+        assert t1.esc_count == 0
+        assert t1.wait_confirm_timeouts == [hooks_mod.HEADLESS_EXIT_ANOMALY_CONFIRM_TIMEOUT_SEC]
+        assert t1.clicked_targets == ["确认"]
+
+        # 2. Slow ESC jumps clock past 35s on cycle 1: still executes cycle 2 and confirms exit
+        t2 = FakeExitTask(modal_open_initially=False, clock_jump_on_cycle1=True)
+        assert BaseNTETask.exit_anomaly(t2) is True
+        assert t2.esc_count == 1
+        assert t2.clicked_targets == ["确认"]
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask.exit_anomaly is orig_method
+
+
+def test_furniture_click_aligns_non_row1_and_restores():
+    """Hook #16a: FurnitureTask.click_furniture aligns right-panel (0.938, y1/y2) click to matched
+    box_right row center when non-row-1, preserves (0.283/0.303) for row 1, and restores cleanly."""
+    from src.tasks.daily.FurnitureTask import FurnitureTask
+
+    orig_click = FurnitureTask.click_furniture
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeBox:
+        def __init__(self, y: int, height: int) -> None:
+            self.y = y
+            self.height = height
+
+    class FakeFurnitureTask:
+        def __init__(self, right_y: int, right_h: int = 80) -> None:
+            self.height = 1080
+            self.right_box = FakeBox(right_y, right_h)
+            self.clicks: list[tuple[float, float]] = []
+
+        def operate(self, fn, block=True):
+            return fn()
+
+        def scroll(self, _x, _y, _count):
+            pass
+
+        def box_of_screen(self, x1, y1, x2, y2, **_kw):
+            return (x1, y1, x2, y2)
+
+        def find_sift_feature(self, _furniture, box=None, **_kw):
+            if box == (0.738, 0.236, 0.805, 0.959):
+                return self.right_box
+            return FakeBox(300, 80)
+
+        def wait_until(self, cond, **_kw):
+            assert cond()
+            return True
+
+        def retry_on_action(self, action, **_kw):
+            assert action()
+            return True
+
+        def operate_click(self, _target):
+            pass
+
+        def click(self, x, y, move=True):
+            self.clicks.append((round(float(x), 3), round(float(y), 3)))
+
+        def sleep(self, _sec):
+            pass
+
+        def after_claim_action(self, _furniture):
+            return True
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_furniture_mammon_guard"] is True
+
+        # Row 1: center y = (276 + 40)/1080 = 0.293 -> stays at exact upstream (0.283, 0.303)
+        t_row1 = FakeFurnitureTask(right_y=276, right_h=80)
+        assert FurnitureTask.click_furniture(t_row1, "mammon") is True
+        assert t_row1.clicks == [(0.938, 0.283), (0.938, 0.303)]
+
+        # Row 3: center y = (540 + 40)/1080 = 0.537 -> aligned to (0.527, 0.547)
+        t_row3 = FakeFurnitureTask(right_y=540, right_h=80)
+        assert FurnitureTask.click_furniture(t_row3, "mammon") is True
+        assert len(t_row3.clicks) == 2
+        assert t_row3.clicks[0][0] == 0.938 and abs(t_row3.clicks[0][1] - 0.527) < 0.005
+        assert t_row3.clicks[1][0] == 0.938 and abs(t_row3.clicks[1][1] - 0.547) < 0.005
+    finally:
+        uninstall_hooks()
+
+    assert FurnitureTask.click_furniture is orig_click
+
+
+def test_furniture_claim_mammon_pulse_walk_diag_and_restore(tmp_path):
+    """Hook #16b: FurnitureTask.claim_mammon handles _MammonRecordFound, emits mammon_entry_miss
+    diagnostic on entry confirm timeout, uses bounded pulse-walk + interact-wait post-combat,
+    and restores cleanly on uninstall_hooks()."""
+    import numpy as np
+    from src.tasks.daily.FurnitureTask import FurnitureTask
+
+    orig_claim = FurnitureTask.claim_mammon
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeOcrBox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class FakeMammonTask:
+        def __init__(self, *, record_num: int = 0, entry_found: bool = True, reward_ready: bool = True) -> None:
+            self.record_num = record_num
+            self.entry_found = entry_found
+            self.reward_ready = reward_ready
+            self.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            self.width = 1920
+            self.height = 1080
+            self.interac_visible = False
+            self.confirm_visible = False
+            self.events: list[str] = []
+
+        def ocr(self, *args, **kwargs):
+            if kwargs.get("name") == "mammon_record":
+                return [FakeOcrBox(str(self.record_num))]
+            return [FakeOcrBox("可前往"), FakeOcrBox("钱多多")]
+
+        def parse_ocr_number(self, boxes):
+            return int(boxes[0].name) if boxes else 0
+
+        def box_of_screen(self, x1, y1, x2, y2, **kw):
+            return (x1, y1, x2, y2, kw.get("name"))
+
+        def wait_click_confirm(self, range=None, time_out=10, raise_if_not_found=False, on_found=None, **_kw):
+            if on_found is not None and self.entry_found:
+                on_found()
+            if range == (0.628, 0.712, 0.682, 0.815):
+                return self.entry_found
+            self.events.append("reward_confirm_clicked")
+            return self.reward_ready
+
+        def walk_until_combat(self, run=True):
+            self.events.append("walk_until_combat")
+            return True
+
+        def combat_once(self):
+            self.events.append("combat_once")
+
+        def rotate_and_find_treasure(self):
+            self.events.append("rotate_and_find_treasure")
+
+        def find_confirm(self, box=None, **_kw):
+            return object() if self.confirm_visible else None
+
+        def find_exit(self):
+            return True
+
+        def _calc_walk_direction(self, _target, _last_dir, _y_off, _x_thr, _centered):
+            return "w", True
+
+        def find_treasure(self):
+            return type("TreasureBox", (), {"x": 960, "y": 400})()
+
+        def find_interac(self):
+            return object() if self.interac_visible else None
+
+        def walk_to_treasure(self):
+            self.events.append("fallback_walk")
+
+        def send_key(self, key, **_kw):
+            self.events.append(f"send_key:{key}")
+            if key == "f":
+                self.confirm_visible = True
+
+        def send_key_down(self, key):
+            self.events.append(f"down:{key}")
+            self.interac_visible = True
+
+        def send_key_up(self, key):
+            self.events.append(f"up:{key}")
+
+        def sleep(self, _sec):
+            pass
+
+        def next_frame(self):
+            pass
+
+        def wait_until(self, cond, pre_action=None, **_kw):
+            for _ in range(3):
+                if pre_action is not None:
+                    pre_action()
+                res = cond()
+                if res:
+                    return res
+            return None
+
+        def retry_on_action(self, action, **_kw):
+            return action()
+
+        def exit_anomaly(self):
+            self.events.append("exit_anomaly")
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap(), logs_dir=tmp_path)
+        assert installed["nte_furniture_mammon_guard"] is True
+
+        # 1. Existing record -> returns True early via _MammonRecordFound
+        t_rec = FakeMammonTask(record_num=5, entry_found=True)
+        assert FurnitureTask.claim_mammon(t_rec) is True
+        assert t_rec.events == []
+
+        # 2. Entry confirm miss -> emits mammon_entry_miss diagnostic screenshot and returns False
+        t_miss = FakeMammonTask(record_num=0, entry_found=False)
+        assert FurnitureTask.claim_mammon(t_miss) is False
+        shots = list((tmp_path / "screenshots").glob("mammon_entry_miss_*.jpg"))
+        assert len(shots) == 1
+
+        # 3. Full post-combat flow -> pulse-walk hits interac -> sends 'f' -> clicks reward confirm -> True
+        t_ok = FakeMammonTask(record_num=0, entry_found=True, reward_ready=True)
+        assert FurnitureTask.claim_mammon(t_ok) is True
+        assert "walk_until_combat" in t_ok.events
+        assert "combat_once" in t_ok.events
+        assert "send_key:f" in t_ok.events
+        assert "reward_confirm_clicked" in t_ok.events
+        assert "exit_anomaly" not in t_ok.events
+    finally:
+        uninstall_hooks()
+
+    assert FurnitureTask.claim_mammon is orig_claim
+
+
+
 
 
 

@@ -68,6 +68,14 @@ HEADLESS_CLAIM_STEPBACK_MAX_PULSES = 3
 HEADLESS_CLAIM_STEPBACK_HOLD_SEC = 0.25
 HEADLESS_CLAIM_LALT_FALLBACK_AFTER_F = 2
 HEADLESS_MAP_TELEPORT_TIMEOUT_SEC = 10.0
+HEADLESS_OPEN_MAP_KEY_INTERVAL_SEC = 5.0
+HEADLESS_EXIT_ANOMALY_CONFIRM_BOX = (0.50, 0.60, 0.72, 0.72)
+HEADLESS_EXIT_ANOMALY_MODAL_OCR_BOX = (0.32, 0.28, 0.68, 0.56)
+HEADLESS_EXIT_ANOMALY_BTN_OCR_BOX = (0.50, 0.61, 0.71, 0.71)
+HEADLESS_EXIT_ANOMALY_BTN_FALLBACK_POS = (0.603, 0.659)
+HEADLESS_EXIT_ANOMALY_CONFIRM_TIMEOUT_SEC = 3.0
+HEADLESS_EXIT_ANOMALY_TIMEOUT_SEC = 35.0
+HEADLESS_EXIT_ANOMALY_MIN_CYCLES = 2
 HEADLESS_CINEMA_DIALOG_CLICK_INTERVAL_SEC = 1.0
 HEADLESS_CINEMA_DIALOG_PLAIN_CLICKS = 2
 HEADLESS_DIALOG_ESCAPE_DELAY_SEC = 4.0
@@ -76,7 +84,10 @@ HEADLESS_DIALOG_STUCK_GAP_RESET_SEC = 6.0
 HEADLESS_DIALOG_ICON_FALLBACK_BOX = (0.844922, 0.047222, 0.975, 0.074306)
 HEADLESS_DIALOG_OPTION_OCR_BOX = (0.685, 0.51, 0.96, 0.82)
 HEADLESS_DIALOG_OPTION_ICON_BOX = (0.6887, 0.5160, 0.7121, 0.7764)
+MAX_MAMMON_ENTRY_MISS_SCREENSHOTS = 5
 _LEAVE_DIALOG_RE = re.compile(r"离开")
+_EXIT_ANOMALY_MODAL_RE = re.compile(r"确认退出|是否退出异象空间|退出异象空间")
+_CONFIRM_TEXT_RE = re.compile(r"确认")
 
 
 def _task_now(task: Any) -> float:
@@ -232,6 +243,115 @@ def _try_escape_npc_dialog(task: Any, *, step: int = 1) -> str:
             logger.debug("NPC dialog space-advance check skipped: %s", exc)
 
     return ""
+
+
+def _is_exit_anomaly_modal(task: Any) -> bool:
+    """Return True when the in-game '确认退出 / 是否退出异象空间?' modal is displayed."""
+    ocr_fn = getattr(task, "ocr", None)
+    box_of_screen = getattr(task, "box_of_screen", None)
+    if not (callable(ocr_fn) and callable(box_of_screen)):
+        return False
+    try:
+        modal_box = box_of_screen(*HEADLESS_EXIT_ANOMALY_MODAL_OCR_BOX, name="headless_exit_anomaly_modal")
+        matches = ocr_fn(box=modal_box, match=_EXIT_ANOMALY_MODAL_RE)
+        return any(
+            _EXIT_ANOMALY_MODAL_RE.search(str(getattr(m, "name", "") or ""))
+            for m in (matches or ())
+        )
+    except Exception as exc:
+        logger.debug("Exit-anomaly modal OCR check skipped: %s", exc)
+        return False
+
+
+def _click_exit_anomaly_confirm(task: Any) -> str:
+    """Click the '确认' button on the exit-anomaly confirmation modal."""
+    box_of_screen = getattr(task, "box_of_screen", None)
+    find_confirm = getattr(task, "find_confirm", None)
+    operate_click = getattr(task, "operate_click", None)
+    click_fn = getattr(task, "click", None)
+
+    def _do_click(target: Any, y: float = -1) -> bool:
+        if callable(operate_click):
+            if y != -1:
+                operate_click(target, y)
+            else:
+                operate_click(target)
+            return True
+        if callable(click_fn):
+            if y != -1:
+                click_fn(target, y, move=True)
+            else:
+                click_fn(target, move=True)
+            return True
+        return False
+
+    if callable(find_confirm) and callable(box_of_screen):
+        try:
+            cbox = box_of_screen(*HEADLESS_EXIT_ANOMALY_CONFIRM_BOX, hcenter=True)
+            btn = find_confirm(box=cbox)
+            if btn and _do_click(btn):
+                return "exit_modal_confirm_btn"
+        except Exception as exc:
+            logger.debug("Exit-anomaly find_confirm check skipped: %s", exc)
+
+    ocr_fn = getattr(task, "ocr", None)
+    if callable(ocr_fn) and callable(box_of_screen):
+        try:
+            btn_box = box_of_screen(*HEADLESS_EXIT_ANOMALY_BTN_OCR_BOX, name="headless_exit_confirm_ocr")
+            matches = ocr_fn(box=btn_box, match=_CONFIRM_TEXT_RE)
+            filtered = [
+                m
+                for m in (matches or ())
+                if _CONFIRM_TEXT_RE.search(str(getattr(m, "name", "") or ""))
+            ]
+            if filtered and _do_click(filtered[-1]):
+                return "exit_modal_confirm_ocr"
+        except Exception as exc:
+            logger.debug("Exit-anomaly confirm OCR check skipped: %s", exc)
+
+    if _do_click(*HEADLESS_EXIT_ANOMALY_BTN_FALLBACK_POS):
+        return "exit_modal_confirm_fallback"
+    return ""
+
+
+def _emit_mammon_entry_miss_diagnostic(
+    task: Any,
+    cap: Any,
+    *,
+    logs_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Save a bounded diagnostic snapshot + right-panel OCR when Mammon entry confirm times out."""
+    ocr_texts: list[str] = []
+    ocr_fn = getattr(task, "ocr", None)
+    box_of_screen = getattr(task, "box_of_screen", None)
+    if callable(ocr_fn) and callable(box_of_screen):
+        try:
+            panel_box = box_of_screen(0.65, 0.20, 0.99, 0.96, name="headless_mammon_right_panel")
+            for item in ocr_fn(box=panel_box) or []:
+                txt = str(getattr(item, "name", "") or "").strip()
+                if txt:
+                    ocr_texts.append(txt)
+        except Exception as exc:
+            logger.debug("Mammon entry miss OCR skipped: %s", exc)
+    shot_path = _save_bounded_diagnostic_screenshot(
+        task,
+        cap,
+        logs_dir,
+        prefix="mammon_entry_miss",
+        max_files=MAX_MAMMON_ENTRY_MISS_SCREENSHOTS,
+    )
+    diag = {
+        "task": type(task).__name__,
+        "right_panel_ocr": ocr_texts[:16],
+        "screenshot": shot_path,
+    }
+    logger.info(
+        "Mammon entry confirm miss diagnostic task=%s right_panel_ocr=%s shot=%s",
+        diag["task"],
+        diag["right_panel_ocr"],
+        diag["screenshot"] or "none",
+    )
+    return diag
 
 
 def _has_cloud_red_health_bar(task: Any) -> bool:
@@ -2632,6 +2752,62 @@ def install_hooks(
         logger.debug("Skipping click_map_teleport timeout hook: %s", e)
         installed["nte_map_teleport_timeout"] = False
 
+    # 12b. Prevent BaseNTETask.open_map() double-'m' toggle under headless cloud latency:
+    #      upstream sends 'm' with interval=2s, which fires a 2nd 'm' when send_key('m') takes
+    #      1.5-3.2s and closes the map right as map_zoom_in renders.
+    try:
+        from src.Labels import Labels
+        from src.tasks.BaseNTETask import BaseNTETask
+
+        orig_open_map = _ORIGINALS.get((BaseNTETask, "open_map"), BaseNTETask.open_map)
+
+        def _headless_open_map(self_task: Any, zoom: Any = "mid") -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_open_map(self_task, zoom=zoom)
+
+            def _wait_open() -> None:
+                self_task.wait_until(
+                    lambda: self_task.find_one(Labels.map_zoom_in),
+                    time_out=30,
+                    pre_action=lambda: self_task.send_key("m", interval=HEADLESS_OPEN_MAP_KEY_INTERVAL_SEC),
+                    settle_time=0.4,
+                    raise_if_not_found=True,
+                )
+
+            def _apply_zoom() -> None:
+                if zoom is None:
+                    return
+                if isinstance(zoom, str):
+                    if zoom == "max":
+                        self_task.operate_click(0.050, 0.372)
+                    elif zoom == "mid":
+                        self_task.operate_click(0.050, 0.526)
+                    elif zoom == "low":
+                        self_task.operate_click(0.050, 0.590)
+                    elif zoom == "min":
+                        self_task.operate_click(0.050, 0.680)
+                elif callable(zoom):
+                    zoom()
+
+            _wait_open()
+            self_task.sleep(1)
+            _apply_zoom()
+            self_task.sleep(0.5)
+            # Guard against a late toggle closing the map right after zoom click.
+            if not self_task.find_one(Labels.map_zoom_in):
+                logger.info("Headless BaseNTETask.open_map detected map closed after zoom; reopening once")
+                _wait_open()
+                self_task.sleep(1)
+                _apply_zoom()
+                self_task.sleep(0.5)
+
+        _patch(BaseNTETask, "open_map", _headless_open_map)
+        installed["nte_open_map_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseNTETask.open_map guard hook: %s", e)
+        installed["nte_open_map_guard"] = False
+
     # 13. Harden CinemaDateTask._open_date_invite under Welink cloud NPC dialogue:
     #     after 2 plain clicks on '请给我两张票吧', escalate to alternating send_key('f')
     #     and lalt+click, and cleanly exit the NPC dialogue on timeout before re-raising.
@@ -2754,11 +2930,33 @@ def install_hooks(
                 _reset_dialog_escape_state(self_task)
                 return ret
 
-            if not _is_in_npc_dialog(self_task):
+            in_npc_dialog = _is_in_npc_dialog(self_task)
+            in_exit_modal = False if in_npc_dialog else _is_exit_anomaly_modal(self_task)
+            if not in_npc_dialog and not in_exit_modal:
                 _reset_dialog_escape_state(self_task)
                 return ret
 
             now_t = _task_now(self_task)
+            if in_exit_modal and check_exit:
+                last_escape = getattr(self_task, "_headless_dialog_last_escape_at", None)
+                if last_escape is not None and (now_t - float(last_escape)) < HEADLESS_DIALOG_ESCAPE_INTERVAL_SEC:
+                    return ret
+                step = int(getattr(self_task, "_headless_dialog_escape_step", 0) or 0) + 1
+                self_task._headless_dialog_escape_step = step
+                self_task._headless_dialog_last_escape_at = now_t
+                acted = _click_exit_anomaly_confirm(self_task)
+                if acted:
+                    logger.info(
+                        "Headless BaseNTETask.is_main confirming exit-anomaly modal via %s (task=%s, check_exit=True, step=%d)",
+                        acted,
+                        type(self_task).__name__,
+                        step,
+                    )
+                    sleep_fn = getattr(self_task, "sleep", None)
+                    if callable(sleep_fn):
+                        sleep_fn(1.0)
+                return ret
+
             stuck_since = getattr(self_task, "_headless_dialog_stuck_since", None)
             last_seen = getattr(self_task, "_headless_dialog_last_seen_at", None)
             if (
@@ -2783,15 +2981,29 @@ def install_hooks(
             step = int(getattr(self_task, "_headless_dialog_escape_step", 0) or 0) + 1
             self_task._headless_dialog_escape_step = step
             self_task._headless_dialog_last_escape_at = now_t
-            acted = _try_escape_npc_dialog(self_task, step=step)
-            if acted:
-                logger.info(
-                    "Headless BaseNTETask.is_main escaping stuck NPC dialog via %s (task=%s, stuck=%.1fs, step=%d)",
-                    acted,
-                    type(self_task).__name__,
-                    now_t - float(stuck_since),
-                    step,
-                )
+            if in_exit_modal:
+                acted = _click_exit_anomaly_confirm(self_task)
+                if acted:
+                    logger.info(
+                        "Headless BaseNTETask.is_main escaping stuck exit-anomaly modal via %s (task=%s, stuck=%.1fs, step=%d)",
+                        acted,
+                        type(self_task).__name__,
+                        now_t - float(stuck_since),
+                        step,
+                    )
+                    sleep_fn = getattr(self_task, "sleep", None)
+                    if callable(sleep_fn):
+                        sleep_fn(1.0)
+            else:
+                acted = _try_escape_npc_dialog(self_task, step=step)
+                if acted:
+                    logger.info(
+                        "Headless BaseNTETask.is_main escaping stuck NPC dialog via %s (task=%s, stuck=%.1fs, step=%d)",
+                        acted,
+                        type(self_task).__name__,
+                        now_t - float(stuck_since),
+                        step,
+                    )
             return ret
 
         _patch(BaseNTETask, "is_main", _headless_is_main)
@@ -2799,6 +3011,231 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping BaseNTETask.is_main NPC dialog escape hook: %s", e)
         installed["nte_main_dialog_escape"] = False
+
+    # 15. Harden BaseNTETask.exit_anomaly() against slow ESC / open exit-confirm modal:
+    #     check for the exit-confirm button BEFORE sending ESC, use a 3s confirm timeout
+    #     instead of 1s, and guarantee at least 2 full check cycles before giving up.
+    try:
+        from src.tasks.BaseNTETask import BaseNTETask
+
+        orig_exit_anomaly = _ORIGINALS.get((BaseNTETask, "exit_anomaly"), BaseNTETask.exit_anomaly)
+
+        def _headless_exit_anomaly(self_task: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_exit_anomaly(self_task)
+
+            deadline = _task_now(self_task) + HEADLESS_EXIT_ANOMALY_TIMEOUT_SEC
+            cycles = 0
+            while cycles < HEADLESS_EXIT_ANOMALY_MIN_CYCLES or _task_now(self_task) < deadline:
+                cycles += 1
+                if self_task.is_in_team() and not self_task.find_exit():
+                    if self_task.wait_until(
+                        lambda: self_task.is_in_team() and not self_task.find_exit(),
+                        settle_time=0.5,
+                        time_out=1,
+                    ):
+                        return True
+
+                # Check if the exit confirmation modal is ALREADY visible before sending ESC.
+                confirm_box = self_task.box_of_screen(*HEADLESS_EXIT_ANOMALY_CONFIRM_BOX, hcenter=True)
+                has_modal = bool(self_task.find_confirm(box=confirm_box)) or _is_exit_anomaly_modal(self_task)
+                if not has_modal:
+                    self_task.send_key("esc", after_sleep=1)
+
+                clicked = self_task.wait_click_confirm(
+                    range=HEADLESS_EXIT_ANOMALY_CONFIRM_BOX,
+                    raise_if_not_found=False,
+                    time_out=HEADLESS_EXIT_ANOMALY_CONFIRM_TIMEOUT_SEC,
+                )
+                if not clicked and _is_exit_anomaly_modal(self_task):
+                    acted = _click_exit_anomaly_confirm(self_task)
+                    if acted:
+                        logger.info(
+                            "Headless BaseNTETask.exit_anomaly confirmed modal via %s (cycle=%d)",
+                            acted,
+                            cycles,
+                        )
+                        clicked = True
+                if clicked:
+                    self_task.sleep(2)
+            return False
+
+        _patch(BaseNTETask, "exit_anomaly", _headless_exit_anomaly)
+        installed["nte_exit_anomaly_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseNTETask.exit_anomaly guard hook: %s", e)
+        installed["nte_exit_anomaly_guard"] = False
+
+    # 16. Harden FurnitureTask.click_furniture() & claim_mammon() under headless cloud:
+    #     - Align the right-panel claim/go click with the matched box_right item's y-coordinate
+    #       when it is not in row 1 (falling back to upstream (0.938, 0.283)/(0.938, 0.303)).
+    #     - Reuse bounded pulse-walk + interact-wait (_headless_pulse_walk_to_target /
+    #       _headless_interact_and_wait_claim) for Mammon's post-combat treasure chest, and emit
+    #       a bounded diagnostic snapshot + OCR if the entry confirm times out.
+    try:
+        from src.tasks.daily.FurnitureTask import FurnitureTask, _MammonRecordFound
+
+        orig_click_furniture = _ORIGINALS.get(
+            (FurnitureTask, "click_furniture"), FurnitureTask.click_furniture
+        )
+        orig_claim_mammon = _ORIGINALS.get(
+            (FurnitureTask, "claim_mammon"), FurnitureTask.claim_mammon
+        )
+
+        def _headless_click_furniture(self_task: Any, furniture: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_click_furniture(self_task, furniture)
+
+            self_task.operate(
+                lambda: self_task.scroll(0.8566, 0.4701, 40),
+                block=True,
+            )
+
+            box_left = self_task.box_of_screen(0.024, 0.181, 0.278, 0.775, hcenter=True)
+            self_task.wait_until(
+                lambda: self_task.find_sift_feature(furniture, box=box_left),
+                raise_if_not_found=True,
+            )
+            self_task.sleep(0.5)
+            box_right = self_task.box_of_screen(0.738, 0.236, 0.805, 0.959, hcenter=True)
+            matched_right: list[Any] = [None]
+
+            def action() -> Any:
+                box = self_task.find_sift_feature(furniture, box=box_left, small_target_scene_scale=3)
+                if box:
+                    self_task.operate_click(box)
+                    self_task.sleep(0.5)
+                    rbox = self_task.find_sift_feature(furniture, box=box_right, small_target_scene_scale=3)
+                    if rbox:
+                        matched_right[0] = rbox
+                        return True
+                self_task.sleep(0.5)
+                return None
+
+            self_task.retry_on_action(action, attempt=10, raise_if_failed=True)
+
+            y1, y2 = 0.283, 0.303
+            rbox = matched_right[0]
+            screen_h = float(getattr(self_task, "height", 0) or 0)
+            if rbox is not None and screen_h > 0:
+                try:
+                    ry = float(getattr(rbox, "y", 0))
+                    rh = float(getattr(rbox, "height", 0))
+                    row_cy = (ry + rh / 2.0) / screen_h
+                    if 0.24 <= row_cy <= 0.94 and abs(row_cy - 0.293) > 0.045:
+                        y1 = max(0.24, row_cy - 0.010)
+                        y2 = min(0.95, row_cy + 0.010)
+                        logger.info(
+                            "Headless FurnitureTask.click_furniture aligning right-panel click to matched row y=%.3f (%.3f/%.3f)",
+                            row_cy,
+                            y1,
+                            y2,
+                        )
+                except Exception:
+                    pass
+
+            self_task.sleep(0.5)
+            self_task.operate(
+                lambda: (
+                    self_task.click(0.938, y1, move=True),
+                    self_task.sleep(0.1),
+                    self_task.click(0.938, y2, move=True),
+                ),
+                block=True,
+            )
+            self_task.sleep(0.5)
+            return self_task.after_claim_action(furniture)
+
+        def _headless_claim_mammon(self_task: Any) -> bool:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return bool(orig_claim_mammon(self_task))
+
+            def check_record() -> None:
+                mammon_record = self_task.ocr(0.634, 0.609, 0.762, 0.674, name="mammon_record")
+                if self_task.parse_ocr_number(mammon_record) > 0:
+                    raise _MammonRecordFound("mammon has record")
+
+            try:
+                run_mammon = self_task.wait_click_confirm(
+                    range=(0.628, 0.712, 0.682, 0.815),
+                    time_out=10,
+                    raise_if_not_found=False,
+                    on_found=check_record,
+                )
+            except _MammonRecordFound:
+                return True
+
+            if not run_mammon:
+                _emit_mammon_entry_miss_diagnostic(self_task, cap, logs_dir=logs_dir)
+                return False
+
+            if self_task.walk_until_combat(run=True):
+                self_task.combat_once()
+                self_task.rotate_and_find_treasure()
+                confirm_box = self_task.box_of_screen(0.4168, 0.8153, 0.4609, 0.9049, hcenter=True)
+                mammon_diag_emitted = [False]
+
+                def action() -> bool:
+                    if self_task.find_confirm(box=confirm_box):
+                        return bool(
+                            self_task.wait_click_confirm(
+                                range=confirm_box,
+                                raise_if_not_found=False,
+                                time_out=10,
+                            )
+                        )
+                    walk_info = _headless_pulse_walk_to_target(
+                        self_task,
+                        find_function=self_task.find_treasure,
+                        end_condition=self_task.find_interac,
+                        time_out=HEADLESS_CLAIM_WALK_TIMEOUT_SEC,
+                        y_offset=0.1,
+                        x_threshold=0.15,
+                        fallback_walk=self_task.walk_to_treasure,
+                        press_f_on_hit=True,
+                        check_domain_exit=True,
+                    )
+                    if walk_info.get("exited_domain"):
+                        return False
+                    confirmed_btn, telemetry = _headless_interact_and_wait_claim(
+                        self_task,
+                        claim_check=lambda: self_task.find_confirm(box=confirm_box),
+                        walk_info=walk_info,
+                        timeout_sec=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
+                    )
+                    if confirmed_btn:
+                        return bool(
+                            self_task.wait_click_confirm(
+                                range=confirm_box,
+                                raise_if_not_found=False,
+                                time_out=10,
+                            )
+                        )
+                    if not mammon_diag_emitted[0]:
+                        mammon_diag_emitted[0] = True
+                        _emit_claim_miss_diagnostic(
+                            self_task,
+                            cap,
+                            reason="mammon_claim_miss",
+                            logs_dir=logs_dir,
+                            extra=telemetry,
+                        )
+                    return False
+
+                if self_task.retry_on_action(action):
+                    return True
+            self_task.exit_anomaly()
+            return False
+
+        _patch(FurnitureTask, "click_furniture", _headless_click_furniture)
+        _patch(FurnitureTask, "claim_mammon", _headless_claim_mammon)
+        installed["nte_furniture_mammon_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping FurnitureTask Mammon guard hook: %s", e)
+        installed["nte_furniture_mammon_guard"] = False
 
     _ACTIVE = True
     return installed
