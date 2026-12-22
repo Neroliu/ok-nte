@@ -18,6 +18,7 @@ from src.tasks.daily.DailyRoutineTask import (
     DailyRoutineTask,
     _display_width,
     format_failed_item,
+    register_daily_task,
     routine_has_active_tasks,
     selected_routine_tasks,
     selection_is_complete,
@@ -28,9 +29,15 @@ from src.tasks.onetime.AnomalyHunter import AnomalyHunter
 from src.tasks.onetime.AnomalyTask import AnomalyTask
 
 
+def _new_routine():
+    task = object.__new__(DailyRoutineTask)
+    task._executor = SimpleNamespace(onetime_tasks=[])
+    return task
+
+
 class TestDailyRoutineConfig(unittest.TestCase):
     def _routine_task(self, items):
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task.config = {DailyRoutineTask.CONF_ITEMS: items}
         task.routine_task_configs = {}
         return task
@@ -75,12 +82,12 @@ class TestDailyRoutineConfig(unittest.TestCase):
         self.assertNotIn("daily_anomaly", enabled)
 
     def test_anomaly_routine_entries_use_the_original_task_classes(self):
-        entries = DailyRoutineTask.entries_by_id()
+        entries = _new_routine().entries_by_id()
 
         self.assertIs(entries["daily_anomaly"].task_class, AnomalyTask)
         self.assertIs(entries["daily_anomaly_hunter"].task_class, AnomalyHunter)
 
-    @patch("src.tasks.daily.DailyRoutineTask.Config")
+    @patch("src.tasks.daily.DailyRoutineTask._DailyConfigStore")
     def test_on_create_uses_a_separate_task_config_store(self, config_class):
         task = self._routine_task([])
         config_class.return_value = DailyRoutineTask.default_task_configs()
@@ -121,6 +128,90 @@ class TestDailyRoutineConfig(unittest.TestCase):
                 self.assertEqual(
                     task.queue_batch_status(), [item["id"] for item in saved if item["enabled"]]
                 )
+
+    def test_first_run_prunes_only_tasks_missing_at_execution(self):
+        @register_daily_task("cultivation_goal", daily_config=True, exclusive_group="daily_anomaly")
+        class Plugin:
+            @staticmethod
+            def setup_config(schema, *, daily):
+                schema.default_config = {"weekly": False} if daily else {}
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(NTEOneTimeTask, "run"),
+            patch(
+                "ok.util.config.get_relative_path",
+                side_effect=lambda _, name: str(Path(folder) / name),
+            ),
+        ):
+            def start():
+                task = self._routine_task([])
+                task.config = Config("DailyRoutineTask", {task.CONF_ITEMS: task.default_items()})
+                task.on_create()
+                task.task_status = {}
+                task.single_task_request = None
+                task.do_run = Mock()
+                return task
+
+            task = start()
+            plugin = Plugin()
+            task.executor.onetime_tasks.append(plugin)
+            task.run()
+            task.set_item_enabled("cultivation_goal", True)
+            task.daily_task_config("cultivation_goal", plugin)["weekly"] = True
+            self.assertNotIn("daily_anomaly", task.queue_batch_status())
+
+            task = start()
+            task.set_item_enabled("coffee", True)
+            self.assertNotIn("cultivation_goal", task.queue_batch_status())
+            path = Path(folder) / "DailyRoutineTaskConfigs.json"
+            self.assertEqual(read_json_file(path)["cultivation_goal"], {"weekly": True})
+
+            @register_daily_task(
+                "cultivation_goal", daily_config=True, exclusive_group="daily_anomaly"
+            )
+            class Reloaded(Plugin):
+                pass
+
+            child = Reloaded()
+            task.executor.onetime_tasks.append(child)
+            task.run()
+            self.assertIs(task.entries_by_id()["cultivation_goal"].task_class, Reloaded)
+            self.assertIn("cultivation_goal", task.queue_batch_status())
+            self.assertTrue(task.daily_task_config("cultivation_goal", child)["weekly"])
+            task.executor.onetime_tasks.clear()
+            self.assertNotIn("cultivation_goal", task.entries_by_id())
+            task.run()
+            self.assertIn("cultivation_goal", read_json_file(path))
+            task = start()
+            task.normalize_items()
+            self.assertIn("cultivation_goal", read_json_file(path))
+            task.run()
+            self.assertNotIn("cultivation_goal", read_json_file(path))
+            saved = read_json_file(Path(folder) / "DailyRoutineTask.json")[task.CONF_ITEMS]
+            self.assertNotIn("cultivation_goal", [item["id"] for item in saved])
+            self.assertIn({"id": "coffee", "enabled": True}, saved)
+
+    def test_duplicate_daily_ids_cannot_replace_existing_entries(self):
+        @register_daily_task("coffee")
+        class Conflict:
+            pass
+
+        @register_daily_task("plugin")
+        class First:
+            pass
+
+        @register_daily_task("plugin")
+        class Second:
+            pass
+
+        task = self._routine_task([])
+        task.log_error_gated = Mock()
+        task.executor.onetime_tasks.extend([Conflict(), First(), Second()])
+        entries = task.entries_by_id()
+        self.assertIsNot(entries["coffee"].task_class, Conflict)
+        self.assertIs(entries["plugin"].task_class, First)
+        self.assertEqual(task.log_error_gated.call_count, 2)
 
     def test_daily_task_config_is_saved_separately_without_changing_normal_config(self):
         routine_task = self._routine_task([])
@@ -177,7 +268,7 @@ class TestDailyRoutineConfig(unittest.TestCase):
         self.assertEqual(saved[AnomalyTask.CONF_STAMINA_TARGET], 120)
 
     def test_daily_anomaly_cycle_is_saved_to_the_routine_config(self):
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task.routine_task_configs = {}
         task.task_status = {"daily_anomaly": "pending"}
         task._active_routine_task = None
@@ -246,7 +337,7 @@ class TestDailyRoutineConfig(unittest.TestCase):
         task = self._routine_task(
             [
                 {"id": entry.task_id, "enabled": entry.task_id == "coffee"}
-                for entry in DailyRoutineTask.entries_by_id().values()
+                for entry in DAILY_ROUTINE_ENTRIES
             ]
         )
         task.task_for_id = Mock(return_value=None)
@@ -270,7 +361,7 @@ class TestDailyRoutineConfig(unittest.TestCase):
         self.assertTrue(selection_is_complete(items, task.entries_by_id()))
 
     def test_full_selection_accepts_one_choice_per_exclusive_group(self):
-        entries = DailyRoutineTask.entries_by_id()
+        entries = _new_routine().entries_by_id()
         items = [
             {
                 "id": entry.task_id,
@@ -357,7 +448,7 @@ class TestDailyRoutineStart(unittest.TestCase):
         controller.do_start.assert_called_once_with(routine_task)
 
     def test_daily_routine_do_run_executes_selected_tasks_in_order_and_records_results(self):
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task.scene = Mock()
         task.is_chinese = Mock(return_value=False)
         task.normalize_items = Mock(
@@ -402,7 +493,7 @@ class TestDailyRoutineStart(unittest.TestCase):
         second.do_run.assert_called_once_with()
 
     def test_active_task_context_delegates_sleep_checks(self):
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task._active_routine_task = None
         task.sleep_check_interval = 1
         task.config = {}
@@ -429,7 +520,7 @@ class TestDailyRoutineStart(unittest.TestCase):
         self.assertIs(child.config, normal_config)
 
     def test_daily_routine_do_run_skips_already_active_tasks(self):
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task.scene = Mock()
         task.normalize_items = Mock(return_value=[{"id": "daily_claim", "enabled": True}])
         task.log_info = Mock()
@@ -455,8 +546,10 @@ class TestDailyRoutineStart(unittest.TestCase):
         child.info = {"previous result": 2}
         child.info_clear.side_effect = child.info.clear
         child.info_set.side_effect = child.info.__setitem__
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task.request_single_task("coffee")
+        task._plugin_configs_checked = False
+        task._prune_missing_tasks = Mock()
         task.sleep_check_interval = -1
         task._active_routine_task = None
         task.task_for_id = Mock(return_value=child)
@@ -483,6 +576,7 @@ class TestDailyRoutineStart(unittest.TestCase):
 
         task.run()
 
+        task._prune_missing_tasks.assert_called_once_with()
         prepare.assert_called_once_with()
         task.task_for_id.assert_called_once_with("coffee")
         child.do_run.assert_called_once_with()
@@ -496,6 +590,7 @@ class TestDailyRoutineStart(unittest.TestCase):
 
         task.run()
         task.do_run.assert_called_once_with()
+        task._prune_missing_tasks.assert_called_once_with()
 
     @patch.object(NTEOneTimeTask, "run")
     def test_single_item_records_unsuccessful_outcomes(self, _prepare):
@@ -529,6 +624,7 @@ class TestDailyRoutineStart(unittest.TestCase):
             task.run()
 
         prepare.assert_not_called()
+        task._prune_missing_tasks.assert_not_called()
         child.do_run.assert_not_called()
         task.do_run.assert_not_called()
         self.assertEqual(task.task_status, {})
@@ -545,7 +641,7 @@ class FakeStaminaTask(BaseStaminaTask, BaseCombatTask):
 
 class TestDailyRoutineExecution(unittest.TestCase):
     def _routine(self, task_id="daily_anomaly", activity=DailyActivity(60, 40), target=120):
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task.scene = Mock()
         task.config = {}
         task.routine_task_configs = {task_id: {BaseStaminaTask.CONF_STAMINA_TARGET: target}}
@@ -900,7 +996,7 @@ class TestDailyReportFailureFormatting(unittest.TestCase):
         self.assertEqual(task.info, {})
 
     def _routine_for_report(self, chinese: bool):
-        task = object.__new__(DailyRoutineTask)
+        task = _new_routine()
         task.scene = Mock()
         task.config = {}
         task.routine_task_configs = {

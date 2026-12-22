@@ -7,6 +7,27 @@
 - 不要提交用户日志、截图、配置、账号信息、密钥或个人路径。
 - 涉及战斗 planner、战斗状态、声音捕获或用户数据兼容性时，补充相应测试并说明风险。
 
+## 将插件任务加入日常任务
+
+在插件已加载的一次性任务类上使用 `register_daily_task`。插件仍需通过 ok-script 加载该类。日常执行调用实例的 `do_run()`。
+
+```python
+from src.tasks.BaseNTETask import BaseNTETask
+from src.tasks.daily.DailyRoutineTask import register_daily_task
+from src.tasks.NTEOneTimeTask import NTEOneTimeTask
+
+
+@register_daily_task("city_delivery")
+class CityDeliveryTask(NTEOneTimeTask, BaseNTETask):
+    def do_run(self):
+        ...
+```
+
+- 使用稳定且唯一的 ID。迁移旧插件时保留原 ID 并移除手动追加到 `DAILY_ROUTINE_ENTRIES` 的代码。ID 冲突时保留已有条目并记录错误。
+- 默认不勾选。可传入 `enabled_by_default=True` 设置初始选择，或使用 `exclusive_group="daily_anomaly"` 与同组任务互斥。
+- 日常参数与独立任务参数分开保存。需要专用配置时传入 `daily_config=True`，任务类的 `setup_config` 将收到 `daily=True`。
+- 每次启动后首次执行日常任务（单项或批量）时，清理当时未注册任务的勾选、顺序和参数，包括因插件加载失败而未注册的任务。仅打开日常页面不会清理。
+
 ## 外置角色的同目录导入
 
 每个外置角色目录拥有独立的 Python 包命名空间。同队角色可以直接使用相对导入,
