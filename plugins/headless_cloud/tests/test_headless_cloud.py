@@ -7304,6 +7304,241 @@ def test_furniture_claim_mammon_pulse_walk_diag_and_restore(tmp_path):
     assert FurnitureTask.claim_mammon is orig_claim
 
 
+def test_find_exit_cloud_fallback_and_restore():
+    """Hook #15a: BaseNTETask.find_exit falls back to 0.50 masked / 0.52 grayscale under cloud compression and restores."""
+    from ok import Box
+    from src.Labels import Labels
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_find_exit = BaseNTETask.find_exit
+
+    class FakeCap:
+        def __init__(self, connected: bool = True) -> None:
+            self._connected = connected
+
+        def connected(self) -> bool:
+            return self._connected
+
+    class FakeExitTask:
+        def __init__(self, *, masked_score: float, gray_score: float) -> None:
+            self.masked_score = masked_score
+            self.gray_score = gray_score
+            self.calls: list[tuple[float, bool, bool]] = []
+
+        def box_of_screen(self, x1, y1, x2, y2):
+            return Box(int(x1 * 1920), int(y1 * 1080), int((x2 - x1) * 1920), int((y2 - y1) * 1080))
+
+        def find_best_match_in_box(self, box, to_find, threshold=0.7, mask_function=None, use_gray_scale=False):
+            self.calls.append((float(threshold), mask_function is not None, bool(use_gray_scale)))
+            assert to_find == [Labels.exit_1, Labels.exit_2]
+            score = self.gray_score if use_gray_scale else self.masked_score
+            if score >= threshold:
+                return Box(20, 16, 41, 47, score, "exit_1")
+            return None
+
+    cap = FakeCap(connected=True)
+    try:
+        installed = install_hooks(capture_getter=lambda: cap)
+        assert installed["nte_exit_anomaly_guard"] is True
+
+        # 1. Chroma-bled in-domain frame (like 2026-12-23 10:23:11 score=0.611): misses 0.70, hits 0.50 masked fallback
+        t_bleed = FakeExitTask(masked_score=0.611, gray_score=0.631)
+        matched = BaseNTETask.find_exit(t_bleed)
+        assert matched is not None and abs(matched.confidence - 0.611) < 1e-6
+        assert len(t_bleed.calls) == 2
+
+        # 2. Masked below 0.50 but grayscale >= 0.52 -> hits grayscale fallback
+        t_gray = FakeExitTask(masked_score=0.45, gray_score=0.58)
+        matched_g = BaseNTETask.find_exit(t_gray)
+        assert matched_g is not None and abs(matched_g.confidence - 0.58) < 1e-6
+        assert len(t_gray.calls) == 3
+
+        # 3. Overworld frame (<=0.27) -> returns None
+        t_world = FakeExitTask(masked_score=0.253, gray_score=0.274)
+        assert BaseNTETask.find_exit(t_world) is None
+
+        # 4. Disconnected capture -> no cloud fallback invoked
+        cap._connected = False
+        t_off = FakeExitTask(masked_score=0.611, gray_score=0.631)
+        assert BaseNTETask.find_exit(t_off) is None
+        assert len(t_off.calls) == 1
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask.find_exit is orig_find_exit
+
+
+def test_domain_exit_guard_never_aborts_with_treasure_or_transient_glitch():
+    """_is_domain_exited refuses to abort when find_treasure/find_interac is visible or on a 1-frame find_exit glitch."""
+    from ok import Box
+    from plugins.headless_cloud import hooks as hooks_mod
+
+    # 1. Even if find_exit() returns None (e.g. H.264 smearing), visible treasure chest proves still in domain!
+    class TreasureVisibleTask:
+        def is_in_team(self):
+            return True
+
+        def find_exit(self):
+            return None
+
+        def find_treasure(self):
+            return Box(900, 500, 40, 40, 0.9, "treasure")
+
+        def find_interac(self):
+            return []
+
+        def sleep(self, _sec):
+            pass
+
+        def next_frame(self):
+            pass
+
+    assert hooks_mod._is_domain_exited(TreasureVisibleTask(), confirm_frame=True) is False
+
+    # 2. Single-frame find_exit=None glitch recovers on next_frame() during pulse-walk -> walk reaches interac!
+    class TransientGlitchWalkTask:
+        def __init__(self) -> None:
+            self.frame_idx = 0
+            self.exit_states = [False, True, True, True]
+            self.interac_at = 2
+            self.height = 1080
+            self.events: list[str] = []
+
+        def is_in_team(self):
+            return True
+
+        def find_exit(self):
+            idx = min(self.frame_idx, len(self.exit_states) - 1)
+            return Box(20, 16, 41, 47, 0.8, "exit_1") if self.exit_states[idx] else None
+
+        def find_treasure(self):
+            return None if self.frame_idx == 0 else Box(960, 500, 40, 40, 0.9, "treasure")
+
+        def find_interac(self):
+            return [Box(1100, 600, 40, 40, 0.9, "interactable")] if self.frame_idx >= self.interac_at else []
+
+        def _calc_walk_direction(self, _target, _last_dir, _y_off, _x_thr, _centered):
+            return "w", True
+
+        def send_key_down(self, key):
+            self.events.append(f"down:{key}")
+
+        def send_key_up(self, key):
+            self.events.append(f"up:{key}")
+
+        def sleep(self, _sec):
+            pass
+
+        def next_frame(self):
+            self.frame_idx += 1
+
+    wt = TransientGlitchWalkTask()
+    walk_info = hooks_mod._headless_pulse_walk_to_target(
+        wt,
+        find_function=wt.find_treasure,
+        end_condition=wt.find_interac,
+        time_out=5.0,
+        check_domain_exit=True,
+    )
+    assert walk_info["exited_domain"] is False
+    assert walk_info["reached"] is True
+
+
+def test_furniture_open_claim_page_confirms_panel_and_reopens_on_switch_page():
+    """Hook #16a: FurnitureTask.open_claim_page settles panel open and reopens panel if in_team=True in switch_page."""
+    from src.tasks.daily.FurnitureTask import FurnitureTask
+
+    orig_open_claim_page = FurnitureTask.open_claim_page
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeFurnitureOpenTask:
+        def __init__(self) -> None:
+            self.panel_open = False
+            self.on_claim_tab = False
+            self.open_clicks = 0
+            self.switch_clicks = 0
+            self.events: list[str] = []
+
+        def send_key_down(self, key):
+            self.events.append(f"down:{key}")
+
+        def send_key_up(self, key):
+            self.events.append(f"up:{key}")
+
+        def sleep(self, _sec):
+            pass
+
+        def box_of_screen(self, x1, y1, x2, y2):
+            return (x1, y1, x2, y2)
+
+        def is_in_team(self):
+            return not self.panel_open
+
+        def operate_click(self, x, y):
+            if abs(x - 0.465) < 1e-3 and abs(y - 0.056) < 1e-3:
+                self.open_clicks += 1
+                # First lalt+click misses (simulating 2026-12-23 10:26:03), second succeeds!
+                if self.open_clicks >= 2:
+                    self.panel_open = True
+            elif abs(x - 0.924) < 1e-3 and abs(y - 0.174) < 1e-3:
+                self.switch_clicks += 1
+                if self.panel_open:
+                    self.on_claim_tab = True
+
+        def find_confirm(self, box=None):
+            return "confirm_btn" if (self.panel_open and self.on_claim_tab) else None
+
+        def wait_until(self, cond, **_kw):
+            # Simulate a transient 1-frame False on open_clicks==1 only if settle_time isn't respected;
+            # here open_clicks==1 fails wait_until, then open_clicks==2 succeeds, then panel unexpectedly closes once!
+            res = cond()
+            return res
+
+        def retry_on_action(self, action, attempt=3, raise_if_failed=False):
+            for _ in range(attempt + 1):
+                res = action()
+                if res:
+                    return res
+            if raise_if_failed:
+                raise RuntimeError("retry exhausted")
+            return None
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_furniture_mammon_guard"] is True
+
+        # Case 1: First open_panel misses (in_team stays True), second opens panel, switch_page succeeds.
+        t1 = FakeFurnitureOpenTask()
+        assert FurnitureTask.open_claim_page(t1) == "confirm_btn"
+        assert t1.open_clicks == 2
+        assert t1.switch_clicks == 1
+
+        # Case 2: Panel appears open after open_panel, then is back in_team=True when switch_page runs -> reopens panel!
+        t2 = FakeFurnitureOpenTask()
+        t2.open_clicks = 1  # so first open_panel call makes open_clicks=2 -> panel_open=True
+        orig_retry = t2.retry_on_action
+        call_no = [0]
+
+        def retry_with_transient_close(action, attempt=3, raise_if_failed=False):
+            call_no[0] += 1
+            if call_no[0] == 2:
+                # Right as switch_page begins, simulate panel not actually open (in_team=True)
+                t2.panel_open = False
+            return orig_retry(action, attempt=attempt, raise_if_failed=raise_if_failed)
+
+        t2.retry_on_action = retry_with_transient_close
+        assert FurnitureTask.open_claim_page(t2) == "confirm_btn"
+        assert t2.open_clicks == 3
+        assert t2.switch_clicks == 1
+    finally:
+        uninstall_hooks()
+
+    assert FurnitureTask.open_claim_page is orig_open_claim_page
+
+
 
 
 

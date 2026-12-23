@@ -1521,3 +1521,41 @@ def test_browserless_wanmei_login_submit_and_session_inject_save_snapshot(tmp_pa
     finally:
         rt.shutdown()
 
+
+def test_native_stream_interaction_click_premove_on_initial_and_repeated_coords():
+    """NativeStreamInteraction.click() emits a 1px pre-move on initial/repeated coords and skips it on distinct moves."""
+    sent: list[dict[str, Any]] = []
+
+    class _StubCapture:
+        width = 1920
+        height = 1080
+
+        def send_input(self, payload: dict[str, Any]) -> bool:
+            sent.append(dict(payload))
+            return True
+
+    inter = NativeStreamInteraction(_StubCapture())  # type: ignore[arg-type]
+
+    # 1. Initial click emits 1px pre-move then mouse_click
+    inter.click(893, 60)
+    assert sent == [
+        {"op": "mouse_move", "x": 892, "y": 59},
+        {"op": "mouse_click", "button": "left", "x": 893, "y": 60, "hold_ms": 50},
+    ]
+
+    # 2. Moving to distinct coordinates emits mouse_click directly (server already moves from (893,60) -> (1671,941))
+    sent.clear()
+    inter.click(1671, 941)
+    assert sent == [
+        {"op": "mouse_click", "button": "left", "x": 1671, "y": 941, "hold_ms": 50},
+    ]
+
+    # 3. Repeating identical coordinates emits 1px pre-move again so UE5 receives fresh pointer-delta/hover
+    sent.clear()
+    inter.click(1671, 941)
+    assert sent == [
+        {"op": "mouse_move", "x": 1670, "y": 940},
+        {"op": "mouse_click", "button": "left", "x": 1671, "y": 941, "hold_ms": 50},
+    ]
+
+

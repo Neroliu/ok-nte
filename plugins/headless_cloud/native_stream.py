@@ -2702,10 +2702,23 @@ class NativeStreamInteraction(_OkBrowserInteraction):
             }
         )
 
+    def _compute_pre_move(self, fx: int, fy: int) -> tuple[int, int]:
+        dx = -1 if fx > 0 else 1
+        dy = -1 if fy > 0 else 1
+        vw = int(getattr(self.capture, "width", 1920) or 1920)
+        vh = int(getattr(self.capture, "height", 1080) or 1080)
+        pre_x = max(0, min(max(0, vw - 1), fx + dx))
+        pre_y = max(0, min(max(0, vh - 1), fy + dy))
+        return pre_x, pre_y
+
     def mouse_down(self, x: int = -1, y: int = -1, name: Any = None, key: str = "left") -> None:
         _ = name
         button = "right" if key == "right" else ("middle" if key == "middle" else "left")
+        prev = self._last_pointer_pos
         fx, fy = self._resolve_xy(x, y)
+        if x != -1 and y != -1 and (prev is None or prev == (fx, fy)):
+            pre_x, pre_y = self._compute_pre_move(fx, fy)
+            self._send({"op": "mouse_move", "x": pre_x, "y": pre_y})
         self._send({"op": "mouse_down", "button": button, "x": fx, "y": fy})
         self._mouse_button_down = True
 
@@ -2730,7 +2743,11 @@ class NativeStreamInteraction(_OkBrowserInteraction):
         _ = (move_back, name, move)
         button = "right" if key == "right" else ("middle" if key == "middle" else "left")
         hold_ms = max(int(round(MIN_CLICK_HOLD_SEC * 1000)), int(round(float(down_time or 0.0) * 1000)))
+        prev = self._last_pointer_pos
         fx, fy = self._resolve_xy(x, y)
+        if x != -1 and y != -1 and (prev is None or prev == (fx, fy)):
+            pre_x, pre_y = self._compute_pre_move(fx, fy)
+            self._send({"op": "mouse_move", "x": pre_x, "y": pre_y})
         self._send(
             {
                 "op": "mouse_click",

@@ -76,6 +76,11 @@ HEADLESS_EXIT_ANOMALY_BTN_FALLBACK_POS = (0.603, 0.659)
 HEADLESS_EXIT_ANOMALY_CONFIRM_TIMEOUT_SEC = 3.0
 HEADLESS_EXIT_ANOMALY_TIMEOUT_SEC = 35.0
 HEADLESS_EXIT_ANOMALY_MIN_CYCLES = 2
+HEADLESS_EXIT_MASK_FALLBACK_THRESHOLD = 0.50
+HEADLESS_EXIT_GRAY_FALLBACK_THRESHOLD = 0.52
+HEADLESS_DOMAIN_EXIT_CONFIRM_SLEEP_SEC = 0.15
+HEADLESS_FURNITURE_PANEL_CONFIRM_TIMEOUT_SEC = 2.5
+HEADLESS_FURNITURE_PANEL_SETTLE_SEC = 0.35
 HEADLESS_CINEMA_DIALOG_CLICK_INTERVAL_SEC = 1.0
 HEADLESS_CINEMA_DIALOG_PLAIN_CLICKS = 2
 HEADLESS_DIALOG_ESCAPE_DELAY_SEC = 4.0
@@ -562,8 +567,27 @@ def _apply_opencv_thread_cap() -> bool:
         return False
 
 
+def _has_domain_reward_ui(task: Any) -> bool:
+    """Return True if a domain reward chest or interact prompt is currently visible."""
+    for name in ("find_treasure", "find_interac"):
+        fn = getattr(task, name, None)
+        if callable(fn):
+            try:
+                if fn():
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def _is_domain_exited(task: Any, *, confirm_frame: bool = False) -> bool:
-    """Return True when the player is back in the overworld (in_team=True and find_exit=False)."""
+    """Return True when the player is genuinely back in the overworld.
+
+    Requires ``is_in_team() == True``, ``find_exit() == False``, and neither
+    ``find_treasure()`` nor ``find_interac()`` visible on screen. When
+    ``confirm_frame=True``, advances to a fresh frame after a short settle so a
+    single H.264-corrupted frame cannot falsely abort reward claiming.
+    """
     find_exit = getattr(task, "find_exit", None)
     is_in_team = getattr(task, "is_in_team", None)
     if not (callable(find_exit) and callable(is_in_team)):
@@ -571,13 +595,16 @@ def _is_domain_exited(task: Any, *, confirm_frame: bool = False) -> bool:
     try:
         if not is_in_team():
             return False
-        if find_exit():
+        if find_exit() or _has_domain_reward_ui(task):
             return False
         if confirm_frame:
+            sleep_fn = getattr(task, "sleep", None)
+            if callable(sleep_fn):
+                sleep_fn(HEADLESS_DOMAIN_EXIT_CONFIRM_SLEEP_SEC)
             next_frame = getattr(task, "next_frame", None)
             if callable(next_frame):
                 next_frame()
-                if not is_in_team() or find_exit():
+                if not is_in_team() or find_exit() or _has_domain_reward_ui(task):
                     return False
         return True
     except Exception:
@@ -660,7 +687,7 @@ def _headless_pulse_walk_to_target(
                 "exited_domain": False,
                 "pulses": pulses,
             }
-        if check_domain_exit and _is_domain_exited(task, confirm_frame=False):
+        if check_domain_exit and _is_domain_exited(task, confirm_frame=True):
             return {
                 "reached": False,
                 "last_direction": last_direction,
@@ -2561,7 +2588,7 @@ def install_hooks(
                     walk_info=walk_info,
                     timeout_sec=HEADLESS_CLAIM_WAIT_TIMEOUT_SEC,
                 )
-                in_domain_now = not _is_domain_exited(self_task, confirm_frame=False)
+                in_domain_now = not _is_domain_exited(self_task, confirm_frame=True)
                 telemetry["in_domain"] = in_domain_now
                 telemetry["elapsed_ms"] = int((time.monotonic() - claim_started_at) * 1000)
                 last_telemetry[0] = telemetry
@@ -3012,13 +3039,51 @@ def install_hooks(
         logger.debug("Skipping BaseNTETask.is_main NPC dialog escape hook: %s", e)
         installed["nte_main_dialog_escape"] = False
 
-    # 15. Harden BaseNTETask.exit_anomaly() against slow ESC / open exit-confirm modal:
-    #     check for the exit-confirm button BEFORE sending ESC, use a 3s confirm timeout
-    #     instead of 1s, and guarantee at least 2 full check cycles before giving up.
+    # 15. Harden BaseNTETask.find_exit() & exit_anomaly() under cloud H.264/YUV420 compression:
+    #     - Add a cloud fallback threshold (0.50 masked / 0.52 grayscale) on find_exit() so
+    #       chroma-bled exit icons (0.61-0.67 vs overworld <=0.27) never cause false-negative
+    #       domain-exit checks that leave the player trapped inside the domain.
+    #     - Check for the exit-confirm button BEFORE sending ESC, use a 3s confirm timeout
+    #       instead of 1s, and guarantee at least 2 full check cycles before giving up.
     try:
         from src.tasks.BaseNTETask import BaseNTETask
 
+        orig_find_exit = _ORIGINALS.get((BaseNTETask, "find_exit"), BaseNTETask.find_exit)
         orig_exit_anomaly = _ORIGINALS.get((BaseNTETask, "exit_anomaly"), BaseNTETask.exit_anomaly)
+
+        def _headless_find_exit(self_task: Any, box: Any = None) -> Any:
+            matched = orig_find_exit(self_task, box=box)
+            if matched:
+                return matched
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return matched
+            try:
+                from src.Labels import Labels
+                from src.tasks.BaseNTETask import exit_mask
+
+                search_box = (
+                    box
+                    if box is not None
+                    else self_task.box_of_screen(0.004, 0.012, 0.061, 0.097)
+                )
+                matched = self_task.find_best_match_in_box(
+                    search_box,
+                    [Labels.exit_1, Labels.exit_2],
+                    threshold=HEADLESS_EXIT_MASK_FALLBACK_THRESHOLD,
+                    mask_function=exit_mask,
+                )
+                if matched:
+                    return matched
+                return self_task.find_best_match_in_box(
+                    search_box,
+                    [Labels.exit_1, Labels.exit_2],
+                    threshold=HEADLESS_EXIT_GRAY_FALLBACK_THRESHOLD,
+                    use_gray_scale=True,
+                )
+            except Exception as exc:
+                logger.debug("Headless BaseNTETask.find_exit fallback skipped: %s", exc)
+                return None
 
         def _headless_exit_anomaly(self_task: Any) -> Any:
             cap = _get_active_capture()
@@ -3061,13 +3126,16 @@ def install_hooks(
                     self_task.sleep(2)
             return False
 
+        _patch(BaseNTETask, "find_exit", _headless_find_exit)
         _patch(BaseNTETask, "exit_anomaly", _headless_exit_anomaly)
         installed["nte_exit_anomaly_guard"] = True
     except Exception as e:
         logger.debug("Skipping BaseNTETask.exit_anomaly guard hook: %s", e)
         installed["nte_exit_anomaly_guard"] = False
 
-    # 16. Harden FurnitureTask.click_furniture() & claim_mammon() under headless cloud:
+    # 16. Harden FurnitureTask.open_claim_page(), click_furniture() & claim_mammon() under headless cloud:
+    #     - Confirm furniture panel actually opened across settled frames in open_claim_page(),
+    #       and reopen it inside switch_page() if is_in_team() is still True.
     #     - Align the right-panel claim/go click with the matched box_right item's y-coordinate
     #       when it is not in row 1 (falling back to upstream (0.938, 0.283)/(0.938, 0.303)).
     #     - Reuse bounded pulse-walk + interact-wait (_headless_pulse_walk_to_target /
@@ -3076,12 +3144,53 @@ def install_hooks(
     try:
         from src.tasks.daily.FurnitureTask import FurnitureTask, _MammonRecordFound
 
+        orig_open_claim_page = _ORIGINALS.get(
+            (FurnitureTask, "open_claim_page"), FurnitureTask.open_claim_page
+        )
         orig_click_furniture = _ORIGINALS.get(
             (FurnitureTask, "click_furniture"), FurnitureTask.click_furniture
         )
         orig_claim_mammon = _ORIGINALS.get(
             (FurnitureTask, "claim_mammon"), FurnitureTask.claim_mammon
         )
+
+        def _headless_open_claim_page(self_task: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_open_claim_page(self_task)
+
+            def open_panel() -> Any:
+                try:
+                    self_task.send_key_down("lalt")
+                    self_task.sleep(0.25)
+                    self_task.operate_click(0.465, 0.056)
+                    self_task.sleep(0.1)
+                finally:
+                    self_task.send_key_up("lalt")
+                return self_task.wait_until(
+                    lambda: not self_task.is_in_team(),
+                    time_out=HEADLESS_FURNITURE_PANEL_CONFIRM_TIMEOUT_SEC,
+                    settle_time=HEADLESS_FURNITURE_PANEL_SETTLE_SEC,
+                    raise_if_not_found=False,
+                )
+
+            self_task.retry_on_action(open_panel, attempt=10, raise_if_failed=True)
+
+            confirm_box = self_task.box_of_screen(0.913, 0.887, 0.967, 0.976)
+
+            def switch_page() -> Any:
+                if self_task.is_in_team():
+                    logger.info(
+                        "Headless FurnitureTask.open_claim_page detected in_team=True during switch_page; reopening panel"
+                    )
+                    open_panel()
+                    if self_task.is_in_team():
+                        return None
+                self_task.operate_click(0.924, 0.174)
+                self_task.sleep(1)
+                return self_task.find_confirm(box=confirm_box)
+
+            return self_task.retry_on_action(switch_page, attempt=10, raise_if_failed=True)
 
         def _headless_click_furniture(self_task: Any, furniture: Any) -> Any:
             cap = _get_active_capture()
@@ -3230,6 +3339,7 @@ def install_hooks(
             self_task.exit_anomaly()
             return False
 
+        _patch(FurnitureTask, "open_claim_page", _headless_open_claim_page)
         _patch(FurnitureTask, "click_furniture", _headless_click_furniture)
         _patch(FurnitureTask, "claim_mammon", _headless_claim_mammon)
         installed["nte_furniture_mammon_guard"] = True
