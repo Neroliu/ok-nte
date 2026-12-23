@@ -1558,4 +1558,101 @@ def test_native_stream_interaction_click_premove_on_initial_and_repeated_coords(
         {"op": "mouse_click", "button": "left", "x": 1671, "y": 941, "hold_ms": 50},
     ]
 
+    # 4. Coordinate-less middle_click centers pointer at (960, 540) instead of corner (1671, 941)
+    sent.clear()
+    inter.click(-1, -1, key="middle")
+    assert sent == [
+        {"op": "mouse_click", "button": "middle", "x": 960, "y": 540, "hold_ms": 50},
+    ]
+
+
+def test_wanmei_resolve_native_bitrate_env_and_clamping(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("OKNTE_NATIVE_BITRATE", raising=False)
+    assert WanmeiCloudHttpClient._resolve_native_bitrate() == 9000
+    assert WanmeiCloudHttpClient._resolve_native_bitrate(12000) == 12000
+    monkeypatch.setenv("OKNTE_NATIVE_BITRATE", "6500")
+    assert WanmeiCloudHttpClient._resolve_native_bitrate() == 6500
+    assert WanmeiCloudHttpClient._resolve_native_bitrate(11000) == 11000
+    monkeypatch.setenv("OKNTE_NATIVE_BITRATE", "50")
+    assert WanmeiCloudHttpClient._resolve_native_bitrate() == 9000
+    monkeypatch.setenv("OKNTE_NATIVE_BITRATE", "99999")
+    assert WanmeiCloudHttpClient._resolve_native_bitrate() == 9000
+    monkeypatch.setenv("OKNTE_NATIVE_BITRATE", "bad")
+    assert WanmeiCloudHttpClient._resolve_native_bitrate() == 9000
+
+
+def test_wanmei_login_submit_native_mode_skips_chromium_and_verifies_http(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """In native transport mode with no browser connected, wanmei_login_submit verifies via WanmeiCloudHttpClient without starting Chromium."""
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    rt = HeadlessRuntime(settings_path=configs_dir / "headless_cloud.json", configs_dir=configs_dir, logs_dir=tmp_path / "logs")
+    try:
+        rt.settings_store.update({"cloud": {"transport_mode": "native"}})
+
+        fake_cookies = [
+            {"name": "showLogon", "value": "1", "domain": ".wanmei.com", "path": "/", "expires": -1},
+            {"name": "logon", "value": "tok_native", "domain": ".wanmei.com", "path": "/", "expires": -1},
+        ]
+
+        class _FakePassportClient:
+            def login_by_sms(self, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "cookies": fake_cookies,
+                    "cookie_names": ["showLogon", "logon"],
+                    "uid": "99887766",
+                }
+
+        class _FakePassportSession:
+            session_id = "sid_native"
+            cap_ticket = "cap_native"
+            client = _FakePassportClient()
+
+        monkeypatch.setattr(rt.cloud.passport_store, "get", lambda sid: _FakePassportSession() if sid == "sid_native" else None)
+        removed: list[str] = []
+        monkeypatch.setattr(rt.cloud.passport_store, "remove", lambda sid: removed.append(sid))
+
+        class _FakeNativeHttpClient:
+            def __init__(self, *, cookies: Any = None, timeout: float = 10.0) -> None:
+                self.cookies = cookies
+                self.uid = "99887766"
+                self.one_uid = "99887766"
+
+            def login(self) -> dict[str, Any]:
+                return {"userId": "99887766", "oneToken": "one-tok"}
+
+            def get_user_info(self) -> tuple[dict[str, Any], dict[str, Any]]:
+                return {"uid": "99887766"}, {"checked": True, "has_pass": True, "remaining_minutes": 180, "exhausted": False}
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr("plugins.headless_cloud.native_stream.WanmeiCloudHttpClient", _FakeNativeHttpClient)
+
+        browser_started = {"count": 0}
+        res = rt.cloud.wanmei_login_submit(
+            session_id="sid_native",
+            phone="13800138000",
+            sms_code="123456",
+            cap_ticket="cap_native",
+            sec_code="sec_native",
+            account_tag="native_acc",
+            browser_starter=lambda tag: browser_started.__setitem__("count", browser_started["count"] + 1),
+        )
+        assert browser_started["count"] == 0
+        assert res["ok"] is True
+        assert res["logged_in"] is True
+        assert res["native_mode"] is True
+        assert res["native_verified"] is True
+        assert res["snapshot_saved"] is True
+        assert res["uid"] == "99887766"
+        assert res["cloud_quota"]["has_pass"] is True
+        assert removed == ["sid_native"]
+        assert (configs_dir / "cloud_sessions" / "native_acc.json").is_file()
+    finally:
+        rt.shutdown()
+
+
 

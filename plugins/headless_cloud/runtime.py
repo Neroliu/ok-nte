@@ -1636,9 +1636,9 @@ class HeadlessRuntime:
         task_obj, is_trigger = ok_inst.get_task(task_selector)
         if type(task_obj).__name__ == "DailyRoutineTask":
             try:
-                self.catalog.ensure_daily_pilgrimage_config_synced(ok_inst=ok_inst)
+                self.catalog.ensure_daily_routine_configs_synced(ok_inst=ok_inst)
             except Exception as exc:
-                logger.debug("Pre-run DailyRoutineTask pilgrimage config backfill skipped: %s", exc)
+                logger.debug("Pre-run DailyRoutineTask config backfill skipped: %s", exc)
         if hasattr(ok_inst, "exit_event") and ok_inst.exit_event.is_set():
             ok_inst.exit_event.clear()
 
@@ -1878,11 +1878,11 @@ class HeadlessRuntime:
         path = self._safe_config_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        if name == "AnomalyPilgrimage":
+        if name in ("AnomalyPilgrimage", "AnomalyTask", "AnomalyHunter"):
             try:
-                self.catalog.ensure_daily_pilgrimage_config_synced(ok_inst=self._ok_instance)
+                self.catalog.ensure_daily_routine_configs_synced(ok_inst=self._ok_instance)
             except Exception as exc:
-                logger.debug("Post-write AnomalyPilgrimage daily config sync skipped: %s", exc)
+                logger.debug("Post-write %s daily config sync skipped: %s", name, exc)
         return data
 
     # ── SRA/OKWW-aligned Operator remote call interface ──

@@ -3922,7 +3922,10 @@ def test_headless_runtime_emits_start_success_and_activates_sound_context(tmp_pa
 
         ctx = SoundCombatContext()
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not ctx._is_active:
+        while time.monotonic() < deadline and not (
+            ctx._is_active
+            and any("SoundCombatContext initialized globally (headless browser WebRTC audio)" in m for m in captured)
+        ):
             time.sleep(0.05)
 
         assert ctx._is_active is True, "SoundCombatContext did not activate after ensure_ok_initialized()"
@@ -3932,6 +3935,7 @@ def test_headless_runtime_emits_start_success_and_activates_sound_context(tmp_pa
     finally:
         hc_logger.removeHandler(handler)
         rt.shutdown_ok()
+        uninstall_hooks()
         from src.sound_trigger.SoundCombatContext import SoundCombatContext
 
         deadline = time.monotonic() + 3.0
@@ -7537,6 +7541,252 @@ def test_furniture_open_claim_page_confirms_panel_and_reopens_on_switch_page():
         uninstall_hooks()
 
     assert FurnitureTask.open_claim_page is orig_open_claim_page
+
+
+def test_anomaly_and_hunter_config_sync_splits_daily_keys_cleanly(tmp_path: Path):
+    """AnomalyTask & AnomalyHunter sync shared+daily keys into DailyRoutineTaskConfigs.json without polluting standalone JSON."""
+    from plugins.headless_cloud.task_catalog import TaskCatalog
+
+    repo_root = Path(__file__).resolve().parents[3]
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    catalog = TaskCatalog(repo_root, configs_dir)
+
+    # 1. AnomalyTask schema exposes Chinese fields + sub_configs on 任务类型 and 循环模式
+    anom_detail = catalog.get_task_config_detail("AnomalyTask")
+    anom_fields = {f["key"]: f for f in anom_detail["fields"]}
+    assert "目标消耗体力" in anom_fields
+    assert "任务类型" in anom_fields
+    assert anom_fields["任务类型"]["sub_configs"]["异能升级材料"] == ["异能材料序号"]
+    assert anom_fields["循环模式"]["sub_configs"]["自定义循环"] == ["循环序列"]
+
+    # 2. Updating AnomalyTask splits standalone vs daily_anomaly cleanly
+    catalog.update_task_config(
+        "AnomalyTask",
+        {
+            "目标消耗体力": 160,
+            "任务类型": "异能升级材料",
+            "异能材料序号": 3,
+            "循环模式": "自定义循环",
+            "循环序列": ["角色经验", "异能升级材料: 3"],
+            "领取奖励次数": 2,
+        },
+    )
+    standalone_anom = json.loads((configs_dir / "AnomalyTask.json").read_text(encoding="utf-8"))
+    daily_all = json.loads((configs_dir / "DailyRoutineTaskConfigs.json").read_text(encoding="utf-8"))
+    assert standalone_anom["任务类型"] == "异能升级材料"
+    assert standalone_anom["异能材料序号"] == 3
+    assert standalone_anom["领取奖励次数"] == 2
+    # Daily-only keys MUST NOT pollute standalone AnomalyTask.json (would break standalone reward-count mode!)
+    for dk in ("目标消耗体力", "循环模式", "循环序列"):
+        assert dk not in standalone_anom
+    assert daily_all["daily_anomaly"]["目标消耗体力"] == 160
+    assert daily_all["daily_anomaly"]["任务类型"] == "异能升级材料"
+    assert daily_all["daily_anomaly"]["异能材料序号"] == 3
+    assert daily_all["daily_anomaly"]["循环模式"] == "自定义循环"
+    assert daily_all["daily_anomaly"]["循环序列"] == ["角色经验", "异能升级材料: 3"]
+    assert "领取奖励次数" not in daily_all["daily_anomaly"]
+
+    # 3. AnomalyHunter schema exposes 追猎目标 options from worldboss_item assets & splits daily_anomaly_hunter
+    hunter_detail = catalog.get_task_config_detail("AnomalyHunter")
+    hunter_fields = {f["key"]: f for f in hunter_detail["fields"]}
+    assert len(hunter_fields["追猎目标"]["options"]) >= 5
+    chosen_boss = hunter_fields["追猎目标"]["options"][-1]["value"]
+    catalog.update_task_config(
+        "AnomalyHunter",
+        {
+            "追猎目标": chosen_boss,
+            "目标消耗体力": 200,
+            "领取奖励次数": 3,
+        },
+    )
+    standalone_hunter = json.loads((configs_dir / "AnomalyHunter.json").read_text(encoding="utf-8"))
+    daily_all = json.loads((configs_dir / "DailyRoutineTaskConfigs.json").read_text(encoding="utf-8"))
+    assert standalone_hunter["追猎目标"] == chosen_boss
+    assert standalone_hunter["领取奖励次数"] == 3
+    assert "目标消耗体力" not in standalone_hunter
+    assert daily_all["daily_anomaly_hunter"]["追猎目标"] == chosen_boss
+    assert daily_all["daily_anomaly_hunter"]["目标消耗体力"] == 200
+    assert "领取奖励次数" not in daily_all["daily_anomaly_hunter"]
+
+    # 4. Reset restores defaults and cleans daily routine entry
+    catalog.reset_task_config("AnomalyTask")
+    daily_after_reset = json.loads((configs_dir / "DailyRoutineTaskConfigs.json").read_text(encoding="utf-8"))
+    assert daily_after_reset["daily_anomaly"]["任务类型"] == "经验与甲硬币"
+    assert daily_after_reset["daily_anomaly"]["目标消耗体力"] == 180
+
+
+def test_cinema_date_cloud_color_fallback_matches_bt601_shifted_green():
+    """Hook #13: CinemaDateTask._find_selectable_target falls back to cloud-tolerant green RGB when upstream strict range misses."""
+    import numpy as np
+    from src.tasks.daily.CinemaDateTask import CinemaDateTask
+
+    uninstall_hooks()
+    orig_find = CinemaDateTask._find_selectable_target
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    # Build synthetic 1920x1080 BGR frame with a green phone button at RGB=(70, 204, 164) inside (0.907..0.947, 0.232..0.907)
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    # BGR for RGB(70, 204, 164) is (164, 204, 70)
+    frame[400:460, 1755:1805] = (164, 204, 70)
+
+    class FakeCinemaTask:
+        def __init__(self) -> None:
+            self.frame = frame
+
+        def box_of_screen(self, x1, y1, x2, y2, hcenter=False):
+            from ok.feature.Box import Box
+
+            return Box(int(x1 * 1920), int(y1 * 1080), int((x2 - x1) * 1920), int((y2 - y1) * 1080))
+
+        def find_boxes_by_color(self, *_a, **_kw):
+            return []
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_cinema_dialog_guard"] is True
+        task = FakeCinemaTask()
+        # Simulate upstream returning empty [] on shifted BT.601 green -> hook fallback matches the region!
+        matched = CinemaDateTask._find_selectable_target(task)
+        assert len(matched) >= 1
+    finally:
+        uninstall_hooks()
+
+    assert CinemaDateTask._find_selectable_target is orig_find
+
+
+def test_furniture_mammon_disabled_challenge_button_returns_true(tmp_path: Path):
+    """Hook #16: FurnitureTask.claim_mammon returns True when still on 赋能总览 with dimmed/disabled 挑战 button."""
+    import numpy as np
+    from src.tasks.daily.FurnitureTask import FurnitureTask
+
+    uninstall_hooks()
+    orig_claim_mammon = FurnitureTask.claim_mammon
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    # Dimmed disabled button frame (V=90 < 150) around row y=0.30, x=0.895..0.975
+    dim_frame = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+
+    class FakeOcrBox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class FakeMammonTask:
+        def __init__(self, frame: np.ndarray) -> None:
+            self.frame = frame
+            self.width = 1920
+            self.height = 1080
+            self._headless_mammon_row_y = 0.30
+            self.exited = False
+
+        def box_of_screen(self, x1, y1, x2, y2, **_kw):
+            return (x1, y1, x2, y2)
+
+        def wait_click_confirm(self, **_kw):
+            return None
+
+        def ocr(self, *_a, **_kw):
+            return [FakeOcrBox("赋能总览"), FakeOcrBox("玛门"), FakeOcrBox("挑战")]
+
+        def exit_anomaly(self):
+            self.exited = True
+
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap(), logs_dir=tmp_path)
+        assert installed["nte_furniture_mammon_guard"] is True
+        # Dimmed button (V=90 < 150) -> treated as already cleared today -> returns True without exiting!
+        t_dim = FakeMammonTask(dim_frame)
+        assert FurnitureTask.claim_mammon(t_dim) is True
+        assert t_dim.exited is False
+
+        # Bright active button (V=230 >= 150) -> NOT disabled -> returns False as normal entry miss
+        bright_frame = np.full((1080, 1920, 3), 230, dtype=np.uint8)
+        t_bright = FakeMammonTask(bright_frame)
+        assert FurnitureTask.claim_mammon(t_bright) is False
+    finally:
+        uninstall_hooks()
+
+    assert FurnitureTask.claim_mammon is orig_claim_mammon
+
+
+def test_fountain_wall_climb_guard_detects_and_recovers(monkeypatch: pytest.MonkeyPatch):
+    """Hook #17: FountainTask.run_to_fountain detects bottom-right X/SPACE wall-climb prompts and recovers."""
+    import numpy as np
+    from src.tasks.daily.FountainTask import FountainTask
+    import plugins.headless_cloud.hooks as hooks_mod
+
+    orig_run = FountainTask.run_to_fountain
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    # Build frame with bright white pixels in both bottom-right SPACE and X climb circle regions
+    climb_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    # SPACE box: (0.850..0.915, 0.855..0.935), X box: (0.895..0.955, 0.905..0.965)
+    climb_frame[940:985, 1660:1720] = (255, 255, 255)
+    climb_frame[985:1030, 1740:1805] = (255, 255, 255)
+
+    class FakeOcrBox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class FakeFountainTask:
+        def __init__(self) -> None:
+            self.frame = climb_frame
+            self.events: list[str] = []
+            self._now = 10.0
+
+        def send_key_down(self, key, **_kw):
+            self.events.append(f"down:{key}")
+
+        def send_key_up(self, key, **_kw):
+            self.events.append(f"up:{key}")
+
+        def send_key(self, key, **_kw):
+            self.events.append(f"key:{key}")
+
+        def ocr(self, *_a, **_kw):
+            return [FakeOcrBox("SPACE"), FakeOcrBox("X")]
+
+        def wait_until(self, cond, post_action=None, time_out=0, **_kw):
+            if callable(post_action):
+                self._now += 3.0
+                post_action()
+            return True
+
+    def fake_orig_run(self_task):
+        self_task.send_key_down("w")
+        try:
+            self_task.wait_until(lambda: False, time_out=20)
+        finally:
+            self_task.send_key_up("w")
+        return True
+
+    monkeypatch.setattr(FountainTask, "run_to_fountain", fake_orig_run)
+    try:
+        installed = install_hooks(capture_getter=lambda: FakeCap())
+        assert installed["nte_fountain_climb_guard"] is True
+        task = FakeFountainTask()
+        assert hooks_mod._is_fountain_wall_climbing(task) is True
+        assert FountainTask.run_to_fountain(task) is True
+        # Verify recovery sequence: w down -> w up -> x -> a -> w down -> lshift -> w up
+        assert "up:w" in task.events
+        assert "key:x" in task.events
+        assert "key:a" in task.events
+        assert "key:lshift" in task.events
+        assert task.events.index("key:x") < task.events.index("key:a") < task.events.index("key:lshift")
+    finally:
+        uninstall_hooks()
+
+    assert FountainTask.run_to_fountain is fake_orig_run
+
 
 
 

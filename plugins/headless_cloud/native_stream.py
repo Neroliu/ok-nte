@@ -1550,6 +1550,20 @@ class WanmeiCloudHttpClient:
             separators=(",", ":"),
         )
 
+    @staticmethod
+    def _resolve_native_bitrate(bit_rate: int | None = None) -> int:
+        if bit_rate is not None:
+            return int(bit_rate)
+        raw = str(os.environ.get("OKNTE_NATIVE_BITRATE", "") or "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if 1000 <= val <= 30000:
+                    return val
+            except ValueError:
+                pass
+        return int(WELINK_DEFAULT_BITRATE)
+
     def start_game(
         self,
         *,
@@ -1557,18 +1571,19 @@ class WanmeiCloudHttpClient:
         width: int = 1920,
         height: int = 1080,
         fps: int = WELINK_DEFAULT_FPS,
-        bit_rate: int = WELINK_DEFAULT_BITRATE,
+        bit_rate: int | None = None,
         codec_type: int = WELINK_CODEC_H264,
     ) -> dict[str, Any]:
         """Invoke ``GET /cloud/game/start`` (returns queued state on 9001/9002 or WeLink dispatch)."""
         w, h = int(width), int(height)
+        effective_bitrate = self._resolve_native_bitrate(bit_rate)
         client_submit = json.dumps(
             {
                 "fps": int(fps),
                 "resolution": f"{w}x{h}",
                 "codecType": int(codec_type),
                 "bizData": self._build_biz_data(),
-                "bitRate": int(bit_rate),
+                "bitRate": effective_bitrate,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -2744,7 +2759,12 @@ class NativeStreamInteraction(_OkBrowserInteraction):
         button = "right" if key == "right" else ("middle" if key == "middle" else "left")
         hold_ms = max(int(round(MIN_CLICK_HOLD_SEC * 1000)), int(round(float(down_time or 0.0) * 1000)))
         prev = self._last_pointer_pos
-        fx, fy = self._resolve_xy(x, y)
+        if x == -1 and y == -1 and button == "middle":
+            vw = int(getattr(self.capture, "width", 1920) or 1920)
+            vh = int(getattr(self.capture, "height", 1080) or 1080)
+            fx, fy = vw // 2, vh // 2
+        else:
+            fx, fy = self._resolve_xy(x, y)
         if x != -1 and y != -1 and (prev is None or prev == (fx, fy)):
             pre_x, pre_y = self._compute_pre_move(fx, fy)
             self._send({"op": "mouse_move", "x": pre_x, "y": pre_y})

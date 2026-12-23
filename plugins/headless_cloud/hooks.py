@@ -83,6 +83,15 @@ HEADLESS_FURNITURE_PANEL_CONFIRM_TIMEOUT_SEC = 2.5
 HEADLESS_FURNITURE_PANEL_SETTLE_SEC = 0.35
 HEADLESS_CINEMA_DIALOG_CLICK_INTERVAL_SEC = 1.0
 HEADLESS_CINEMA_DIALOG_PLAIN_CLICKS = 2
+HEADLESS_CINEMA_SELECTABLE_GREEN_COLOR = {
+    "r": (38, 86),
+    "g": (170, 222),
+    "b": (140, 190),
+}
+HEADLESS_MAMMON_DISABLED_BTN_V_P90_MAX = 150.0
+HEADLESS_FOUNTAIN_CLIMB_CHECK_INTERVAL_SEC = 1.5
+HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES = 3
+HEADLESS_FOUNTAIN_CLIMB_WHITE_RATIO_MIN = 0.025
 HEADLESS_DIALOG_ESCAPE_DELAY_SEC = 4.0
 HEADLESS_DIALOG_ESCAPE_INTERVAL_SEC = 2.5
 HEADLESS_DIALOG_STUCK_GAP_RESET_SEC = 6.0
@@ -317,6 +326,102 @@ def _click_exit_anomaly_confirm(task: Any) -> str:
     if _do_click(*HEADLESS_EXIT_ANOMALY_BTN_FALLBACK_POS):
         return "exit_modal_confirm_fallback"
     return ""
+
+
+def _is_mammon_challenge_disabled(task: Any) -> bool:
+    """Return True when still on the 赋能总览 page and 玛门's 挑战 button is dimmed/completed today.
+
+    Verified on live screenshots: an active yellow/pink button has HSV V_p90 ~ 230-248,
+    whereas a completed/disabled 玛门 挑战 button has V_p90 ~ 97 (< 150).
+    """
+    frame = getattr(task, "frame", None)
+    if frame is None or not hasattr(frame, "shape") or len(frame.shape) < 3:
+        return False
+    ocr_fn = getattr(task, "ocr", None)
+    box_of_screen = getattr(task, "box_of_screen", None)
+    if not (callable(ocr_fn) and callable(box_of_screen)):
+        return False
+    try:
+        panel_box = box_of_screen(0.65, 0.20, 0.99, 0.96, name="headless_mammon_disabled_check")
+        texts = [
+            str(getattr(item, "name", "") or "").strip()
+            for item in (ocr_fn(box=panel_box) or [])
+        ]
+        joined = " ".join(texts)
+        if "玛门" not in joined or "挑战" not in joined:
+            return False
+
+        import cv2
+        import numpy as np
+
+        h, w = int(frame.shape[0]), int(frame.shape[1])
+        if h <= 0 or w <= 0:
+            return False
+        row_cy = float(getattr(task, "_headless_mammon_row_y", 0.300) or 0.300)
+        y1 = max(0, min(h - 1, int((row_cy - 0.015) * h)))
+        y2 = max(y1 + 1, min(h, int((row_cy + 0.015) * h)))
+        x1 = max(0, min(w - 1, int(0.912 * w)))
+        x2 = max(x1 + 1, min(w, int(0.962 * w)))
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            return False
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        v_p90 = float(np.percentile(hsv[:, :, 2], 90))
+        if v_p90 < HEADLESS_MAMMON_DISABLED_BTN_V_P90_MAX:
+            logger.info(
+                "Headless FurnitureTask.claim_mammon detected disabled 挑战 button (V_p90=%.1f < %.1f, row_y=%.3f); "
+                "treating Mammon as already completed today",
+                v_p90,
+                HEADLESS_MAMMON_DISABLED_BTN_V_P90_MAX,
+                row_cy,
+            )
+            return True
+    except Exception as exc:
+        logger.debug("Mammon disabled button check skipped: %s", exc)
+    return False
+
+
+def _is_fountain_wall_climbing(task: Any) -> bool:
+    """Return True when bottom-right X/SPACE wall-climbing prompts are visible on screen.
+
+    Fast white-pixel pre-filter (~0.1ms, zero false positives on normal overworld HUD) followed
+    by OCR confirmation on the SPACE prompt text.
+    """
+    frame = getattr(task, "frame", None)
+    if frame is None or not hasattr(frame, "shape") or len(frame.shape) < 3:
+        return False
+    try:
+        h, w = int(frame.shape[0]), int(frame.shape[1])
+        if h <= 0 or w <= 0:
+            return False
+        c_space = frame[int(0.825 * h) : int(0.930 * h), int(0.915 * w) : int(0.972 * w)]
+        c_x = frame[int(0.825 * h) : int(0.930 * h), int(0.840 * w) : int(0.898 * w)]
+        if c_space.size == 0 or c_x.size == 0:
+            return False
+        space_white = float(
+            ((c_space[:, :, 0] > 210) & (c_space[:, :, 1] > 210) & (c_space[:, :, 2] > 210)).mean()
+        )
+        x_white = float(
+            ((c_x[:, :, 0] > 210) & (c_x[:, :, 1] > 210) & (c_x[:, :, 2] > 210)).mean()
+        )
+        if space_white < HEADLESS_FOUNTAIN_CLIMB_WHITE_RATIO_MIN or x_white < HEADLESS_FOUNTAIN_CLIMB_WHITE_RATIO_MIN:
+            return False
+
+        ocr_fn = getattr(task, "ocr", None)
+        box_of_screen = getattr(task, "box_of_screen", None)
+        if callable(ocr_fn) and callable(box_of_screen):
+            prompt_box = box_of_screen(0.835, 0.910, 0.985, 0.980, name="headless_fountain_climb_prompt")
+            texts = " ".join(
+                str(getattr(item, "name", "") or "").strip().upper()
+                for item in (ocr_fn(box=prompt_box) or [])
+            )
+            if "SPACE" in texts or re.search(r"\bX\b", texts):
+                return True
+            return False
+        return True
+    except Exception as exc:
+        logger.debug("Fountain wall-climb check skipped: %s", exc)
+        return False
 
 
 def _emit_mammon_entry_miss_diagnostic(
@@ -2845,6 +2950,36 @@ def install_hooks(
         orig_cinema_open_date_invite = _ORIGINALS.get(
             (CinemaDateTask, "_open_date_invite"), CinemaDateTask._open_date_invite
         )
+        orig_cinema_find_selectable_target = _ORIGINALS.get(
+            (CinemaDateTask, "_find_selectable_target"), CinemaDateTask._find_selectable_target
+        )
+
+        def _headless_cinema_find_selectable_target(self_task: Any) -> Any:
+            boxes = orig_cinema_find_selectable_target(self_task)
+            if boxes:
+                return boxes
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return boxes
+            frame = getattr(self_task, "frame", None)
+            if frame is None:
+                return boxes
+            try:
+                from src.utils import image_utils as iu
+
+                search_box = self_task.box_of_screen(0.907, 0.232, 0.947, 0.907, hcenter=True)
+                fallback = iu.find_color_enriched_regions(
+                    HEADLESS_CINEMA_SELECTABLE_GREEN_COLOR, search_box, frame
+                )
+                if fallback:
+                    logger.info(
+                        "Headless CinemaDateTask._find_selectable_target cloud color fallback matched %d target(s)",
+                        len(fallback),
+                    )
+                return fallback
+            except Exception as exc:
+                logger.debug("CinemaDateTask cloud color fallback skipped: %s", exc)
+                return boxes
 
         def _headless_cinema_open_date_invite(self_task: Any) -> Any:
             cap = _get_active_capture()
@@ -2921,6 +3056,7 @@ def install_hooks(
             self_task.sleep(0.5)
 
         _patch(CinemaDateTask, "_open_date_invite", _headless_cinema_open_date_invite)
+        _patch(CinemaDateTask, "_find_selectable_target", _headless_cinema_find_selectable_target)
         installed["nte_cinema_dialog_guard"] = True
     except Exception as e:
         logger.debug("Skipping CinemaDateTask dialog guard hook: %s", e)
@@ -3228,11 +3364,14 @@ def install_hooks(
             y1, y2 = 0.283, 0.303
             rbox = matched_right[0]
             screen_h = float(getattr(self_task, "height", 0) or 0)
+            matched_row_cy = 0.300
             if rbox is not None and screen_h > 0:
                 try:
                     ry = float(getattr(rbox, "y", 0))
                     rh = float(getattr(rbox, "height", 0))
                     row_cy = (ry + rh / 2.0) / screen_h
+                    if 0.24 <= row_cy <= 0.94:
+                        matched_row_cy = row_cy
                     if 0.24 <= row_cy <= 0.94 and abs(row_cy - 0.293) > 0.045:
                         y1 = max(0.24, row_cy - 0.010)
                         y2 = min(0.95, row_cy + 0.010)
@@ -3244,6 +3383,7 @@ def install_hooks(
                         )
                 except Exception:
                     pass
+            self_task._headless_mammon_row_y = matched_row_cy
 
             self_task.sleep(0.5)
             self_task.operate(
@@ -3278,6 +3418,8 @@ def install_hooks(
                 return True
 
             if not run_mammon:
+                if _is_mammon_challenge_disabled(self_task):
+                    return True
                 _emit_mammon_entry_miss_diagnostic(self_task, cap, logs_dir=logs_dir)
                 return False
 
@@ -3346,6 +3488,126 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping FurnitureTask Mammon guard hook: %s", e)
         installed["nte_furniture_mammon_guard"] = False
+
+    # 17. Guard FountainTask.run_to_fountain() against wall-climbing stall under cloud latency:
+    #     if slight overshoot causes the character to brush the East building wall and auto-climb
+    #     (bottom-right X/SPACE climb prompts appear while holding 'w'), drop off with 'x',
+    #     step left ('a') back onto the road, and resume forward sprint.
+    try:
+        from src.tasks.daily.FountainTask import FountainTask
+
+        orig_run_to_fountain = _ORIGINALS.get(
+            (FountainTask, "run_to_fountain"), FountainTask.run_to_fountain
+        )
+
+        def _headless_run_to_fountain(self_task: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return orig_run_to_fountain(self_task)
+
+            orig_wait_until = self_task.wait_until
+            holding_w = [False]
+            orig_send_down = self_task.send_key_down
+            orig_send_up = self_task.send_key_up
+
+            def _tracked_down(key: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(key or "").strip().lower() == "w":
+                    holding_w[0] = True
+                return orig_send_down(key, *args, **kwargs)
+
+            def _tracked_up(key: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(key or "").strip().lower() == "w":
+                    holding_w[0] = False
+                return orig_send_up(key, *args, **kwargs)
+
+            def _guarded_wait_until(
+                condition: Any,
+                pre_action: Any = None,
+                post_action: Any = None,
+                time_out: Any = 0,
+                settle_time: Any = -1,
+                raise_if_not_found: bool = False,
+                *args: Any,
+                **kwargs: Any,
+            ) -> Any:
+                if not holding_w[0] or float(time_out or 0) < 15.0:
+                    return orig_wait_until(
+                        condition,
+                        pre_action=pre_action,
+                        post_action=post_action,
+                        time_out=time_out,
+                        settle_time=settle_time,
+                        raise_if_not_found=raise_if_not_found,
+                        *args,
+                        **kwargs,
+                    )
+
+                last_check = [0.0]
+                recoveries = [0]
+
+                def _climb_guard_post() -> Any:
+                    res = post_action() if callable(post_action) else None
+                    if recoveries[0] >= HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES:
+                        return res
+                    now_t = _task_now(self_task)
+                    if (now_t - last_check[0]) < HEADLESS_FOUNTAIN_CLIMB_CHECK_INTERVAL_SEC:
+                        return res
+                    last_check[0] = now_t
+                    if _is_fountain_wall_climbing(self_task):
+                        recoveries[0] += 1
+                        logger.info(
+                            "Headless FountainTask detected wall-climbing during forward run; recovering (%d/%d)",
+                            recoveries[0],
+                            HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES,
+                        )
+                        try:
+                            orig_send_up("w")
+                            self_task.send_key("x", down_time=0.08, after_sleep=0.5)
+                            self_task.send_key("a", down_time=0.65, after_sleep=0.2)
+                            orig_send_down("w", after_sleep=0.3)
+                            self_task.send_key("lshift", after_sleep=0.2)
+                        except Exception as rec_err:
+                            logger.debug("FountainTask climb recovery step error: %s", rec_err)
+                    return res
+
+                return orig_wait_until(
+                    condition,
+                    pre_action=pre_action,
+                    post_action=_climb_guard_post,
+                    time_out=time_out,
+                    settle_time=settle_time,
+                    raise_if_not_found=raise_if_not_found,
+                    *args,
+                    **kwargs,
+                )
+
+            had_down = "send_key_down" in getattr(self_task, "__dict__", {})
+            had_up = "send_key_up" in getattr(self_task, "__dict__", {})
+            had_wait = "wait_until" in getattr(self_task, "__dict__", {})
+            self_task.send_key_down = _tracked_down
+            self_task.send_key_up = _tracked_up
+            self_task.wait_until = _guarded_wait_until
+            try:
+                return orig_run_to_fountain(self_task)
+            finally:
+                for attr, had_orig, orig_val in (
+                    ("send_key_down", had_down, orig_send_down),
+                    ("send_key_up", had_up, orig_send_up),
+                    ("wait_until", had_wait, orig_wait_until),
+                ):
+                    try:
+                        if had_orig:
+                            setattr(self_task, attr, orig_val)
+                        else:
+                            delattr(self_task, attr)
+                    except Exception:
+                        pass
+
+        _patch(FountainTask, "run_to_fountain", _headless_run_to_fountain)
+        installed["nte_fountain_climb_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping FountainTask wall-climb guard hook: %s", e)
+        installed["nte_fountain_climb_guard"] = False
 
     _ACTIVE = True
     return installed

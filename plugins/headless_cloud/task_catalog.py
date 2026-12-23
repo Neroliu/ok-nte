@@ -113,6 +113,122 @@ _PILGRIMAGE_DAILY_TYPES: dict[str, dict[str, Any]] = {
     _PILGRIMAGE_CONF_START_DAY: {"type": "drop_down", "options": list(_PILGRIMAGE_WEEKDAYS)},
 }
 
+_ANOMALY_TASK_CLASS = "AnomalyTask"
+_ANOMALY_ROUTINE_ID = "daily_anomaly"
+_ANOMALY_CONF_STAMINA = "目标消耗体力"
+_ANOMALY_CONF_TASK_TYPE = "任务类型"
+_ANOMALY_CONF_EXP_TARGET = "具体奖励目标"
+_ANOMALY_CONF_ABILITY_ID = "异能材料序号"
+_ANOMALY_CONF_ARC_ID = "弧盘材料序号"
+_ANOMALY_CONF_CONSOLE_ID = "空幕序号"
+_ANOMALY_CONF_CYCLE_MODE = "循环模式"
+_ANOMALY_CONF_CUSTOM_CYCLE = "循环序列"
+_ANOMALY_CONF_REWARD_COUNT = "领取奖励次数"
+_ANOMALY_DAILY_ONLY_KEYS = (
+    _ANOMALY_CONF_STAMINA,
+    _ANOMALY_CONF_CYCLE_MODE,
+    _ANOMALY_CONF_CUSTOM_CYCLE,
+)
+_ANOMALY_STANDALONE_ONLY_KEYS = (_ANOMALY_CONF_REWARD_COUNT,)
+_ANOMALY_SHARED_KEYS = (
+    _ANOMALY_CONF_TASK_TYPE,
+    _ANOMALY_CONF_EXP_TARGET,
+    _ANOMALY_CONF_ABILITY_ID,
+    _ANOMALY_CONF_ARC_ID,
+    _ANOMALY_CONF_CONSOLE_ID,
+)
+_ANOMALY_TASK_TYPES = ("经验与甲硬币", "异能升级材料", "弧盘突破材料", "空幕")
+_ANOMALY_EXP_TARGETS = ("角色经验", "弧盘经验", "甲硬币")
+_ANOMALY_CYCLE_MODES = ("停用", "自动循环序号/目标", "自定义循环")
+_ANOMALY_CUSTOM_CYCLE_OPTIONS = (
+    "角色经验",
+    "弧盘经验",
+    "甲硬币",
+    "异能升级材料: 1",
+    "异能升级材料: 2",
+    "异能升级材料: 3",
+    "异能升级材料: 4",
+    "异能升级材料: 5",
+    "弧盘突破材料: 1",
+    "弧盘突破材料: 2",
+    "弧盘突破材料: 3",
+    "弧盘突破材料: 4",
+    "弧盘突破材料: 5",
+    "空幕: 1",
+    "空幕: 2",
+    "空幕: 3",
+    "空幕: 4",
+    "空幕: 5",
+    "空幕: 6",
+)
+_ANOMALY_TASK_DEFAULTS: dict[str, Any] = {
+    _ANOMALY_CONF_STAMINA: 180,
+    _ANOMALY_CONF_TASK_TYPE: "经验与甲硬币",
+    _ANOMALY_CONF_EXP_TARGET: "角色经验",
+    _ANOMALY_CONF_ABILITY_ID: 1,
+    _ANOMALY_CONF_ARC_ID: 1,
+    _ANOMALY_CONF_CONSOLE_ID: 1,
+    _ANOMALY_CONF_CYCLE_MODE: "停用",
+    _ANOMALY_CONF_CUSTOM_CYCLE: [],
+    _ANOMALY_CONF_REWARD_COUNT: 0,
+}
+_ANOMALY_TASK_TYPES_SPEC: dict[str, dict[str, Any]] = {
+    _ANOMALY_CONF_STAMINA: {"min": 0},
+    _ANOMALY_CONF_TASK_TYPE: {
+        "type": "drop_down",
+        "options": list(_ANOMALY_TASK_TYPES),
+        "sub_configs": {
+            "经验与甲硬币": [_ANOMALY_CONF_EXP_TARGET],
+            "异能升级材料": [_ANOMALY_CONF_ABILITY_ID],
+            "弧盘突破材料": [_ANOMALY_CONF_ARC_ID],
+            "空幕": [_ANOMALY_CONF_CONSOLE_ID],
+        },
+    },
+    _ANOMALY_CONF_EXP_TARGET: {
+        "type": "drop_down",
+        "options": list(_ANOMALY_EXP_TARGETS),
+    },
+    _ANOMALY_CONF_ABILITY_ID: {"min": 1, "max": 5},
+    _ANOMALY_CONF_ARC_ID: {"min": 1, "max": 5},
+    _ANOMALY_CONF_CONSOLE_ID: {"min": 1, "max": 6},
+    _ANOMALY_CONF_CYCLE_MODE: {
+        "type": "drop_down",
+        "options": list(_ANOMALY_CYCLE_MODES),
+        "sub_configs": {"自定义循环": [_ANOMALY_CONF_CUSTOM_CYCLE]},
+    },
+    _ANOMALY_CONF_CUSTOM_CYCLE: {
+        "options_available": list(_ANOMALY_CUSTOM_CYCLE_OPTIONS),
+        "allow_duplication": False,
+    },
+    _ANOMALY_CONF_REWARD_COUNT: {"min": 0},
+}
+_ANOMALY_TASK_DESCRIPTIONS: dict[str, str] = {
+    _ANOMALY_CONF_STAMINA: "仅在日常任务中启用异象界域时生效：今日累计消耗体力目标（每份奖励40体力，已达180体力或100活跃度跳过）",
+    _ANOMALY_CONF_TASK_TYPE: "选择要进行的异象界域副本类型",
+    _ANOMALY_CONF_EXP_TARGET: "选择经验与甲硬币的具体奖励目标",
+    _ANOMALY_CONF_ABILITY_ID: "选择异能升级材料列表中的第几个项目 (1-5)",
+    _ANOMALY_CONF_ARC_ID: "选择弧盘突破材料列表中的第几个项目 (1-5)",
+    _ANOMALY_CONF_CONSOLE_ID: "选择空幕列表中的第几个项目 (1-6)",
+    _ANOMALY_CONF_CYCLE_MODE: "仅在日常任务中生效：本次日常完成后是否自动切换下次目标",
+    _ANOMALY_CONF_CUSTOM_CYCLE: "仅在日常任务中生效：自定义循环模式下按列表顺序轮换",
+}
+
+_HUNTER_TASK_CLASS = "AnomalyHunter"
+_HUNTER_ROUTINE_ID = "daily_anomaly_hunter"
+_HUNTER_CONF_TARGET = "追猎目标"
+_HUNTER_CONF_KEEP_DUNGEON = "领奖失败时留在副本"
+_HUNTER_DAILY_ONLY_KEYS = (_ANOMALY_CONF_STAMINA,)
+_HUNTER_STANDALONE_ONLY_KEYS = (_ANOMALY_CONF_REWARD_COUNT, _HUNTER_CONF_KEEP_DUNGEON)
+_HUNTER_DAILY_DEFAULTS: dict[str, Any] = {
+    _ANOMALY_CONF_STAMINA: 180,
+}
+_HUNTER_DAILY_TYPES: dict[str, dict[str, Any]] = {
+    _ANOMALY_CONF_STAMINA: {"min": 0},
+}
+_HUNTER_DAILY_DESCRIPTIONS: dict[str, str] = {
+    _ANOMALY_CONF_STAMINA: "仅在日常任务中启用异象追猎时生效：今日累计消耗体力目标（每份奖励60体力，已达180体力或100活跃度跳过）",
+}
+
 _FALLBACK_CONFIG_TASKS: dict[str, list[tuple[str, str]]] = {
     "onetime": [
         ("src.tasks.onetime.LauncherTask", "LauncherTask"),
@@ -553,8 +669,22 @@ class TaskCatalog:
             if isinstance(cfg_desc, dict):
                 for key, desc_text in _PILGRIMAGE_DAILY_DESCRIPTIONS.items():
                     cfg_desc.setdefault(key, desc_text)
-        elif class_name == "AnomalyHunter":
-            hunter_spec = cfg_type.get("追猎目标")
+        elif class_name == _ANOMALY_TASK_CLASS:
+            for key, default_val in _ANOMALY_TASK_DEFAULTS.items():
+                default_cfg.setdefault(key, copy.deepcopy(default_val))
+            for key, type_spec in _ANOMALY_TASK_TYPES_SPEC.items():
+                existing_spec = cfg_type.get(key)
+                if not isinstance(existing_spec, dict) or not existing_spec:
+                    cfg_type[key] = copy.deepcopy(type_spec)
+                else:
+                    for sk, sv in type_spec.items():
+                        if sk not in existing_spec or not existing_spec.get(sk):
+                            existing_spec[sk] = copy.deepcopy(sv)
+            if isinstance(cfg_desc, dict):
+                for key, desc_text in _ANOMALY_TASK_DESCRIPTIONS.items():
+                    cfg_desc.setdefault(key, desc_text)
+        elif class_name == _HUNTER_TASK_CLASS:
+            hunter_spec = cfg_type.get(_HUNTER_CONF_TARGET)
             existing = (
                 hunter_spec.get("options")
                 if isinstance(hunter_spec, dict)
@@ -566,9 +696,16 @@ class TaskCatalog:
                     merged_spec = dict(hunter_spec) if isinstance(hunter_spec, dict) else {"type": "drop_down"}
                     merged_spec.setdefault("type", "drop_down")
                     merged_spec["options"] = boss_opts
-                    cfg_type["追猎目标"] = merged_spec
-                    if not default_cfg.get("追猎目标"):
-                        default_cfg["追猎目标"] = boss_opts[0]
+                    cfg_type[_HUNTER_CONF_TARGET] = merged_spec
+                    if not default_cfg.get(_HUNTER_CONF_TARGET):
+                        default_cfg[_HUNTER_CONF_TARGET] = boss_opts[0]
+            for key, default_val in _HUNTER_DAILY_DEFAULTS.items():
+                default_cfg.setdefault(key, copy.deepcopy(default_val))
+            for key, type_spec in _HUNTER_DAILY_TYPES.items():
+                cfg_type.setdefault(key, copy.deepcopy(type_spec))
+            if isinstance(cfg_desc, dict):
+                for key, desc_text in _HUNTER_DAILY_DESCRIPTIONS.items():
+                    cfg_desc.setdefault(key, desc_text)
 
     def _normalize_routine_items_value(self, raw_value: Any) -> list[dict[str, Any]]:
         """Normalize Routine Items into DailyRoutineTask's list[{id, enabled}] format."""
@@ -671,19 +808,50 @@ class TaskCatalog:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
 
-    def _read_daily_pilgrimage_entry(self, *, ok_inst: Any = None) -> dict[str, Any]:
+    def _read_daily_routine_entry(self, routine_id: str, *, ok_inst: Any = None) -> dict[str, Any]:
         disk_all = self._read_json(self._daily_routine_configs_file())
-        disk_entry = disk_all.get(_PILGRIMAGE_ROUTINE_ID)
+        disk_entry = disk_all.get(routine_id)
         merged: dict[str, Any] = dict(disk_entry) if isinstance(disk_entry, dict) else {}
         live_daily = self._live_task_map(ok_inst).get("DailyRoutineTask")
         live_store = getattr(live_daily, "routine_task_configs", None)
         if isinstance(live_store, Mapping):
-            live_entry = live_store.get(_PILGRIMAGE_ROUTINE_ID)
+            live_entry = live_store.get(routine_id)
             if isinstance(live_entry, Mapping):
                 for k, v in live_entry.items():
                     if k not in merged:
                         merged[k] = _safe_clone_meta(v)
         return merged
+
+    def _sync_daily_routine_entry(
+        self,
+        routine_id: str,
+        updates: dict[str, Any],
+        *,
+        ok_inst: Any = None,
+    ) -> dict[str, Any]:
+        """Atomically sync a subtask entry into DailyRoutineTaskConfigs.json & live DailyRoutineTask."""
+        daily_path = self._daily_routine_configs_file()
+        existing_all = self._read_json(daily_path)
+        if not isinstance(existing_all, dict):
+            existing_all = {}
+        existing_entry = existing_all.get(routine_id)
+        updated_entry: dict[str, Any] = dict(existing_entry) if isinstance(existing_entry, dict) else {}
+        for k, v in updates.items():
+            updated_entry[k] = copy.deepcopy(v)
+        existing_all[routine_id] = updated_entry
+        self._write_json(daily_path, existing_all)
+
+        live_daily = self._live_task_map(ok_inst).get("DailyRoutineTask")
+        live_store = getattr(live_daily, "routine_task_configs", None)
+        if isinstance(live_store, dict):
+            try:
+                live_store[routine_id] = copy.deepcopy(updated_entry)
+            except Exception as exc:
+                logger.debug("Failed syncing live DailyRoutineTask.routine_task_configs[%s]: %s", routine_id, exc)
+        return updated_entry
+
+    def _read_daily_pilgrimage_entry(self, *, ok_inst: Any = None) -> dict[str, Any]:
+        return self._read_daily_routine_entry(_PILGRIMAGE_ROUTINE_ID, ok_inst=ok_inst)
 
     def _sync_daily_pilgrimage_config(
         self,
@@ -694,28 +862,19 @@ class TaskCatalog:
         ok_inst: Any = None,
     ) -> dict[str, Any]:
         """Atomically sync anomaly_pilgrimage fields into DailyRoutineTaskConfigs.json & live DailyRoutineTask."""
-        daily_path = self._daily_routine_configs_file()
-        existing_all = self._read_json(daily_path)
-        if not isinstance(existing_all, dict):
-            existing_all = {}
-        existing_entry = existing_all.get(_PILGRIMAGE_ROUTINE_ID)
-        updated_entry: dict[str, Any] = dict(existing_entry) if isinstance(existing_entry, dict) else {}
-        updated_entry[_PILGRIMAGE_CONF_TARGET] = list(targets)
-        updated_entry[_PILGRIMAGE_CONF_START_DAY] = (
-            start_day if start_day in _PILGRIMAGE_WEEKDAYS else _PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DAY]
+        return self._sync_daily_routine_entry(
+            _PILGRIMAGE_ROUTINE_ID,
+            {
+                _PILGRIMAGE_CONF_TARGET: list(targets),
+                _PILGRIMAGE_CONF_START_DAY: (
+                    start_day
+                    if start_day in _PILGRIMAGE_WEEKDAYS
+                    else _PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DAY]
+                ),
+                _PILGRIMAGE_CONF_START_DATE: str(start_date or "").strip(),
+            },
+            ok_inst=ok_inst,
         )
-        updated_entry[_PILGRIMAGE_CONF_START_DATE] = str(start_date or "").strip()
-        existing_all[_PILGRIMAGE_ROUTINE_ID] = updated_entry
-        self._write_json(daily_path, existing_all)
-
-        live_daily = self._live_task_map(ok_inst).get("DailyRoutineTask")
-        live_store = getattr(live_daily, "routine_task_configs", None)
-        if isinstance(live_store, dict):
-            try:
-                live_store[_PILGRIMAGE_ROUTINE_ID] = copy.deepcopy(updated_entry)
-            except Exception as exc:
-                logger.debug("Failed syncing live DailyRoutineTask.routine_task_configs: %s", exc)
-        return updated_entry
 
     def ensure_daily_pilgrimage_config_synced(self, *, ok_inst: Any = None) -> bool:
         """Backfill DailyRoutineTaskConfigs['anomaly_pilgrimage']['目标'] from AnomalyPilgrimage.json if empty."""
@@ -747,6 +906,36 @@ class TaskCatalog:
             len(standalone_targets),
         )
         return True
+
+    def ensure_daily_routine_configs_synced(self, *, ok_inst: Any = None) -> bool:
+        """Backfill missing daily_anomaly / daily_anomaly_hunter / anomaly_pilgrimage entries from standalone JSONs."""
+        changed = self.ensure_daily_pilgrimage_config_synced(ok_inst=ok_inst)
+
+        anomaly_standalone = self._read_json(self._task_config_file(_ANOMALY_TASK_CLASS))
+        if anomaly_standalone:
+            daily_anomaly = self._read_daily_routine_entry(_ANOMALY_ROUTINE_ID, ok_inst=ok_inst)
+            missing_anomaly = {
+                k: anomaly_standalone[k]
+                for k in _ANOMALY_SHARED_KEYS
+                if k in anomaly_standalone and k not in daily_anomaly
+            }
+            if missing_anomaly:
+                self._sync_daily_routine_entry(_ANOMALY_ROUTINE_ID, missing_anomaly, ok_inst=ok_inst)
+                changed = True
+
+        hunter_standalone = self._read_json(self._task_config_file(_HUNTER_TASK_CLASS))
+        hunter_target = str(hunter_standalone.get(_HUNTER_CONF_TARGET) or "").strip()
+        if hunter_target:
+            daily_hunter = self._read_daily_routine_entry(_HUNTER_ROUTINE_ID, ok_inst=ok_inst)
+            if not str(daily_hunter.get(_HUNTER_CONF_TARGET) or "").strip():
+                self._sync_daily_routine_entry(
+                    _HUNTER_ROUTINE_ID,
+                    {_HUNTER_CONF_TARGET: hunter_target},
+                    ok_inst=ok_inst,
+                )
+                changed = True
+
+        return changed
 
     def _live_task_map(self, ok_inst: Any) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -780,6 +969,12 @@ class TaskCatalog:
                     if cls_name == _PILGRIMAGE_TASK_CLASS:
                         for dk, dv in _PILGRIMAGE_DAILY_DEFAULTS.items():
                             default_cfg.setdefault(dk, dv)
+                    elif cls_name == _ANOMALY_TASK_CLASS:
+                        for dk, dv in _ANOMALY_TASK_DEFAULTS.items():
+                            default_cfg.setdefault(dk, copy.deepcopy(dv))
+                    elif cls_name == _HUNTER_TASK_CLASS:
+                        for dk, dv in _HUNTER_DAILY_DEFAULTS.items():
+                            default_cfg.setdefault(dk, copy.deepcopy(dv))
                 else:
                     schema = self._introspect_task_schema(mod_path, cls_name)
                     raw_name = schema["name"]
@@ -943,6 +1138,21 @@ class TaskCatalog:
                     merged[dk] = _safe_clone_meta(daily_entry[dk])
             if _PILGRIMAGE_CONF_TARGET not in disk_cfg and isinstance(daily_entry.get(_PILGRIMAGE_CONF_TARGET), list):
                 merged[_PILGRIMAGE_CONF_TARGET] = list(daily_entry[_PILGRIMAGE_CONF_TARGET])
+        elif cls_name == _ANOMALY_TASK_CLASS:
+            daily_entry = self._read_daily_routine_entry(_ANOMALY_ROUTINE_ID, ok_inst=ok_inst)
+            for dk in _ANOMALY_DAILY_ONLY_KEYS:
+                if dk in daily_entry and daily_entry[dk] is not None:
+                    merged[dk] = _safe_clone_meta(daily_entry[dk])
+            for sk in _ANOMALY_SHARED_KEYS:
+                if sk not in disk_cfg and sk in daily_entry and daily_entry[sk] is not None:
+                    merged[sk] = _safe_clone_meta(daily_entry[sk])
+        elif cls_name == _HUNTER_TASK_CLASS:
+            daily_entry = self._read_daily_routine_entry(_HUNTER_ROUTINE_ID, ok_inst=ok_inst)
+            for dk in _HUNTER_DAILY_ONLY_KEYS:
+                if dk in daily_entry and daily_entry[dk] is not None:
+                    merged[dk] = _safe_clone_meta(daily_entry[dk])
+            if _HUNTER_CONF_TARGET not in disk_cfg and daily_entry.get(_HUNTER_CONF_TARGET):
+                merged[_HUNTER_CONF_TARGET] = _safe_clone_meta(daily_entry[_HUNTER_CONF_TARGET])
         fields = self._build_fields(
             default_cfg if isinstance(default_cfg, dict) else {},
             merged,
@@ -998,6 +1208,42 @@ class TaskCatalog:
                     pass
             return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
 
+        if cls_name == _ANOMALY_TASK_CLASS:
+            standalone_cfg = {
+                k: v for k, v in current.items() if k not in _ANOMALY_DAILY_ONLY_KEYS
+            }
+            daily_updates = {
+                k: v for k, v in current.items() if k not in _ANOMALY_STANDALONE_ONLY_KEYS
+            }
+            self._write_json(self._task_config_file(cls_name), standalone_cfg)
+            self._sync_daily_routine_entry(_ANOMALY_ROUTINE_ID, daily_updates, ok_inst=ok_inst)
+            live = self._live_task_map(ok_inst).get(cls_name)
+            if live is not None and hasattr(live, "config"):
+                try:
+                    for k, v in standalone_cfg.items():
+                        live.config[k] = v
+                except Exception:
+                    pass
+            return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
+
+        if cls_name == _HUNTER_TASK_CLASS:
+            standalone_cfg = {
+                k: v for k, v in current.items() if k not in _HUNTER_DAILY_ONLY_KEYS
+            }
+            daily_updates = {
+                k: v for k, v in current.items() if k not in _HUNTER_STANDALONE_ONLY_KEYS
+            }
+            self._write_json(self._task_config_file(cls_name), standalone_cfg)
+            self._sync_daily_routine_entry(_HUNTER_ROUTINE_ID, daily_updates, ok_inst=ok_inst)
+            live = self._live_task_map(ok_inst).get(cls_name)
+            if live is not None and hasattr(live, "config"):
+                try:
+                    for k, v in standalone_cfg.items():
+                        live.config[k] = v
+                except Exception:
+                    pass
+            return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
+
         self._write_json(self._task_config_file(cls_name), current)
         live = self._live_task_map(ok_inst).get(cls_name)
         if live is not None and hasattr(live, "config"):
@@ -1024,6 +1270,40 @@ class TaskCatalog:
                 start_date=_PILGRIMAGE_DAILY_DEFAULTS[_PILGRIMAGE_CONF_START_DATE],
                 ok_inst=ok_inst,
             )
+            live = self._live_task_map(ok_inst).get(cls_name)
+            if live is not None and hasattr(live, "config"):
+                try:
+                    for k, v in standalone_defaults.items():
+                        live.config[k] = v
+                except Exception:
+                    pass
+            return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
+        if cls_name == _ANOMALY_TASK_CLASS:
+            standalone_defaults = {
+                k: v for k, v in defaults.items() if k not in _ANOMALY_DAILY_ONLY_KEYS
+            }
+            daily_defaults = {
+                k: v for k, v in defaults.items() if k not in _ANOMALY_STANDALONE_ONLY_KEYS
+            }
+            self._write_json(self._task_config_file(cls_name), standalone_defaults)
+            self._sync_daily_routine_entry(_ANOMALY_ROUTINE_ID, daily_defaults, ok_inst=ok_inst)
+            live = self._live_task_map(ok_inst).get(cls_name)
+            if live is not None and hasattr(live, "config"):
+                try:
+                    for k, v in standalone_defaults.items():
+                        live.config[k] = v
+                except Exception:
+                    pass
+            return self.get_task_config_detail(cls_name, ok_inst=ok_inst)
+        if cls_name == _HUNTER_TASK_CLASS:
+            standalone_defaults = {
+                k: v for k, v in defaults.items() if k not in _HUNTER_DAILY_ONLY_KEYS
+            }
+            daily_defaults = {
+                k: v for k, v in defaults.items() if k not in _HUNTER_STANDALONE_ONLY_KEYS
+            }
+            self._write_json(self._task_config_file(cls_name), standalone_defaults)
+            self._sync_daily_routine_entry(_HUNTER_ROUTINE_ID, daily_defaults, ok_inst=ok_inst)
             live = self._live_task_map(ok_inst).get(cls_name)
             if live is not None and hasattr(live, "config"):
                 try:

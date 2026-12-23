@@ -2121,8 +2121,85 @@ class WanmeiCloudManager:
                 item["expires"] = persist_exp
             persistent_cookies.append(item)
 
-        # Ensure headless Chromium is running so we can persist cookies into its Profile
+        # In native transport mode (when no browser is already connected), complete pure-HTTP
+        # verification via WanmeiCloudNativeClient without booting Chromium!
+        cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
+        transport_mode = str(cloud_cfg.get("transport_mode") or "browser").strip().lower()
         cap = self._capture()
+        if transport_mode == "native" and (cap is None or not cap.connected()):
+            snap_path = self.save_cookies_snapshot(persistent_cookies, account_tag=account_tag)
+            self.passport_store.remove(session_id)
+            resolved_uid = uid
+            cloud_quota: dict[str, Any] | None = None
+            native_verified = False
+            try:
+                from plugins.headless_cloud.native_stream import WanmeiCloudHttpClient
+
+                nc = WanmeiCloudHttpClient(
+                    cookies=persistent_cookies,
+                    timeout=min(10.0, max(3.0, float(timeout))),
+                )
+                try:
+                    login_data = nc.login()
+                    api_uid = str(
+                        (login_data.get("userId") if isinstance(login_data, dict) else "")
+                        or (login_data.get("uid") if isinstance(login_data, dict) else "")
+                        or (login_data.get("wanmeiId") if isinstance(login_data, dict) else "")
+                        or nc.uid
+                        or nc.one_uid
+                        or ""
+                    ).strip()
+                    if api_uid:
+                        resolved_uid = api_uid
+                    _, quota = nc.get_user_info()
+                    if isinstance(quota, dict):
+                        cloud_quota = quota
+                    native_verified = True
+                finally:
+                    nc.close()
+            except CloudLoginRequiredError as exc:
+                self._last_login_error = str(exc)
+                return self._login_result(
+                    False,
+                    False,
+                    "login_unconfirmed",
+                    f"完美通行证登录校验失败：{exc}",
+                    uid=resolved_uid,
+                    cookies_injected=False,
+                    snapshot_saved=bool(snap_path),
+                    native_mode=True,
+                )
+            except Exception as exc:
+                logger.warning("Native Wanmei login post-verify skipped (snapshot already saved): %s", exc)
+
+            if resolved_uid:
+                with self._lock:
+                    self.uid = resolved_uid
+            if isinstance(cloud_quota, dict):
+                with self._lock:
+                    self.last_cloud_quota = dict(cloud_quota)
+            self._last_login_stage = "logged_in"
+            self._last_login_error = ""
+            uid_suffix = f" (UID: {resolved_uid})" if resolved_uid else ""
+            msg = (
+                f"《异环云游戏》原生登录成功{uid_suffix}，会话快照已保存"
+                if native_verified
+                else f"完美通行证登录成功{uid_suffix}，会话快照已保存（原生模式可用）"
+            )
+            extra: dict[str, Any] = {
+                "uid": resolved_uid,
+                "has_token": True,
+                "cookie_names": auth_res["cookie_names"],
+                "cookies_injected": False,
+                "snapshot_saved": bool(snap_path),
+                "native_mode": True,
+                "native_verified": native_verified,
+            }
+            if isinstance(cloud_quota, dict):
+                extra["cloud_quota"] = cloud_quota
+            return self._login_result(True, True, "logged_in", msg, **extra)
+
+        # Ensure headless Chromium is running so we can persist cookies into its Profile
         if (cap is None or not cap.connected()) and callable(browser_starter):
             browser_starter(account_tag)
             cap = self._capture()
