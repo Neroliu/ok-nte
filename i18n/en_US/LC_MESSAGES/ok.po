@@ -2091,8 +2091,11 @@ msgstr "Adjusts the camera and moves to the landing spot. When off, Farm EXP and
 msgid "活动"
 msgstr "Event"
 
-msgid "约会目标不可用时跳过"
-msgstr "Skip if date target is unavailable"
+msgid "重置今日日常记录"
+msgstr "Reset today's routine records"
 
-msgid "找到指定目标但不可用时, 跳过任务, 不使用兜底目标"
-msgstr "If the specified target is found but unavailable, skip the task without choosing a fallback."
+msgid "任务正在启动、排队或运行中, 暂时无法重置今日日常记录"
+msgstr "A task is starting, queued, or running. Try resetting today's routine records later."
+
+msgid "今日暂无可重置的日常记录"
+msgstr "There are no routine records to reset today."

@@ -1834,8 +1834,11 @@ msgstr "Ajusta a câmera e vai até onde a bola vai cair. Quando desativado, os 
 msgid "活动"
 msgstr "Evento"
 
-msgid "约会目标不可用时跳过"
-msgstr "Pular se o alvo do encontro estiver indisponível"
+msgid "重置今日日常记录"
+msgstr "Limpar o registro de rotinas de hoje"
 
-msgid "找到指定目标但不可用时, 跳过任务, 不使用兜底目标"
-msgstr "Se o alvo indicado for encontrado, mas estiver indisponível, pular a tarefa sem escolher um alvo alternativo."
+msgid "任务正在启动、排队或运行中, 暂时无法重置今日日常记录"
+msgstr "Uma tarefa está iniciando, na fila ou em execução. Tente limpar o registro de rotinas de hoje mais tarde."
+
+msgid "今日暂无可重置的日常记录"
+msgstr "Não há registros de rotinas de hoje para limpar."
