@@ -7738,10 +7738,13 @@ def test_fountain_wall_climb_guard_detects_and_recovers(monkeypatch: pytest.Monk
             self.name = name
 
     class FakeFountainTask:
-        def __init__(self) -> None:
-            self.frame = climb_frame
+        def __init__(self, frame) -> None:
+            from types import SimpleNamespace
+
+            self.frame = frame
             self.events: list[str] = []
             self._now = 10.0
+            self.clock = SimpleNamespace(now=lambda: self._now)
 
         def send_key_down(self, key, **_kw):
             self.events.append(f"down:{key}")
@@ -7751,19 +7754,31 @@ def test_fountain_wall_climb_guard_detects_and_recovers(monkeypatch: pytest.Monk
 
         def send_key(self, key, **_kw):
             self.events.append(f"key:{key}")
+            if key == "x":
+                # Simulate landing on the ground after dropping off the wall
+                self.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def sleep(self, sec):
+            self.events.append(f"sleep:{sec:.1f}")
+            self._now += float(sec)
+
+        def next_frame(self):
+            return self.frame
 
         def ocr(self, *_a, **_kw):
             return [FakeOcrBox("SPACE"), FakeOcrBox("X")]
 
         def wait_until(self, cond, post_action=None, time_out=0, **_kw):
             if callable(post_action):
-                self._now += 3.0
-                post_action()
+                for _ in range(7):
+                    self._now += 1.2
+                    post_action()
             return True
 
     def fake_orig_run(self_task):
         self_task.send_key_down("w")
         try:
+            self_task.sleep(3.0)
             self_task.wait_until(lambda: False, time_out=20)
         finally:
             self_task.send_key_up("w")
@@ -7773,15 +7788,29 @@ def test_fountain_wall_climb_guard_detects_and_recovers(monkeypatch: pytest.Monk
     try:
         installed = install_hooks(capture_getter=lambda: FakeCap())
         assert installed["nte_fountain_climb_guard"] is True
-        task = FakeFountainTask()
+
+        # 1. Wall-climbing detected early during blind sleep(3.0) AND recovers via x -> s -> d -> lshift (NOT 'a'!)
+        task = FakeFountainTask(climb_frame.copy())
         assert hooks_mod._is_fountain_wall_climbing(task) is True
         assert FountainTask.run_to_fountain(task) is True
-        # Verify recovery sequence: w down -> w up -> x -> a -> w down -> lshift -> w up
         assert "up:w" in task.events
         assert "key:x" in task.events
-        assert "key:a" in task.events
+        assert "key:s" in task.events
+        assert "key:d" in task.events
+        assert "key:a" not in task.events
         assert "key:lshift" in task.events
-        assert task.events.index("key:x") < task.events.index("key:a") < task.events.index("key:lshift")
+        assert task.events.index("key:x") < task.events.index("key:s") < task.events.index("key:d") < task.events.index("key:lshift")
+        # Verify blind sleep(3.0) was chunked into 0.6s steps
+        assert any(ev == "sleep:0.6" for ev in task.events)
+
+        # 2. Static road frame (car/obstacle block, NOT wall-climbing) triggers sidestep d + space
+        static_frame = np.full((1080, 1920, 3), 80, dtype=np.uint8)
+        task_stall = FakeFountainTask(static_frame)
+        assert hooks_mod._is_fountain_wall_climbing(task_stall) is False
+        assert FountainTask.run_to_fountain(task_stall) is True
+        assert "key:d" in task_stall.events
+        assert "key:space" in task_stall.events
+        assert task_stall.events.index("key:d") < task_stall.events.index("key:space")
     finally:
         uninstall_hooks()
 

@@ -89,9 +89,12 @@ HEADLESS_CINEMA_SELECTABLE_GREEN_COLOR = {
     "b": (140, 190),
 }
 HEADLESS_MAMMON_DISABLED_BTN_V_P90_MAX = 150.0
-HEADLESS_FOUNTAIN_CLIMB_CHECK_INTERVAL_SEC = 1.5
-HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES = 3
+HEADLESS_FOUNTAIN_CLIMB_CHECK_INTERVAL_SEC = 1.0
+HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES = 6
 HEADLESS_FOUNTAIN_CLIMB_WHITE_RATIO_MIN = 0.025
+HEADLESS_FOUNTAIN_STALL_CHECK_SEC = 5.0
+HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES = 3
+HEADLESS_FOUNTAIN_STALL_DIFF_MAX = 5.0
 HEADLESS_DIALOG_ESCAPE_DELAY_SEC = 4.0
 HEADLESS_DIALOG_ESCAPE_INTERVAL_SEC = 2.5
 HEADLESS_DIALOG_STUCK_GAP_RESET_SEC = 6.0
@@ -3506,9 +3509,12 @@ def install_hooks(
                 return orig_run_to_fountain(self_task)
 
             orig_wait_until = self_task.wait_until
+            orig_sleep = self_task.sleep
             holding_w = [False]
             orig_send_down = self_task.send_key_down
             orig_send_up = self_task.send_key_up
+            recoveries = [0]
+            stall_recoveries = [0]
 
             def _tracked_down(key: Any, *args: Any, **kwargs: Any) -> Any:
                 if str(key or "").strip().lower() == "w":
@@ -3519,6 +3525,69 @@ def install_hooks(
                 if str(key or "").strip().lower() == "w":
                     holding_w[0] = False
                 return orig_send_up(key, *args, **kwargs)
+
+            def _recover_from_wall_climb() -> bool:
+                if recoveries[0] >= HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES:
+                    return False
+                if not _is_fountain_wall_climbing(self_task):
+                    return False
+                recoveries[0] += 1
+                logger.info(
+                    "Headless FountainTask detected wall-climbing during forward run; recovering (%d/%d)",
+                    recoveries[0],
+                    HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES,
+                )
+                try:
+                    orig_send_up("w")
+                    # Drop off wall and wait long enough to land even from 2-3 stories up
+                    self_task.send_key("x", down_time=0.10, after_sleep=1.15)
+                    next_frame_fn = getattr(self_task, "next_frame", None)
+                    if callable(next_frame_fn):
+                        try:
+                            next_frame_fn()
+                        except Exception:
+                            pass
+                    if _is_fountain_wall_climbing(self_task):
+                        self_task.send_key("x", down_time=0.10, after_sleep=0.90)
+                    # Along the phone-booth -> fountain road (running SSE), the building facade
+                    # is on the LEFT (East) and the open road is BACK (s) and RIGHT (d).
+                    # Backing off with 's' then stepping RIGHT ('d') returns cleanly onto the road.
+                    self_task.send_key("s", down_time=0.45, after_sleep=0.15)
+                    self_task.send_key("d", down_time=0.85, after_sleep=0.20)
+                    orig_send_down("w", after_sleep=0.30)
+                    self_task.send_key("lshift", after_sleep=0.20)
+                except Exception as rec_err:
+                    logger.debug("FountainTask climb recovery step error: %s", rec_err)
+                return True
+
+            def _guarded_sleep(seconds: Any, *args: Any, **kwargs: Any) -> Any:
+                sec = float(seconds or 0.0)
+                if not holding_w[0] or sec < 1.2:
+                    return orig_sleep(seconds, *args, **kwargs)
+                # Chunk long blind forward-run sleeps (e.g. FountainTask's 5s sprint)
+                # so wall-climbing is caught within ~0.6s instead of climbing 3 stories up.
+                remaining = sec
+                next_frame_fn = getattr(self_task, "next_frame", None)
+                while remaining > 0.0:
+                    step = min(0.6, remaining)
+                    orig_sleep(step, *args, **kwargs)
+                    remaining -= step
+                    if callable(next_frame_fn):
+                        try:
+                            next_frame_fn()
+                        except Exception:
+                            pass
+                    _recover_from_wall_climb()
+                return None
+
+            def _sample_road_patch() -> Any:
+                frame = getattr(self_task, "frame", None)
+                if frame is None or not hasattr(frame, "shape") or len(frame.shape) < 3:
+                    return None
+                h, w = int(frame.shape[0]), int(frame.shape[1])
+                if h < 100 or w < 100:
+                    return None
+                return frame[int(0.28 * h) : int(0.72 * h) : 8, int(0.30 * w) : int(0.70 * w) : 8].astype("float32")
 
             def _guarded_wait_until(
                 condition: Any,
@@ -3543,31 +3612,52 @@ def install_hooks(
                     )
 
                 last_check = [0.0]
-                recoveries = [0]
+                last_patch = [None]
+                stall_since = [0.0]
 
                 def _climb_guard_post() -> Any:
                     res = post_action() if callable(post_action) else None
-                    if recoveries[0] >= HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES:
-                        return res
                     now_t = _task_now(self_task)
                     if (now_t - last_check[0]) < HEADLESS_FOUNTAIN_CLIMB_CHECK_INTERVAL_SEC:
                         return res
                     last_check[0] = now_t
-                    if _is_fountain_wall_climbing(self_task):
-                        recoveries[0] += 1
-                        logger.info(
-                            "Headless FountainTask detected wall-climbing during forward run; recovering (%d/%d)",
-                            recoveries[0],
-                            HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES,
-                        )
-                        try:
-                            orig_send_up("w")
-                            self_task.send_key("x", down_time=0.08, after_sleep=0.5)
-                            self_task.send_key("a", down_time=0.65, after_sleep=0.2)
-                            orig_send_down("w", after_sleep=0.3)
-                            self_task.send_key("lshift", after_sleep=0.2)
-                        except Exception as rec_err:
-                            logger.debug("FountainTask climb recovery step error: %s", rec_err)
+                    if _recover_from_wall_climb():
+                        last_patch[0] = None
+                        stall_since[0] = 0.0
+                        return res
+
+                    # Obstacle/car stall guard: if running in place against a car or pole
+                    # (center road view static for >= 5s while holding 'w'), sidestep right and hop.
+                    if stall_recoveries[0] < HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES:
+                        cur_patch = _sample_road_patch()
+                        if cur_patch is not None:
+                            prev = last_patch[0]
+                            last_patch[0] = cur_patch
+                            if prev is not None and prev.shape == cur_patch.shape:
+                                diff = float(abs(cur_patch - prev).mean())
+                                if diff < HEADLESS_FOUNTAIN_STALL_DIFF_MAX:
+                                    if stall_since[0] <= 0.0:
+                                        stall_since[0] = now_t
+                                    elif (now_t - stall_since[0]) >= HEADLESS_FOUNTAIN_STALL_CHECK_SEC:
+                                        stall_recoveries[0] += 1
+                                        stall_since[0] = 0.0
+                                        last_patch[0] = None
+                                        logger.info(
+                                            "Headless FountainTask detected forward-run obstacle stall (diff=%.2f); sidestepping (%d/%d)",
+                                            diff,
+                                            stall_recoveries[0],
+                                            HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES,
+                                        )
+                                        try:
+                                            orig_send_up("w")
+                                            self_task.send_key("d", down_time=0.65, after_sleep=0.15)
+                                            self_task.send_key("space", down_time=0.08, after_sleep=0.25)
+                                            orig_send_down("w", after_sleep=0.25)
+                                            self_task.send_key("lshift", after_sleep=0.20)
+                                        except Exception as stall_err:
+                                            logger.debug("FountainTask stall recovery error: %s", stall_err)
+                                else:
+                                    stall_since[0] = 0.0
                     return res
 
                 return orig_wait_until(
@@ -3584,9 +3674,11 @@ def install_hooks(
             had_down = "send_key_down" in getattr(self_task, "__dict__", {})
             had_up = "send_key_up" in getattr(self_task, "__dict__", {})
             had_wait = "wait_until" in getattr(self_task, "__dict__", {})
+            had_sleep = "sleep" in getattr(self_task, "__dict__", {})
             self_task.send_key_down = _tracked_down
             self_task.send_key_up = _tracked_up
             self_task.wait_until = _guarded_wait_until
+            self_task.sleep = _guarded_sleep
             try:
                 return orig_run_to_fountain(self_task)
             finally:
@@ -3594,6 +3686,7 @@ def install_hooks(
                     ("send_key_down", had_down, orig_send_down),
                     ("send_key_up", had_up, orig_send_up),
                     ("wait_until", had_wait, orig_wait_until),
+                    ("sleep", had_sleep, orig_sleep),
                 ):
                     try:
                         if had_orig:
