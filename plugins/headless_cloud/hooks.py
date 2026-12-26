@@ -92,9 +92,10 @@ HEADLESS_MAMMON_DISABLED_BTN_V_P90_MAX = 150.0
 HEADLESS_FOUNTAIN_CLIMB_CHECK_INTERVAL_SEC = 1.0
 HEADLESS_FOUNTAIN_CLIMB_MAX_RECOVERIES = 6
 HEADLESS_FOUNTAIN_CLIMB_WHITE_RATIO_MIN = 0.025
-HEADLESS_FOUNTAIN_STALL_CHECK_SEC = 5.0
-HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES = 3
+HEADLESS_FOUNTAIN_STALL_CHECK_SEC = 3.5
+HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES = 4
 HEADLESS_FOUNTAIN_STALL_DIFF_MAX = 5.0
+HEADLESS_FOUNTAIN_MINIMAP_STALL_DIFF_MAX = 1.8
 HEADLESS_DIALOG_ESCAPE_DELAY_SEC = 4.0
 HEADLESS_DIALOG_ESCAPE_INTERVAL_SEC = 2.5
 HEADLESS_DIALOG_STUCK_GAP_RESET_SEC = 6.0
@@ -3553,7 +3554,21 @@ def install_hooks(
                     # is on the LEFT (East) and the open road is BACK (s) and RIGHT (d).
                     # Backing off with 's' then stepping RIGHT ('d') returns cleanly onto the road.
                     self_task.send_key("s", down_time=0.45, after_sleep=0.15)
-                    self_task.send_key("d", down_time=0.85, after_sleep=0.20)
+                    self_task.send_key("d", down_time=1.20, after_sleep=0.20)
+                    if recoveries[0] >= 2:
+                        # Nudge camera slightly right so forward sprint aims down the open road
+                        # instead of repeatedly drifting back into the East sidewalk/wall.
+                        try:
+                            inter = getattr(
+                                getattr(getattr(self_task, "executor", None), "device_manager", None),
+                                "interaction",
+                                None,
+                            )
+                            delta_fn = getattr(inter, "send_mouse_delta", None)
+                            if callable(delta_fn):
+                                delta_fn(45, 0)
+                        except Exception:
+                            pass
                     orig_send_down("w", after_sleep=0.30)
                     self_task.send_key("lshift", after_sleep=0.20)
                 except Exception as rec_err:
@@ -3589,6 +3604,19 @@ def install_hooks(
                     return None
                 return frame[int(0.28 * h) : int(0.72 * h) : 8, int(0.30 * w) : int(0.70 * w) : 8].astype("float32")
 
+            def _sample_minimap_patch() -> Any:
+                frame = getattr(self_task, "frame", None)
+                if frame is None or not hasattr(frame, "shape") or len(frame.shape) < 3:
+                    return None
+                h, w = int(frame.shape[0]), int(frame.shape[1])
+                if h < 100 or w < 100:
+                    return None
+                # Top-left circular minimap (x=2.5%..14.5%, y=4.5%..26.5%): unaffected by
+                # passing traffic or character leg animations, so running in place against
+                # a bus-stop bench / NPC / car freezes the minimap completely.
+                patch = frame[int(0.045 * h) : int(0.265 * h) : 4, int(0.025 * w) : int(0.145 * w) : 4].astype("float32")
+                return patch
+
             def _guarded_wait_until(
                 condition: Any,
                 pre_action: Any = None,
@@ -3613,6 +3641,7 @@ def install_hooks(
 
                 last_check = [0.0]
                 last_patch = [None]
+                last_minimap = [None]
                 stall_since = [0.0]
 
                 def _climb_guard_post() -> Any:
@@ -3623,41 +3652,66 @@ def install_hooks(
                     last_check[0] = now_t
                     if _recover_from_wall_climb():
                         last_patch[0] = None
+                        last_minimap[0] = None
                         stall_since[0] = 0.0
                         return res
 
-                    # Obstacle/car stall guard: if running in place against a car or pole
-                    # (center road view static for >= 5s while holding 'w'), sidestep right and hop.
+                    # Obstacle/bench/car stall guard: detect running in place via EITHER static
+                    # minimap (immune to passing cars & leg animation!) OR static center road view.
                     if stall_recoveries[0] < HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES:
                         cur_patch = _sample_road_patch()
-                        if cur_patch is not None:
-                            prev = last_patch[0]
-                            last_patch[0] = cur_patch
-                            if prev is not None and prev.shape == cur_patch.shape:
-                                diff = float(abs(cur_patch - prev).mean())
-                                if diff < HEADLESS_FOUNTAIN_STALL_DIFF_MAX:
-                                    if stall_since[0] <= 0.0:
-                                        stall_since[0] = now_t
-                                    elif (now_t - stall_since[0]) >= HEADLESS_FOUNTAIN_STALL_CHECK_SEC:
-                                        stall_recoveries[0] += 1
-                                        stall_since[0] = 0.0
-                                        last_patch[0] = None
-                                        logger.info(
-                                            "Headless FountainTask detected forward-run obstacle stall (diff=%.2f); sidestepping (%d/%d)",
-                                            diff,
-                                            stall_recoveries[0],
-                                            HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES,
-                                        )
-                                        try:
-                                            orig_send_up("w")
-                                            self_task.send_key("d", down_time=0.65, after_sleep=0.15)
-                                            self_task.send_key("space", down_time=0.08, after_sleep=0.25)
-                                            orig_send_down("w", after_sleep=0.25)
-                                            self_task.send_key("lshift", after_sleep=0.20)
-                                        except Exception as stall_err:
-                                            logger.debug("FountainTask stall recovery error: %s", stall_err)
-                                else:
-                                    stall_since[0] = 0.0
+                        cur_minimap = _sample_minimap_patch()
+                        prev_patch = last_patch[0]
+                        prev_minimap = last_minimap[0]
+                        last_patch[0] = cur_patch
+                        last_minimap[0] = cur_minimap
+
+                        road_diff = None
+                        if (
+                            cur_patch is not None
+                            and prev_patch is not None
+                            and prev_patch.shape == cur_patch.shape
+                        ):
+                            road_diff = float(abs(cur_patch - prev_patch).mean())
+                        minimap_diff = None
+                        if (
+                            cur_minimap is not None
+                            and prev_minimap is not None
+                            and prev_minimap.shape == cur_minimap.shape
+                        ):
+                            minimap_diff = float(abs(cur_minimap - prev_minimap).mean())
+
+                        stalled_now = (
+                            (minimap_diff is not None and minimap_diff < HEADLESS_FOUNTAIN_MINIMAP_STALL_DIFF_MAX)
+                            or (road_diff is not None and road_diff < HEADLESS_FOUNTAIN_STALL_DIFF_MAX)
+                        )
+                        if stalled_now:
+                            if stall_since[0] <= 0.0:
+                                stall_since[0] = now_t
+                            elif (now_t - stall_since[0]) >= HEADLESS_FOUNTAIN_STALL_CHECK_SEC:
+                                stall_recoveries[0] += 1
+                                stall_since[0] = 0.0
+                                last_patch[0] = None
+                                last_minimap[0] = None
+                                logger.info(
+                                    "Headless FountainTask detected forward-run obstacle stall "
+                                    "(minimap_diff=%s road_diff=%s); backing off & sidestepping (%d/%d)",
+                                    f"{minimap_diff:.2f}" if minimap_diff is not None else "n/a",
+                                    f"{road_diff:.2f}" if road_diff is not None else "n/a",
+                                    stall_recoveries[0],
+                                    HEADLESS_FOUNTAIN_STALL_MAX_RECOVERIES,
+                                )
+                                try:
+                                    orig_send_up("w")
+                                    self_task.send_key("s", down_time=0.40, after_sleep=0.12)
+                                    self_task.send_key("d", down_time=1.20, after_sleep=0.15)
+                                    self_task.send_key("space", down_time=0.08, after_sleep=0.25)
+                                    orig_send_down("w", after_sleep=0.25)
+                                    self_task.send_key("lshift", after_sleep=0.20)
+                                except Exception as stall_err:
+                                    logger.debug("FountainTask stall recovery error: %s", stall_err)
+                        elif road_diff is not None or minimap_diff is not None:
+                            stall_since[0] = 0.0
                     return res
 
                 return orig_wait_until(
@@ -3701,6 +3755,43 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping FountainTask wall-climb guard hook: %s", e)
         installed["nte_fountain_climb_guard"] = False
+
+    # 18. Guard BaseNTETask.check_login() against mid-session disconnect back to the title screen.
+    #     Upstream check_login() skips Labels.login_setting once scene.logged_in() became True at
+    #     startup; if a teleport or cloud hiccup drops the client back to the "进入游戏" title
+    #     screen mid-run, ensure_main() spams ESC and fails with "Main interface detection failed".
+    try:
+        from src.Labels import Labels as _NteLabels
+        from src.tasks.BaseNTETask import BaseNTETask
+
+        orig_check_login = _ORIGINALS.get((BaseNTETask, "check_login"), BaseNTETask.check_login)
+
+        def _reconnect_safe_check_login(self_task: Any) -> Any:
+            res = orig_check_login(self_task)
+            if res:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            try:
+                scene = getattr(self_task, "scene", None)
+                if scene is not None and scene.logged_in() and self_task.find_one(_NteLabels.login_setting):
+                    logger.info(
+                        "Headless check_login: detected title screen (login_setting) after mid-session "
+                        "disconnect; resetting logged_in and clicking 进入游戏."
+                    )
+                    scene.set_logged_in(False)
+                    self_task.operate_click(0.499, 0.865, after_sleep=3)
+                    return True
+            except Exception as exc:
+                logger.debug("Mid-session check_login recovery check failed: %s", exc)
+            return res
+
+        _patch(BaseNTETask, "check_login", _reconnect_safe_check_login)
+        installed["nte_mid_session_relogin_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseNTETask.check_login mid-session recovery hook: %s", e)
+        installed["nte_mid_session_relogin_guard"] = False
 
     _ACTIVE = True
     return installed

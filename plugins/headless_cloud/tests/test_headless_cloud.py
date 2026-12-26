@@ -7803,18 +7803,97 @@ def test_fountain_wall_climb_guard_detects_and_recovers(monkeypatch: pytest.Monk
         # Verify blind sleep(3.0) was chunked into 0.6s steps
         assert any(ev == "sleep:0.6" for ev in task.events)
 
-        # 2. Static road frame (car/obstacle block, NOT wall-climbing) triggers sidestep d + space
-        static_frame = np.full((1080, 1920, 3), 80, dtype=np.uint8)
-        task_stall = FakeFountainTask(static_frame)
+        # 2. Static minimap (bus-stop bench / NPC block) triggers s -> d -> space even when 3D road
+        #    viewport changes every frame due to passing cars / leg animation!
+        rng = np.random.default_rng(7)
+        base_minimap_frame = np.full((1080, 1920, 3), 80, dtype=np.uint8)
+
+        class FakeTrafficStallTask(FakeFountainTask):
+            def wait_until(self, cond, post_action=None, time_out=0, **_kw):
+                if callable(post_action):
+                    for _ in range(7):
+                        self._now += 1.2
+                        # Mutate 3D road viewport strongly (simulating passing cars + running legs)
+                        # while keeping top-left minimap frozen!
+                        self.frame = base_minimap_frame.copy()
+                        self.frame[280:800, 500:1400] = rng.integers(0, 255, size=(520, 900, 3), dtype=np.uint8)
+                        post_action()
+                return True
+
+        task_stall = FakeTrafficStallTask(base_minimap_frame.copy())
         assert hooks_mod._is_fountain_wall_climbing(task_stall) is False
         assert FountainTask.run_to_fountain(task_stall) is True
+        assert "key:s" in task_stall.events
         assert "key:d" in task_stall.events
         assert "key:space" in task_stall.events
-        assert task_stall.events.index("key:d") < task_stall.events.index("key:space")
+        assert task_stall.events.index("key:s") < task_stall.events.index("key:d") < task_stall.events.index("key:space")
     finally:
         uninstall_hooks()
 
     assert FountainTask.run_to_fountain is fake_orig_run
+
+
+def test_mid_session_relogin_guard_recovers_title_screen():
+    """Hook #18: BaseNTETask.check_login recovers when kicked back to '进入游戏' title screen mid-session."""
+    from src.Labels import Labels
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    orig_check_login = BaseNTETask.check_login
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeScene:
+        def __init__(self, logged_in: bool) -> None:
+            self._logged_in = logged_in
+
+        def logged_in(self) -> bool:
+            return self._logged_in
+
+        def set_logged_in(self, val: bool = True) -> None:
+            self._logged_in = val
+
+    class FakeNteTask(BaseNTETask):
+        def __init__(self, *, logged_in: bool, has_login_setting: bool) -> None:
+            self.scene = FakeScene(logged_in)
+            self._has_login_setting = has_login_setting
+            self.clicks: list[tuple[float, float]] = []
+
+        def find_one(self, label, **_kw):
+            if label == Labels.login_setting and self._has_login_setting:
+                return object()
+            return None
+
+        def is_foreground(self):
+            return True
+
+        def operate_click(self, x, y, after_sleep=0, **_kw):
+            self.clicks.append((round(x, 3), round(y, 3)))
+
+        def log_info(self, msg):
+            pass
+
+    installed = install_hooks(capture_getter=lambda: FakeCap())
+    try:
+        assert installed["nte_mid_session_relogin_guard"] is True
+
+        # 1. Mid-session disconnect: scene.logged_in() is True AND Labels.login_setting is on screen
+        t_dc = FakeNteTask(logged_in=True, has_login_setting=True)
+        assert t_dc.check_login() is True
+        assert t_dc.scene.logged_in() is False
+        assert t_dc.clicks == [(0.499, 0.865)]
+
+        # 2. Normal in-game non-title screen: login_setting absent -> returns falsy without clicking
+        t_normal = FakeNteTask(logged_in=True, has_login_setting=False)
+        assert not t_normal.check_login()
+        assert t_normal.scene.logged_in() is True
+        assert t_normal.clicks == []
+    finally:
+        uninstall_hooks()
+
+    assert BaseNTETask.check_login is orig_check_login
+
 
 
 
