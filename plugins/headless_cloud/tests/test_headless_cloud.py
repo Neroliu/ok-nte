@@ -7895,6 +7895,129 @@ def test_mid_session_relogin_guard_recovers_title_screen():
     assert BaseNTETask.check_login is orig_check_login
 
 
+def test_daily_claim_activity_and_bp_retry_guard():
+    """Hook #19 retries missed activity '领取' click and F2 Battle Pass '全部领取' click under cloud latency."""
+    import numpy as np
+    from src.Labels import Labels
+    from src.tasks.daily.DailyClaimTask import DailyClaimTask
+
+    orig_claim_activity = DailyClaimTask.claim_activity_rewards
+    orig_claim_bp = DailyClaimTask.claim_battle_pass_rewards
+
+    class FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class FakeClaimTask(DailyClaimTask):
+        def __init__(self) -> None:
+            self.clicks: list[Any] = []
+            self.mission_attempts = 0
+            self.reward_claimed = False
+            self._frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            # Paint bright pink '全部领取' pill at bottom-right (x=1182..1481, y=862..917)
+            self._frame[862:917, 1182:1481] = (140, 80, 240)  # BGR
+
+        @property
+        def frame(self):
+            return self._frame
+
+        def log_info(self, msg):
+            pass
+
+        def log_error(self, msg, *a, **kw):
+            pass
+
+        def open_f1_activity(self):
+            return True
+
+        def openF2panel(self):
+            return True
+
+        def wait_panel(self, label):
+            return True
+
+        def retry_on_action(self, action, reset_action):
+            return action()
+
+        def ensure_main(self, **kw):
+            return True
+
+        def operate(self, fn, block=True):
+            return fn()
+
+        def scroll(self, x, y, amount):
+            pass
+
+        def sleep(self, sec):
+            pass
+
+        def next_frame(self):
+            return self.frame
+
+        def ocr_daily_activity(self):
+            return 100 if self.mission_attempts >= 2 else None
+
+        def find_one(self, label, **kw):
+            if label == Labels.f1_activity_panel:
+                return object()
+            if label == Labels.f1_activity_mission:
+                return object() if self.mission_attempts < 2 else None
+            return None
+
+        def get_activity_reward_box(self):
+            if self.mission_attempts >= 2 and not self.reward_claimed:
+                return "reward_box"
+            return None
+
+        def operate_click(self, x, y=None, interval=-1, **kw):
+            if x == "reward_box":
+                self.reward_claimed = True
+                self.clicks.append("reward_box")
+                return
+            pos = (round(float(x), 4), round(float(y), 4))
+            self.clicks.append(pos)
+            if pos == (0.2348, 0.7653):
+                self.mission_attempts += 1
+
+        def wait_until(self, cond, pre_action=None, **kw):
+            for _ in range(3):
+                if cond():
+                    return True
+                if callable(pre_action):
+                    pre_action()
+            return cond()
+
+        @property
+        def pos(self):
+            return type(
+                "P",
+                (),
+                {"panels": type("PN", (), {"f2": type("F2", (), {"mission": (0.05, 0.35)})()})()},
+            )()
+
+    installed = install_hooks(capture_getter=lambda: FakeCap())
+    try:
+        assert installed["nte_daily_claim_retry_guard"] is True
+
+        t = FakeClaimTask()
+        # 1st click inside orig_claim_activity sets mission_attempts=1 (simulating swallowed click);
+        # Hook #19 detects f1_activity_mission still visible, retries (0.2348, 0.7653), claims reward_box!
+        assert t.claim_activity_rewards() is True
+        assert t.clicks.count((0.2348, 0.7653)) == 2
+        assert "reward_box" in t.clicks
+
+        # Battle pass: pink '全部领取' still visible after orig_claim_bp -> retries (0.6934, 0.8229) once
+        t.clicks.clear()
+        assert t.claim_battle_pass_rewards() is True
+        assert t.clicks.count((0.6934, 0.8229)) == 2
+    finally:
+        uninstall_hooks()
+
+    assert DailyClaimTask.claim_activity_rewards is orig_claim_activity
+    assert DailyClaimTask.claim_battle_pass_rewards is orig_claim_bp
+
+
+
 
 
 

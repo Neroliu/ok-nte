@@ -3793,5 +3793,106 @@ def install_hooks(
         logger.debug("Skipping BaseNTETask.check_login mid-session recovery hook: %s", e)
         installed["nte_mid_session_relogin_guard"] = False
 
+    # 19. Harden DailyClaimTask.claim_activity_rewards & claim_battle_pass_rewards under cloud latency.
+    #     Upstream claim_activity_rewards scrolls 200 (80 wheel ticks = ~1.2s on WeLink sidecar),
+    #     clicks the first '领取' button (0.2348, 0.7653) only ONCE without verifying it cleared,
+    #     and fails immediately if that click was swallowed during scroll drain / panel fade-in.
+    #     Similarly, claim_battle_pass_rewards clicks '全部领取' (0.6934, 0.8229) once right after
+    #     switching tabs.
+    try:
+        from src.Labels import Labels as _NteLabels
+        from src.tasks.daily.DailyClaimTask import DailyClaimTask
+
+        orig_claim_activity = _ORIGINALS.get(
+            (DailyClaimTask, "claim_activity_rewards"), DailyClaimTask.claim_activity_rewards
+        )
+        orig_claim_bp = _ORIGINALS.get(
+            (DailyClaimTask, "claim_battle_pass_rewards"), DailyClaimTask.claim_battle_pass_rewards
+        )
+
+        def _bp_claim_all_still_visible(frame: Any) -> bool:
+            """Return True when the bright pink '全部领取' pill is still present on the F2 BP tab."""
+            if frame is None or getattr(frame, "ndim", 0) != 3:
+                return False
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+            if h < 100 or w < 100 or int(frame.shape[2]) < 3:
+                return False
+            roi = frame[int(0.79 * h) : int(0.86 * h), int(0.61 * w) : int(0.77 * w), :3]
+            if roi.size == 0:
+                return False
+            pink = (roi[:, :, 2] > 200) & (roi[:, :, 1] < 130) & (roi[:, :, 0] > 90)
+            return float(pink.mean()) >= 0.05
+
+        def _cloud_safe_claim_activity_rewards(self_task: Any) -> Any:
+            res = orig_claim_activity(self_task)
+            if res:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            try:
+                if callable(getattr(self_task, "next_frame", None)):
+                    self_task.next_frame()
+                if not self_task.find_one(_NteLabels.f1_activity_panel):
+                    return res
+                for attempt in range(3):
+                    mission = self_task.find_one(_NteLabels.f1_activity_mission)
+                    if mission:
+                        logger.info(
+                            "DailyClaimTask: f1_activity_mission still unclaimed after initial click; "
+                            "retrying claim click (%d/3).",
+                            attempt + 1,
+                        )
+                        self_task.sleep(0.6)
+                        self_task.operate_click(0.2348, 0.7653)
+                        self_task.sleep(2.0)
+                        if callable(getattr(self_task, "next_frame", None)):
+                            self_task.next_frame()
+                    self_task.ocr_daily_activity()
+                    target = self_task.get_activity_reward_box()
+                    if target:
+                        self_task.wait_until(
+                            lambda: not self_task.get_activity_reward_box(),
+                            pre_action=lambda: self_task.operate_click(target, interval=1),
+                        )
+                        self_task.sleep(1)
+                        return True
+                    if self_task.find_one(_NteLabels.f1_activity_claimed, box=_NteLabels.box_f1_activity_reward):
+                        self_task.log_info("活跃度奖励已领取")
+                        return True
+                    if not mission:
+                        break
+            except Exception as claim_err:
+                logger.debug("DailyClaimTask activity retry guard failed: %s", claim_err)
+            return res
+
+        def _cloud_safe_claim_bp_rewards(self_task: Any) -> Any:
+            res = orig_claim_bp(self_task)
+            if not res:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            try:
+                self_task.sleep(0.5)
+                if callable(getattr(self_task, "next_frame", None)):
+                    self_task.next_frame()
+                if _bp_claim_all_still_visible(getattr(self_task, "frame", None)):
+                    logger.info(
+                        "DailyClaimTask: F2 Battle Pass '全部领取' button still visible; retrying click."
+                    )
+                    self_task.operate_click(0.6934, 0.8229)
+                    self_task.sleep(1.0)
+            except Exception as bp_err:
+                logger.debug("DailyClaimTask battle-pass retry guard failed: %s", bp_err)
+            return res
+
+        _patch(DailyClaimTask, "claim_activity_rewards", _cloud_safe_claim_activity_rewards)
+        _patch(DailyClaimTask, "claim_battle_pass_rewards", _cloud_safe_claim_bp_rewards)
+        installed["nte_daily_claim_retry_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping DailyClaimTask retry guard hook: %s", e)
+        installed["nte_daily_claim_retry_guard"] = False
+
     _ACTIVE = True
     return installed
