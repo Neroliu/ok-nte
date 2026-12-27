@@ -7913,6 +7913,7 @@ def test_daily_claim_activity_and_bp_retry_guard():
             self.clicks: list[Any] = []
             self.mission_attempts = 0
             self.reward_claimed = False
+            self.failure_reason: Any = "unset"
             self._frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
             # Paint bright pink '全部领取' pill at bottom-right (x=1182..1481, y=862..917)
             self._frame[862:917, 1182:1481] = (140, 80, 240)  # BGR
@@ -7926,6 +7927,9 @@ def test_daily_claim_activity_and_bp_retry_guard():
 
         def log_error(self, msg, *a, **kw):
             pass
+
+        def set_daily_failure_reason(self, reason: Any) -> None:
+            self.failure_reason = reason
 
         def open_f1_activity(self):
             return True
@@ -7961,7 +7965,9 @@ def test_daily_claim_activity_and_bp_retry_guard():
             if label == Labels.f1_activity_panel:
                 return object()
             if label == Labels.f1_activity_mission:
-                return object() if self.mission_attempts < 2 else None
+                if self.mission_attempts < 2:
+                    return type("MissionBox", (), {"x": 450, "y": 826, "name": "f1_activity_mission"})()
+                return None
             return None
 
         def get_activity_reward_box(self):
@@ -7973,6 +7979,10 @@ def test_daily_claim_activity_and_bp_retry_guard():
             if x == "reward_box":
                 self.reward_claimed = True
                 self.clicks.append("reward_box")
+                return
+            if getattr(x, "name", "") == "f1_activity_mission":
+                self.clicks.append("mission_box")
+                self.mission_attempts += 1
                 return
             pos = (round(float(x), 4), round(float(y), 4))
             self.clicks.append(pos)
@@ -8001,15 +8011,62 @@ def test_daily_claim_activity_and_bp_retry_guard():
 
         t = FakeClaimTask()
         # 1st click inside orig_claim_activity sets mission_attempts=1 (simulating swallowed click);
-        # Hook #19 detects f1_activity_mission still visible, retries (0.2348, 0.7653), claims reward_box!
+        # Hook #19 detects f1_activity_mission still visible, retries mission click, claims reward_box!
         assert t.claim_activity_rewards() is True
-        assert t.clicks.count((0.2348, 0.7653)) == 2
+        assert t.clicks.count("mission_box") == 2
         assert "reward_box" in t.clicks
+        assert t.failure_reason is None
 
         # Battle pass: pink '全部领取' still visible after orig_claim_bp -> retries (0.6934, 0.8229) once
         t.clicks.clear()
         assert t.claim_battle_pass_rewards() is True
         assert t.clicks.count((0.6934, 0.8229)) == 2
+
+        # Dimmed '获得物品' reward popup case:
+        # Upstream opens popup -> f1_activity_panel still matches through dimmed scrim (brightness-invariant NCC)
+        # while ocr_daily_activity() returns None and f1_activity_claimed is occluded -> orig fails & sets reason.
+        # Hook #19 detects dimmed panel, clicks blank area (0.50, 0.85) to dismiss popup, verifies f1_activity_claimed,
+        # clears daily_failure_reason, and returns True!
+        class FakeDimmedPopupClaimTask(FakeClaimTask):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mission_attempts = 2
+                self.popup_open = False
+                self.failure_reason: Any = "unset"
+
+            def set_daily_failure_reason(self, reason: Any) -> None:
+                self.failure_reason = reason
+
+            def ocr_daily_activity(self):
+                return None if self.popup_open else 100
+
+            def get_activity_reward_box(self):
+                return None if self.reward_claimed else "reward_box"
+
+            def find_one(self, label, box=None, **kw):
+                if label == Labels.f1_activity_panel:
+                    # Still matches even when popup_open=True (TM_CCOEFF_NORMED brightness invariance)
+                    return object()
+                if label == Labels.f1_activity_claimed and box == Labels.box_f1_activity_100:
+                    return object() if (self.reward_claimed and not self.popup_open) else None
+                return None
+
+            def operate_click(self, x, y=None, interval=-1, **kw):
+                if x == "reward_box":
+                    self.reward_claimed = True
+                    self.popup_open = True
+                    self.clicks.append("reward_box")
+                    return
+                pos = (round(float(x), 4), round(float(y), 4))
+                self.clicks.append(pos)
+                if pos == (0.5, 0.85):
+                    self.popup_open = False
+
+        t_dim = FakeDimmedPopupClaimTask()
+        assert t_dim.claim_activity_rewards() is True
+        assert (0.5, 0.85) in t_dim.clicks
+        assert t_dim.popup_open is False
+        assert t_dim.failure_reason is None
     finally:
         uninstall_hooks()
 

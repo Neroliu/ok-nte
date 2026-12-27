@@ -3823,6 +3823,48 @@ def install_hooks(
             pink = (roi[:, :, 2] > 200) & (roi[:, :, 1] < 130) & (roi[:, :, 0] > 90)
             return float(pink.mean()) >= 0.05
 
+        def _activity_100_claimed(self_task: Any) -> bool:
+            box_100 = getattr(_NteLabels, "box_f1_activity_100", None)
+            if box_100 is not None and self_task.find_one(_NteLabels.f1_activity_claimed, box=box_100):
+                return True
+            box_all = getattr(_NteLabels, "box_f1_activity_reward", None)
+            if box_all is not None and self_task.find_one(_NteLabels.f1_activity_claimed, box=box_all):
+                return True
+            return False
+
+        def _dismiss_activity_reward_popup_if_dimmed(self_task: Any) -> bool:
+            """Dismiss semi-transparent '获得物品' reward popup over the F1 activity panel.
+
+            Because TM_CCOEFF_NORMED is brightness-invariant, Labels.f1_activity_panel still matches
+            through the dimmed popup backdrop while ocr_daily_activity() returns None (<210 luma),
+            trapping upstream wait_until(not find_one(f1_activity_panel)) for 10s and leaving the
+            reward popup open so Labels.f1_activity_claimed cannot be confirmed.
+            """
+            dismissed = False
+            for _ in range(2):
+                if not self_task.find_one(_NteLabels.f1_activity_panel):
+                    break
+                if self_task.ocr_daily_activity() is not None:
+                    break
+                logger.info(
+                    "DailyClaimTask: F1 panel appears dimmed by reward popup (ocr_daily_activity=None); "
+                    "clicking blank area to dismiss."
+                )
+                self_task.operate_click(0.50, 0.85)
+                self_task.sleep(0.8)
+                if callable(getattr(self_task, "next_frame", None)):
+                    self_task.next_frame()
+                dismissed = True
+            return dismissed
+
+        def _clear_daily_failure_reason(self_task: Any) -> None:
+            setter = getattr(self_task, "set_daily_failure_reason", None)
+            if callable(setter):
+                try:
+                    setter(None)
+                except Exception:
+                    pass
+
         def _cloud_safe_claim_activity_rewards(self_task: Any) -> Any:
             res = orig_claim_activity(self_task)
             if res:
@@ -3834,9 +3876,29 @@ def install_hooks(
                 if callable(getattr(self_task, "next_frame", None)):
                     self_task.next_frame()
                 if not self_task.find_one(_NteLabels.f1_activity_panel):
-                    return res
+                    # Reward popup may have fully covered the badge; try one blank-area click
+                    self_task.operate_click(0.50, 0.85)
+                    self_task.sleep(0.8)
+                    if callable(getattr(self_task, "next_frame", None)):
+                        self_task.next_frame()
+                    if not self_task.find_one(_NteLabels.f1_activity_panel):
+                        return res
+
+                # Phase 1: Dismiss any lingering semi-transparent reward popup left open by upstream
+                _dismiss_activity_reward_popup_if_dimmed(self_task)
+                if _activity_100_claimed(self_task):
+                    _clear_daily_failure_reason(self_task)
+                    self_task.log_info("活跃度奖励已领取")
+                    return True
+
+                # Phase 2: Retry swallowed mission '领取' click and/or reward-box claim cleanly
+                claim_box = getattr(_NteLabels, "box_f1_activity_claim", None)
                 for attempt in range(3):
-                    mission = self_task.find_one(_NteLabels.f1_activity_mission)
+                    mission = (
+                        self_task.find_one(_NteLabels.f1_activity_mission, box=claim_box)
+                        if claim_box is not None
+                        else self_task.find_one(_NteLabels.f1_activity_mission)
+                    )
                     if mission:
                         logger.info(
                             "DailyClaimTask: f1_activity_mission still unclaimed after initial click; "
@@ -3844,23 +3906,35 @@ def install_hooks(
                             attempt + 1,
                         )
                         self_task.sleep(0.6)
-                        self_task.operate_click(0.2348, 0.7653)
+                        if hasattr(mission, "x") and hasattr(mission, "y"):
+                            self_task.operate_click(mission)
+                        else:
+                            self_task.operate_click(0.2348, 0.7653)
                         self_task.sleep(2.0)
                         if callable(getattr(self_task, "next_frame", None)):
                             self_task.next_frame()
-                    self_task.ocr_daily_activity()
+
                     target = self_task.get_activity_reward_box()
                     if target:
-                        self_task.wait_until(
-                            lambda: not self_task.get_activity_reward_box(),
-                            pre_action=lambda: self_task.operate_click(target, interval=1),
+                        logger.info(
+                            "DailyClaimTask: clicking activity reward box and dismissing popup (%d/3).",
+                            attempt + 1,
                         )
-                        self_task.sleep(1)
-                        return True
-                    if self_task.find_one(_NteLabels.f1_activity_claimed, box=_NteLabels.box_f1_activity_reward):
+                        self_task.operate_click(target, interval=1)
+                        self_task.sleep(1.0)
+                        self_task.operate_click(0.50, 0.85)
+                        self_task.sleep(0.8)
+                        if callable(getattr(self_task, "next_frame", None)):
+                            self_task.next_frame()
+                        _dismiss_activity_reward_popup_if_dimmed(self_task)
+                        if _activity_100_claimed(self_task) or not self_task.get_activity_reward_box():
+                            _clear_daily_failure_reason(self_task)
+                            return True
+                    elif _activity_100_claimed(self_task):
+                        _clear_daily_failure_reason(self_task)
                         self_task.log_info("活跃度奖励已领取")
                         return True
-                    if not mission:
+                    elif not mission:
                         break
             except Exception as claim_err:
                 logger.debug("DailyClaimTask activity retry guard failed: %s", claim_err)
