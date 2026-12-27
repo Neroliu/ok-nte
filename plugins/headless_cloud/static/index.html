@@ -876,12 +876,18 @@
           if (!computeFieldVisible(f.key, fields, values)) return false;
           const parentVal = values[f.key];
           const active = new Set();
+          const lookupSubKeys = (val) => {
+            if (typeof val === 'boolean') {
+              return toList(f.sub_configs[val ? 'true' : 'false'] ?? f.sub_configs[val ? 'True' : 'False']);
+            }
+            return toList(f.sub_configs[String(val)]);
+          };
           if (Array.isArray(parentVal)) {
             for (const choice of parentVal) {
-              for (const k of toList(f.sub_configs[String(choice)])) active.add(k);
+              for (const k of lookupSubKeys(choice)) active.add(k);
             }
           } else {
-            for (const k of toList(f.sub_configs[String(parentVal)])) active.add(k);
+            for (const k of lookupSubKeys(parentVal)) active.add(k);
           }
           if (!active.has(fieldKey)) return false;
         }
