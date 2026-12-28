@@ -8242,6 +8242,89 @@ def test_daily_routine_resets_shared_today_record_before_headless_run(tmp_path: 
     assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
+def test_daily_claim_reopens_f1_activity_panel_when_blank_clicks_do_not_clear_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Hook #19: when blank clicks leave F1 panel obscured (ocr_daily_activity=None), reopen via ensure_main+open_f1_activity and confirm claimed."""
+    import numpy as np
+    from src.Labels import Labels
+    from src.tasks.daily.DailyClaimTask import DailyClaimTask
+
+    uninstall_hooks()
+    orig_claim = DailyClaimTask.claim_activity_rewards
+
+    class _FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class _FakeClaimTask:
+        def __init__(self) -> None:
+            self.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            self.reopened = False
+            self.ensure_main_calls = 0
+            self.open_f1_calls = 0
+            self.clicks: list[tuple[Any, ...]] = []
+            self.failure_reason: Any = "100 activity reward not confirmed"
+            self.logs: list[str] = []
+
+        def next_frame(self):
+            return self.frame
+
+        def sleep(self, _sec: float) -> None:
+            pass
+
+        def log_info(self, msg: str) -> None:
+            self.logs.append(msg)
+
+        def set_daily_failure_reason(self, reason: Any) -> None:
+            self.failure_reason = reason
+
+        def operate_click(self, *args: Any, **_kw: Any) -> None:
+            self.clicks.append(args)
+
+        def find_one(self, label: Any, box: Any = None):
+            if label == Labels.f1_activity_panel:
+                return object()
+            if label == Labels.f1_activity_claimed and box == Labels.box_f1_activity_100:
+                return object() if self.reopened else None
+            return None
+
+        def ocr_daily_activity(self):
+            # Blank clicks fail to clear overlay -> stays None until ensure_main + open_f1_activity runs!
+            return 100 if self.reopened else None
+
+        def get_activity_reward_box(self):
+            return None
+
+        def ensure_main(self, check_exit: bool = True) -> None:
+            _ = check_exit
+            self.ensure_main_calls += 1
+
+        def open_f1_activity(self) -> None:
+            self.open_f1_calls += 1
+            self.reopened = True
+
+    def _fake_orig(self_task):
+        self_task.set_daily_failure_reason("100 activity reward not confirmed")
+        return False
+
+    monkeypatch.setattr(DailyClaimTask, "claim_activity_rewards", _fake_orig)
+    try:
+        installed = install_hooks(capture_getter=lambda: _FakeCap(), logs_dir=tmp_path)
+        assert installed["nte_daily_claim_retry_guard"] is True
+        task = _FakeClaimTask()
+        assert DailyClaimTask.claim_activity_rewards(task) is True
+        assert task.ensure_main_calls == 1
+        assert task.open_f1_calls == 1
+        assert task.failure_reason is None
+        assert list((tmp_path / "screenshots").glob("activity_claim_miss_*.jpg"))
+    finally:
+        uninstall_hooks()
+
+    assert DailyClaimTask.claim_activity_rewards is _fake_orig
+
+
+
 
 
 
