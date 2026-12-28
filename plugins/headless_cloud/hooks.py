@@ -3841,16 +3841,18 @@ def install_hooks(
             reward popup open so Labels.f1_activity_claimed cannot be confirmed.
             """
             dismissed = False
-            for _ in range(2):
+            dismiss_points = ((0.50, 0.85), (0.50, 0.90), (0.15, 0.88))
+            for click_pt in dismiss_points:
                 if not self_task.find_one(_NteLabels.f1_activity_panel):
                     break
                 if self_task.ocr_daily_activity() is not None:
                     break
                 logger.info(
                     "DailyClaimTask: F1 panel appears dimmed by reward popup (ocr_daily_activity=None); "
-                    "clicking blank area to dismiss."
+                    "clicking blank area %s to dismiss.",
+                    click_pt,
                 )
-                self_task.operate_click(0.50, 0.85)
+                self_task.operate_click(click_pt[0], click_pt[1], restore_cursor=False)
                 self_task.sleep(0.8)
                 if callable(getattr(self_task, "next_frame", None)):
                     self_task.next_frame()

@@ -2681,10 +2681,126 @@ class WanmeiCloudManager:
 
     # ── Mode 2: OK-WW-aligned Stepwise Browser Phone / Captcha / SMS Login ──
 
-    def login_status(self) -> dict[str, Any]:
+    def _native_login_status(self, account_tag: str = "") -> dict[str, Any]:
+        """Pure-HTTP login status check for native transport mode (no Chromium needed)."""
+        cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
+        effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
+        snapshot_path = self.sessions_dir / f"{effective_tag}.json"
+        profile_root = str(cloud_cfg.get("profile_root") or "cache/playwright_headless")
+        profile_dir: Path | None = None
+        try:
+            from plugins.headless_cloud.headless_browser import resolve_profile_dir
+
+            cand = resolve_profile_dir(profile_root, effective_tag)
+            if cand.exists():
+                profile_dir = cand
+        except Exception:
+            profile_dir = None
+
+        try:
+            from plugins.headless_cloud.native_stream import WanmeiCloudHttpClient
+
+            nc = WanmeiCloudHttpClient.from_session_snapshot(
+                snapshot_path,
+                profile_dir=profile_dir,
+                timeout=8.0,
+            )
+            try:
+                login_data = nc.login()
+                resolved_uid = str(
+                    (login_data.get("userId") if isinstance(login_data, dict) else "")
+                    or (login_data.get("uid") if isinstance(login_data, dict) else "")
+                    or (login_data.get("wanmeiId") if isinstance(login_data, dict) else "")
+                    or nc.uid
+                    or nc.one_uid
+                    or self.uid
+                    or ""
+                ).strip()
+                cloud_quota: dict[str, Any] = default_cloud_quota()
+                try:
+                    _, quota = nc.get_user_info()
+                    if isinstance(quota, dict):
+                        cloud_quota = quota
+                except Exception:
+                    pass
+                if resolved_uid:
+                    with self._lock:
+                        self.uid = resolved_uid
+                with self._lock:
+                    self.last_cloud_quota = dict(cloud_quota)
+                return self._login_result(
+                    True,
+                    True,
+                    "logged_in",
+                    "当前已处于登录状态（原生协议模式）",
+                    connected=True,
+                    state="logged_in_lobby",
+                    uid=resolved_uid,
+                    has_token=True,
+                    has_sdk_token=True,
+                    native_mode=True,
+                    login_dialog_visible=False,
+                    captcha_verified=False,
+                    qrcode_available=False,
+                    captcha_required=False,
+                    captcha={"active": False, "box": None, "hint": ""},
+                    sms_countdown=0,
+                    error_message="",
+                    cloud_quota=cloud_quota,
+                )
+            finally:
+                nc.close()
+        except CloudLoginRequiredError:
+            return self._login_result(
+                True,
+                False,
+                "need_login",
+                "当前未登录（原生协议模式），请使用完美通行证短信验证码登录",
+                connected=True,
+                state="need_login",
+                uid="",
+                has_token=False,
+                has_sdk_token=False,
+                native_mode=True,
+                login_dialog_visible=False,
+                captcha_verified=False,
+                qrcode_available=False,
+                captcha_required=False,
+                captcha={"active": False, "box": None, "hint": ""},
+                sms_countdown=0,
+                error_message=self._last_login_error,
+                cloud_quota=default_cloud_quota(),
+            )
+        except Exception as exc:
+            logger.warning("Native login_status check failed for %s: %s", effective_tag, exc)
+            return self._login_result(
+                True,
+                False,
+                "need_login",
+                f"原生登录态校验未通过，请重新登录（{exc}）",
+                connected=True,
+                state="need_login",
+                uid="",
+                has_token=False,
+                has_sdk_token=False,
+                native_mode=True,
+                login_dialog_visible=False,
+                captcha_verified=False,
+                qrcode_available=False,
+                captcha_required=False,
+                captcha={"active": False, "box": None, "hint": ""},
+                sms_countdown=0,
+                error_message=str(exc),
+                cloud_quota=default_cloud_quota(),
+            )
+
+    def login_status(self, *, account_tag: str = "") -> dict[str, Any]:
         """Return current login status in OK-WW-aligned schema without modifying the page."""
         cap = self._capture()
         if cap is None or not cap.connected():
+            cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
+            if str(cloud_cfg.get("transport_mode") or "browser").strip().lower() == "native":
+                return self._native_login_status(account_tag=account_tag)
             return self._login_result(
                 True,
                 False,
@@ -2770,9 +2886,22 @@ class WanmeiCloudManager:
             cloud_quota=dict(st.get("cloud_quota") or default_cloud_quota()),
         )
 
-    def login_open(self, *, force: bool = False, timeout: float = 8.0, poll_interval: float = 0.4) -> dict[str, Any]:
+    def login_open(
+        self,
+        *,
+        force: bool = False,
+        timeout: float = 8.0,
+        poll_interval: float = 0.4,
+        account_tag: str = "",
+    ) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
+            cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
+            if str(cloud_cfg.get("transport_mode") or "browser").strip().lower() == "native":
+                st = self._native_login_status(account_tag=account_tag)
+                if not force and st.get("logged_in"):
+                    return {**st, "ok": True, "stage": "already_logged_in", "message": "当前已处于登录状态（原生协议模式）"}
+                return {**st, "ok": True, "stage": "need_login", "message": "原生协议模式已就绪，请使用完美通行证短信验证码登录"}
             return self._login_stopped("browser_not_running", "无头浏览器未启动")
 
         maint = self.check_web_maintenance(confirm=False)

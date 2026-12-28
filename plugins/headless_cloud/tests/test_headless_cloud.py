@@ -8074,6 +8074,113 @@ def test_daily_claim_activity_and_bp_retry_guard():
     assert DailyClaimTask.claim_battle_pass_rewards is orig_claim_bp
 
 
+def test_oknte_native_mode_login_skips_chromium_cdp(tmp_path: Path, monkeypatch):
+    """Regression: when transport_mode='native', POST /api/cloudgame/start (purpose='login')
+    and GET /api/cloudgame/login/status must NOT connect to Chromium CDP :9223, and must bind
+    account_tag for pure-HTTP Wanmei Passport login & saved-session reuse.
+    """
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+    from plugins.headless_cloud.native_stream import WanmeiCloudHttpClient
+    from plugins.headless_cloud.wanmei_auth import WanmeiPassportClient
+
+    def _forbid_browser_start(self):
+        raise AssertionError("Chromium CDP must NOT be launched during native-mode login!")
+
+    monkeypatch.setattr(HeadlessBrowserCaptureMethod, "start_browser", _forbid_browser_start)
+
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "settings.json",
+        configs_dir=tmp_path / "cfg",
+        logs_dir=tmp_path / "logs",
+    )
+    rt.update_settings(
+        {
+            "cloud": {
+                "transport_mode": "native",
+                "cdp_url": "http://127.0.0.1:9222",
+                "login_cdp_url": "http://127.0.0.1:9223",
+            }
+        }
+    )
+    svc = HeadlessApiService(rt, access_token="sec")
+    hdr = "Bearer sec"
+
+    # 1. Start login session with no saved snapshot -> 200 need_login (never ECONNREFUSED on :9223)
+    code, res = svc.handle_json(
+        "POST",
+        "/api/cloudgame/start",
+        body={"account_tag": "nte_native_acc", "purpose": "login"},
+        auth_header=hdr,
+    )
+    assert code == 200 and res["success"] is True
+    assert res["data"]["logged_in"] is False
+    assert res["data"]["stage"] == "need_login"
+    assert res["data"]["native_mode"] is True
+    assert rt.get_login_account_tag() == "nte_native_acc"
+
+    # 2. GET /api/cloudgame/login/status reflects native need_login without Chromium
+    code2, st2 = svc.handle_json("GET", "/api/cloudgame/login/status", auth_header=hdr)
+    assert code2 == 200 and st2["success"] is True
+    assert st2["data"]["logged_in"] is False
+    assert st2["data"]["stage"] == "need_login"
+    assert st2["data"]["native_mode"] is True
+
+    # 3. POST /api/cloudgame/login/open also succeeds cleanly in native mode
+    code3, open_res = svc.handle_json("POST", "/api/cloudgame/login/open", body={}, auth_header=hdr)
+    assert code3 == 200 and open_res["success"] is True
+    assert open_res["data"]["stage"] == "need_login"
+
+    # 4. Prepare + Submit Wanmei SMS login saves snapshot under nte_native_acc and verifies via pure HTTP
+    monkeypatch.setattr(WanmeiPassportClient, "get_area_codes", lambda self: [{"areaCodeId": 1, "areaCode": "86", "areaName": "中国内地"}])
+    monkeypatch.setattr(WanmeiPassportClient, "get_cap_ticket", lambda self: "cap-native-1")
+    monkeypatch.setattr(
+        WanmeiPassportClient,
+        "login_by_sms",
+        lambda self, **kw: {
+            "uid": "998877",
+            "cookie_names": ["showLogon", "logon"],
+            "cookies": [
+                {"name": "showLogon", "value": "val1", "domain": ".wanmei.com", "path": "/"},
+                {"name": "logon", "value": "val2", "domain": ".wanmei.com", "path": "/"},
+            ],
+        },
+    )
+    monkeypatch.setattr(WanmeiCloudHttpClient, "login", lambda self: {"userId": "998877"})
+    monkeypatch.setattr(
+        WanmeiCloudHttpClient,
+        "get_user_info",
+        lambda self: ({"userId": "998877"}, {"checked": True, "has_playtime": True, "total_minutes": 180}),
+    )
+
+    code_p, prep = svc.handle_json("POST", "/api/cloudgame/login/wanmei/prepare", body={}, auth_header=hdr)
+    assert code_p == 200
+    sid = prep["data"]["session_id"]
+
+    code_s, sub = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/wanmei/submit",
+        body={"session_id": sid, "phone": "13800138000", "sms_code": "123456", "sec_code": "sec-1"},
+        auth_header=hdr,
+    )
+    assert code_s == 200 and sub["success"] is True
+    assert sub["data"]["logged_in"] is True
+    assert sub["data"]["native_mode"] is True
+    assert (tmp_path / "cfg" / "cloud_sessions" / "nte_native_acc.json").is_file()
+
+    # 5. Subsequent start + login_status detects valid saved snapshot and reports logged_in=True!
+    code5, st5 = svc.handle_json(
+        "POST",
+        "/api/cloudgame/start",
+        body={"account_tag": "nte_native_acc", "purpose": "login"},
+        auth_header=hdr,
+    )
+    assert code5 == 200 and st5["data"]["logged_in"] is True
+    assert st5["data"]["stage"] == "logged_in"
+    assert st5["data"]["uid"] == "998877"
+    assert st5["data"]["cloud_quota"]["total_minutes"] == 180
+
+
+
 
 
 

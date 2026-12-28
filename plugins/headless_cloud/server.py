@@ -306,13 +306,16 @@ class HeadlessApiService:
                 return (200 if ok else 400), envelope(ok, res.get("message", ""), res)
 
             if m == "GET" and p == "/api/cloudgame/login/status":
-                res = self.runtime.login_cloud.login_status()
+                tag = str(q.get("account_tag") or "").strip() or self.runtime.get_login_account_tag()
+                res = self.runtime.login_cloud.login_status(account_tag=tag)
                 return 200, envelope(bool(res.get("ok", True)), res.get("message", "ok"), res)
             if m == "POST" and p == "/api/cloudgame/login/open":
+                tag = str(payload.get("account_tag") or "").strip() or self.runtime.get_login_account_tag()
                 res = self.runtime.login_cloud.login_open(
                     force=bool(payload.get("force", False)),
                     timeout=_parse_float_param(payload.get("timeout"), 8.0, name="timeout", min_val=0.5),
                     poll_interval=_parse_float_param(payload.get("poll_interval"), 0.4, name="poll_interval", min_val=0.05),
+                    account_tag=tag,
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "GET" and p == "/api/cloudgame/login/qrcode":
@@ -378,13 +381,11 @@ class HeadlessApiService:
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/wanmei/submit":
-                login_cap = self.runtime.get_login_capture()
                 tag = (
-                    payload.get("account_tag")
-                    or (getattr(login_cap, "account_tag", None) if login_cap is not None else None)
-                    or (self.runtime.settings_store.get().get("cloud") or {}).get("account_tag", "default")
+                    str(payload.get("account_tag") or "").strip()
+                    or self.runtime.get_login_account_tag()
                 )
-                auto_start = bool(payload.get("auto_start", True))
+                auto_start = bool(payload.get("auto_start", True)) and not self.runtime.is_native_transport_mode()
                 res = self.runtime.login_cloud.wanmei_login_submit(
                     session_id=str(payload.get("session_id", "")),
                     phone=str(payload.get("phone", "")),

@@ -170,6 +170,7 @@ class HeadlessRuntime:
         self._browser_lock = threading.RLock()
         self._browser_capture: HeadlessBrowserCaptureMethod | NativeStreamCaptureMethod | None = None
         self._login_browser_capture: HeadlessBrowserCaptureMethod | None = None
+        self._login_account_tag: str = ""
         self._active_transport_mode: str = "browser"
         self._native_http_client_factory: Any = None
         self._hooks_installed = False
@@ -310,6 +311,22 @@ class HeadlessRuntime:
             "navigation_timeout": int(cloud_cfg.get("navigation_timeout", 60)),
         }
 
+    def is_native_transport_mode(self) -> bool:
+        """Return True when configured transport_mode is 'native'."""
+        cloud_cfg = self.settings_store.get().get("cloud") or {}
+        return normalize_transport_mode(cloud_cfg.get("transport_mode")) == "native"
+
+    def get_login_account_tag(self) -> str:
+        """Return the account_tag bound to the active login session (native or browser)."""
+        login_cap = self.get_login_capture()
+        if login_cap is not None:
+            cap_tag = getattr(login_cap, "account_tag", None)
+            if cap_tag:
+                return str(cap_tag)
+        if self._login_account_tag:
+            return self._login_account_tag
+        return str((self.settings_store.get().get("cloud") or {}).get("account_tag") or "default")
+
     def ensure_login_browser_started(
         self,
         account_tag: str | None = None,
@@ -317,6 +334,21 @@ class HeadlessRuntime:
         persist_tag: bool = False,
     ) -> dict[str, Any]:
         """Start/attach the dedicated login browser on ``login_cdp_url`` without touching task browser."""
+        settings = self.settings_store.get()
+        cloud_cfg = settings.get("cloud") or {}
+        effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
+        if self.is_native_transport_mode():
+            self.bootstrap()
+            self._login_cloud.reset_maintenance()
+            self._login_account_tag = effective_tag
+            if account_tag and persist_tag:
+                self.update_settings({"cloud": {"account_tag": effective_tag}})
+            logger.info(
+                "Native transport mode: skipping Chromium CDP for login session (account_tag=%s).",
+                effective_tag,
+            )
+            return self.login_cloud.login_status(account_tag=effective_tag)
+
         if not self.has_dedicated_login_browser():
             return self.ensure_browser_started(account_tag=account_tag, persist_tag=persist_tag, purpose="task")
 
@@ -328,6 +360,7 @@ class HeadlessRuntime:
         settings = self.settings_store.get()
         cloud_cfg = settings.get("cloud") or {}
         effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
+        self._login_account_tag = effective_tag
         login_cdp_url = str(cloud_cfg.get("login_cdp_url") or "").strip()
 
         with self._browser_lock:
@@ -377,7 +410,9 @@ class HeadlessRuntime:
         persist_tag: bool = True,
         purpose: str = "task",
     ) -> dict[str, Any]:
-        if str(purpose or "task").strip().lower() == "login" and self.has_dedicated_login_browser():
+        if str(purpose or "task").strip().lower() == "login" and (
+            self.is_native_transport_mode() or self.has_dedicated_login_browser()
+        ):
             return self.ensure_login_browser_started(account_tag=account_tag, persist_tag=False)
 
         if self._is_worker_proc_alive():
@@ -605,6 +640,7 @@ class HeadlessRuntime:
             logger.debug("Pre-close session cookie promotion skipped: %s", e)
 
     def _stop_login_browser_locked(self) -> None:
+        self._login_account_tag = ""
         if self._login_browser_capture is not None:
             login_cap = self._login_browser_capture
             self._login_browser_capture = None
