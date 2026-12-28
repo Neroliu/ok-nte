@@ -8180,6 +8180,69 @@ def test_oknte_native_mode_login_skips_chromium_cdp(tmp_path: Path, monkeypatch)
     assert st5["data"]["cloud_quota"]["total_minutes"] == 180
 
 
+def test_daily_routine_resets_shared_today_record_before_headless_run(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    """DailyRoutineTask must clear global DailyRoutineSuccess record before each headless run so multi-account/re-runs don't skip all tasks."""
+    import logging
+    import threading
+
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud.json",
+        configs_dir=tmp_path / "cfg",
+        logs_dir=tmp_path / "logs",
+    )
+    rt.task_status["account_tag"] = "oknte_account_2"
+
+    class _FakeRecord(dict):
+        def __init__(self) -> None:
+            super().__init__({"date": "2026-12-28", "results": {"daily_anomaly": "success", "daily_claim": "success"}})
+            self.saved = 0
+
+        def save_file(self) -> None:
+            self.saved += 1
+
+    class _FakeDailyRoutineTask:
+        def __init__(self) -> None:
+            self.name = "日常任务"
+            self.enabled = False
+            self.info: dict[str, str] = {}
+            self._record = _FakeRecord()
+            self._record_lock = threading.Lock()
+            self.ran_with_record: dict[str, Any] = {}
+
+        def run(self) -> None:
+            self.ran_with_record = {"date": self._record.get("date"), "results": dict(self._record.get("results") or {})}
+
+    _FakeDailyRoutineTask.__name__ = "DailyRoutineTask"
+    task_inst = _FakeDailyRoutineTask()
+
+    class _FakeStartController:
+        def do_start(self, task_obj, exit_after: bool = False) -> bool:
+            _ = exit_after
+            task_obj.run()
+            return True
+
+    class _FakeOk:
+        def __init__(self) -> None:
+            self.headless_app = type("A", (), {"start_controller": _FakeStartController()})()
+            self.task_executor = type("E", (), {"current_task": None})()
+            self.exit_event = threading.Event()
+
+        def get_task(self, selector: str):
+            assert selector == "DailyRoutineTask"
+            return task_inst, False
+
+    with caplog.at_level(logging.INFO):
+        rt._execute_single_ok_task(_FakeOk(), "DailyRoutineTask")
+
+    assert task_inst._record["date"] == ""
+    assert task_inst._record["results"] == {}
+    assert task_inst._record.saved == 1
+    assert task_inst.ran_with_record == {"date": "", "results": {}}
+    assert any("Cleared global DailyRoutineSuccess record" in r.message and "oknte_account_2" in r.message for r in caplog.records)
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+
+
+
 
 
 

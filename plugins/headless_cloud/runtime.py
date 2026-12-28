@@ -1668,6 +1668,47 @@ class HeadlessRuntime:
             self._write_worker_status(status_path, exit_code=exit_code)
         return exit_code
 
+    def _reset_daily_routine_record(self, task_obj: Any) -> None:
+        """Clear DailyRoutineTask's global single-account today-completion record before headless runs.
+
+        Upstream ok-nte persists DailyRoutineSuccess.json globally without account_tag isolation,
+        which causes a second account (or a same-day manual re-run) to skip every subtask as
+        'already completed today' and exit immediately.
+        """
+        rec = getattr(task_obj, "_record", None)
+        if not isinstance(rec, dict):
+            return
+        lock = getattr(task_obj, "_record_lock", None)
+        prev_date = str(rec.get("date") or "")
+        prev_results = rec.get("results")
+        prev_keys = sorted(prev_results.keys()) if isinstance(prev_results, dict) else []
+        if not prev_date and not prev_keys:
+            return
+        if lock is not None:
+            lock.acquire()
+        try:
+            rec["date"] = ""
+            rec["results"] = {}
+            save_fn = getattr(rec, "save_file", None)
+            if callable(save_fn):
+                save_fn()
+            account_tag = str(
+                self.task_status.get("account_tag")
+                or (self.settings_store.get().get("cloud") or {}).get("account_tag")
+                or "default"
+            )
+            logger.info(
+                "Cleared global DailyRoutineSuccess record before headless run (account=%s, prev_date=%s, prev_keys=%s)",
+                account_tag,
+                prev_date,
+                prev_keys,
+            )
+        except Exception as exc:
+            logger.warning("Failed to clear DailyRoutineSuccess record before run: %s", exc)
+        finally:
+            if lock is not None:
+                lock.release()
+
     def _execute_single_ok_task(self, ok_inst: Any, task_selector: str | int) -> None:
         task_obj, is_trigger = ok_inst.get_task(task_selector)
         if type(task_obj).__name__ == "DailyRoutineTask":
@@ -1675,6 +1716,7 @@ class HeadlessRuntime:
                 self.catalog.ensure_daily_routine_configs_synced(ok_inst=ok_inst)
             except Exception as exc:
                 logger.debug("Pre-run DailyRoutineTask config backfill skipped: %s", exc)
+            self._reset_daily_routine_record(task_obj)
         if hasattr(ok_inst, "exit_event") and ok_inst.exit_event.is_set():
             ok_inst.exit_event.clear()
 
