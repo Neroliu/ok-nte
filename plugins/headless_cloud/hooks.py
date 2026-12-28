@@ -3766,6 +3766,88 @@ def install_hooks(
 
         orig_check_login = _ORIGINALS.get((BaseNTETask, "check_login"), BaseNTETask.check_login)
 
+        _RESTART_PROMPT_KEYWORDS = (
+            "需要重启",
+            "重启应用",
+            "重新启动",
+            "请重启",
+            "资源更新",
+            "更新完成",
+            "版本更新",
+            "热更新",
+            "restart",
+        )
+        _RESTART_BTN_KEYWORDS = ("重启", "重新启动", "确定", "确认", "更新", "restart", "confirm")
+
+        def _looks_like_update_restart_modal(frame: Any) -> bool:
+            """Fast brightness pre-filter for NTE's centered white-band prompt modal with pill button."""
+            if frame is None or getattr(frame, "ndim", 0) != 3:
+                return False
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+            if h < 180 or w < 320 or int(frame.shape[2]) < 3:
+                return False
+            band = frame[int(0.40 * h) : int(0.59 * h), int(0.10 * w) : int(0.90 * w), :3]
+            hdr = frame[int(0.30 * h) : int(0.38 * h), int(0.10 * w) : int(0.90 * w), :3]
+            btn = frame[int(0.62 * h) : int(0.69 * h), int(0.42 * w) : int(0.58 * w), :3]
+            # Side dark bars flanking the pill button distinguish this modal from the full-height reward banner
+            btn_left = frame[int(0.62 * h) : int(0.69 * h), int(0.10 * w) : int(0.32 * w), :3]
+            if band.size == 0 or hdr.size == 0 or btn.size == 0 or btn_left.size == 0:
+                return False
+            band_white = float((band.min(axis=2) > 195).mean())
+            hdr_mean = float(hdr.mean())
+            btn_bright = float((btn.min(axis=2) > 175).mean())
+            btn_left_mean = float(btn_left.mean())
+            return band_white >= 0.70 and hdr_mean < 95.0 and btn_bright >= 0.25 and btn_left_mean < 95.0
+
+        def _handle_update_restart_modal(self_task: Any) -> bool:
+            frame = getattr(self_task, "frame", None)
+            if not _looks_like_update_restart_modal(frame):
+                return False
+            now_mono = time.monotonic()
+            last_probe = float(getattr(self_task, "_headless_restart_modal_probe_at", 0.0) or 0.0)
+            if (now_mono - last_probe) < 2.0:
+                return False
+            setattr(self_task, "_headless_restart_modal_probe_at", now_mono)
+
+            ocr_fn = getattr(self_task, "ocr", None)
+            box_fn = getattr(self_task, "box_of_screen", None)
+            if not callable(ocr_fn) or not callable(box_fn):
+                return False
+
+            msg_box = box_fn(0.25, 0.40, 0.75, 0.59, name="update_restart_msg")
+            btn_box = box_fn(0.38, 0.60, 0.62, 0.71, name="update_restart_btn")
+            msg_hits = ocr_fn(box=msg_box) or []
+            msg_text = " ".join(str(getattr(b, "name", "") or "").strip() for b in msg_hits).strip()
+            msg_lower = msg_text.lower()
+            if not any(kw in msg_lower for kw in _RESTART_PROMPT_KEYWORDS):
+                return False
+
+            btn_hits = ocr_fn(box=btn_box) or []
+            matched_btn = None
+            btn_text = ""
+            for b in btn_hits:
+                name_str = str(getattr(b, "name", "") or "").strip()
+                if any(kw in name_str.lower() for kw in _RESTART_BTN_KEYWORDS):
+                    matched_btn = b
+                    btn_text = name_str
+                    break
+
+            scene = getattr(self_task, "scene", None)
+            if scene is not None and callable(getattr(scene, "set_logged_in", None)):
+                scene.set_logged_in(False)
+
+            logger.info(
+                "Headless check_login: detected in-game hot-update/restart modal (msg=%r, btn=%r); "
+                "clicking restart button and waiting for game to reload.",
+                msg_text,
+                btn_text or "fallback(0.50,0.656)",
+            )
+            if matched_btn is not None:
+                self_task.operate_click(matched_btn, restore_cursor=False, after_sleep=3)
+            else:
+                self_task.operate_click(0.50, 0.656, restore_cursor=False, after_sleep=3)
+            return True
+
         def _reconnect_safe_check_login(self_task: Any) -> Any:
             res = orig_check_login(self_task)
             if res:
@@ -3774,6 +3856,8 @@ def install_hooks(
             if cap is None or not cap.connected():
                 return res
             try:
+                if _handle_update_restart_modal(self_task):
+                    return True
                 scene = getattr(self_task, "scene", None)
                 if scene is not None and scene.logged_in() and self_task.find_one(_NteLabels.login_setting):
                     logger.info(

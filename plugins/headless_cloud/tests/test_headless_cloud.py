@@ -8324,6 +8324,96 @@ def test_daily_claim_reopens_f1_activity_panel_when_blank_clicks_do_not_clear_ov
     assert DailyClaimTask.claim_activity_rewards is _fake_orig
 
 
+def test_check_login_clicks_hot_update_restart_modal(monkeypatch: pytest.MonkeyPatch):
+    """Hook #18 detects NTE's '需要重启应用 / 重启' hot-update modal inside check_login() and clicks 重启."""
+    import numpy as np
+    from src.tasks.BaseNTETask import BaseNTETask
+
+    uninstall_hooks()
+
+    class _FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class _FakeScene:
+        def __init__(self) -> None:
+            self._logged = True
+
+        def logged_in(self) -> bool:
+            return self._logged
+
+        def set_logged_in(self, val: bool = True) -> None:
+            self._logged = val
+
+    class _FakeOcrBox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    # Synthesize exact NTE '需要重启应用' modal geometry:
+    # dark header (y=0.30..0.38), bright white band (y=0.40..0.59), dark flanking bars + bright pill button (y=0.62..0.69)
+    modal_frame = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    modal_frame[int(0.40 * 720) : int(0.59 * 720), :, :] = 230
+    modal_frame[int(0.625 * 720) : int(0.685 * 720), int(0.42 * 1280) : int(0.58 * 1280), :] = 225
+
+    # Also build a full-height '获得' reward banner (white band down to y=0.69, no dark flanking bar at y=0.62..0.69)
+    reward_frame = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    reward_frame[int(0.32 * 720) : int(0.69 * 720), :, :] = 230
+
+    class _FakeTask:
+        def __init__(self, frame: np.ndarray, *, msg_text: str = "需要重启应用", btn_text: str = "重启") -> None:
+            self.frame = frame
+            self.scene = _FakeScene()
+            self.msg_text = msg_text
+            self.btn_text = btn_text
+            self.clicks: list[tuple[Any, dict[str, Any]]] = []
+            self.ocr_calls = 0
+
+        def find_one(self, *_a: Any, **_kw: Any):
+            return None
+
+        def box_of_screen(self, x1, y1, x2, y2, name=""):
+            return (name, x1, y1, x2, y2)
+
+        def ocr(self, box=None, **_kw):
+            self.ocr_calls += 1
+            bname = box[0] if isinstance(box, tuple) else ""
+            if bname == "update_restart_msg":
+                return [_FakeOcrBox(self.msg_text)]
+            if bname == "update_restart_btn":
+                return [_FakeOcrBox(self.btn_text)]
+            return []
+
+        def operate_click(self, *args: Any, **kwargs: Any) -> None:
+            self.clicks.append((args, kwargs))
+
+    monkeypatch.setattr(BaseNTETask, "check_login", lambda _self: None)
+    try:
+        installed = install_hooks(capture_getter=lambda: _FakeCap())
+        assert installed["nte_mid_session_relogin_guard"] is True
+
+        # 1. Hot-update '需要重启应用' modal -> clicks 重启 button & resets logged_in
+        t_modal = _FakeTask(modal_frame)
+        assert BaseNTETask.check_login(t_modal) is True
+        assert t_modal.scene.logged_in() is False
+        assert len(t_modal.clicks) == 1
+        assert getattr(t_modal.clicks[0][0][0], "name", None) == "重启"
+        assert t_modal.clicks[0][1].get("restore_cursor") is False
+
+        # 2. Reward popup without dark flanking bar -> pre-filter rejects with ZERO OCR calls!
+        t_reward = _FakeTask(reward_frame)
+        assert BaseNTETask.check_login(t_reward) is None
+        assert t_reward.ocr_calls == 0
+        assert t_reward.clicks == []
+
+        # 3. Unrelated modal (e.g. account logged in elsewhere) -> OCR rejects, never clicks!
+        t_other = _FakeTask(modal_frame, msg_text="账号已在其他设备登录", btn_text="确定")
+        assert BaseNTETask.check_login(t_other) is None
+        assert t_other.clicks == []
+    finally:
+        uninstall_hooks()
+
+
+
 
 
 
