@@ -83,6 +83,13 @@ HEADLESS_FURNITURE_PANEL_CONFIRM_TIMEOUT_SEC = 2.5
 HEADLESS_FURNITURE_PANEL_SETTLE_SEC = 0.35
 HEADLESS_CINEMA_DIALOG_CLICK_INTERVAL_SEC = 1.0
 HEADLESS_CINEMA_DIALOG_PLAIN_CLICKS = 2
+HEADLESS_CINEMA_EXIT_ICON_POS = (0.028, 0.052)
+HEADLESS_CINEMA_EXIT_LALT_SETTLE_SEC = 0.35
+HEADLESS_CINEMA_EXIT_HOVER_SETTLE_SEC = 0.18
+HEADLESS_CINEMA_EXIT_CLICK_HOLD_SEC = 0.08
+HEADLESS_CINEMA_EXIT_POST_CLICK_SEC = 0.20
+HEADLESS_CINEMA_EXIT_RECOVERY_TIMEOUT_SEC = 25.0
+HEADLESS_CINEMA_IS_MAIN_ESCAPE_DELAY_SEC = 2.0
 HEADLESS_CINEMA_SELECTABLE_GREEN_COLOR = {
     "r": (38, 86),
     "g": (170, 222),
@@ -156,6 +163,117 @@ def _lalt_click(task: Any, x_or_box: Any, y: float = -1) -> bool:
     else:
         _do()
     return True
+
+
+def _is_in_cinema_theater(task: Any) -> bool:
+    """Return True when stuck inside the cinema theater (not in team, top-left exit door visible).
+
+    Inside NTE's cinema theater, ``is_in_team()`` is False, pressing ESC toggles the Phone menu
+    instead of exiting, and the top-left exit door icon matches ``find_exit()`` (``exit_2``).
+    """
+    is_in_team = getattr(task, "is_in_team", None)
+    find_exit = getattr(task, "find_exit", None)
+    if not (callable(is_in_team) and callable(find_exit)):
+        return False
+    try:
+        if is_in_team():
+            return False
+        if _is_in_npc_dialog(task):
+            return False
+        return bool(find_exit())
+    except Exception as exc:
+        logger.debug("Cinema theater state check skipped: %s", exc)
+        return False
+
+
+def _click_cinema_exit_icon(task: Any, *, step: int = 1) -> str:
+    """Click the cinema theater top-left exit door icon with cloud-RTT-safe LALT hold & hover."""
+    if _is_exit_anomaly_modal(task):
+        acted = _click_exit_anomaly_confirm(task)
+        if acted:
+            return acted
+
+    target_box = None
+    find_exit = getattr(task, "find_exit", None)
+    if callable(find_exit):
+        try:
+            target_box = find_exit()
+        except Exception:
+            target_box = None
+
+    use_direct = (int(step) % 3) == 0
+    if use_direct:
+        op_click = getattr(task, "operate_click", None)
+        click_fn = getattr(task, "click", None)
+        if callable(op_click):
+            if target_box is not None:
+                op_click(target_box, down_time=HEADLESS_CINEMA_EXIT_CLICK_HOLD_SEC)
+            else:
+                op_click(*HEADLESS_CINEMA_EXIT_ICON_POS, down_time=HEADLESS_CINEMA_EXIT_CLICK_HOLD_SEC)
+            return "cinema_exit_direct_click"
+        if callable(click_fn):
+            if target_box is not None:
+                click_fn(target_box, move=True, down_time=HEADLESS_CINEMA_EXIT_CLICK_HOLD_SEC)
+            else:
+                click_fn(*HEADLESS_CINEMA_EXIT_ICON_POS, move=True, down_time=HEADLESS_CINEMA_EXIT_CLICK_HOLD_SEC)
+            return "cinema_exit_direct_click"
+        return ""
+
+    send_down = getattr(task, "send_key_down", None)
+    send_up = getattr(task, "send_key_up", None)
+    click_fn = getattr(task, "click", None)
+    sleep_fn = getattr(task, "sleep", None)
+    if not (callable(send_down) and callable(send_up) and callable(click_fn)):
+        return ""
+
+    def _sleep(sec: float) -> None:
+        if callable(sleep_fn):
+            sleep_fn(sec)
+        else:
+            time.sleep(sec)
+
+    inter = getattr(getattr(getattr(task, "executor", None), "device_manager", None), "interaction", None)
+    if inter is None:
+        inter = getattr(getattr(task, "executor", None), "interaction", None)
+    move_fn = getattr(inter, "move", None) if inter is not None else None
+
+    def _resolve_px() -> tuple[int, int]:
+        if target_box is not None and hasattr(target_box, "x") and hasattr(target_box, "y"):
+            cx = int(round(float(target_box.x) + float(getattr(target_box, "width", 0)) / 2.0))
+            cy = int(round(float(target_box.y) + float(getattr(target_box, "height", 0)) / 2.0))
+            return cx, cy
+        w = int(getattr(task, "width", 1920) or 1920)
+        h = int(getattr(task, "height", 1080) or 1080)
+        return int(round(HEADLESS_CINEMA_EXIT_ICON_POS[0] * w)), int(round(HEADLESS_CINEMA_EXIT_ICON_POS[1] * h))
+
+    def _do() -> None:
+        try:
+            send_down("lalt")
+            _sleep(HEADLESS_CINEMA_EXIT_LALT_SETTLE_SEC)
+            if callable(move_fn):
+                px, py = _resolve_px()
+                try:
+                    move_fn(px, py)
+                    _sleep(HEADLESS_CINEMA_EXIT_HOVER_SETTLE_SEC)
+                except Exception:
+                    pass
+            if target_box is not None:
+                click_fn(target_box, move=True, down_time=HEADLESS_CINEMA_EXIT_CLICK_HOLD_SEC)
+            else:
+                click_fn(*HEADLESS_CINEMA_EXIT_ICON_POS, move=True, down_time=HEADLESS_CINEMA_EXIT_CLICK_HOLD_SEC)
+            _sleep(HEADLESS_CINEMA_EXIT_POST_CLICK_SEC)
+        finally:
+            try:
+                send_up("lalt")
+            except Exception:
+                pass
+
+    operate_fn = getattr(task, "operate", None)
+    if callable(operate_fn):
+        operate_fn(_do, block=True)
+    else:
+        _do()
+    return "cinema_exit_lalt_hover_click"
 
 
 def _is_in_npc_dialog(task: Any) -> bool:
@@ -2957,6 +3075,9 @@ def install_hooks(
         orig_cinema_find_selectable_target = _ORIGINALS.get(
             (CinemaDateTask, "_find_selectable_target"), CinemaDateTask._find_selectable_target
         )
+        orig_cinema_run_date = _ORIGINALS.get(
+            (CinemaDateTask, "run_cinema_date"), CinemaDateTask.run_cinema_date
+        )
 
         def _headless_cinema_find_selectable_target(self_task: Any) -> Any:
             boxes = orig_cinema_find_selectable_target(self_task)
@@ -3059,8 +3180,52 @@ def install_hooks(
             self_task.wait_until(self_task._find_selectable_target, time_out=20, raise_if_not_found=True)
             self_task.sleep(0.5)
 
+        def _headless_cinema_run_date(self_task: Any, target: str = "") -> Any:
+            ret = orig_cinema_run_date(self_task, target)
+            if ret is not False:
+                return ret
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return ret
+            try:
+                if callable(getattr(self_task, "next_frame", None)):
+                    self_task.next_frame()
+                if not _is_in_cinema_theater(self_task):
+                    return ret
+                logger.info(
+                    "Headless CinemaDateTask.run_cinema_date still inside cinema theater after upstream "
+                    "30s wait; running cloud-RTT-safe LALT+hover+click exit recovery."
+                )
+                deadline = _task_now(self_task) + HEADLESS_CINEMA_EXIT_RECOVERY_TIMEOUT_SEC
+                step = 0
+                while _task_now(self_task) < deadline:
+                    if self_task.is_in_team():
+                        self_task.sleep(1.0)
+                        if self_task.is_in_team():
+                            logger.info(
+                                "Headless CinemaDateTask.run_cinema_date exited cinema theater cleanly (steps=%d)",
+                                step,
+                            )
+                            return not bool(getattr(self_task, "fallback_target", False))
+                    step += 1
+                    acted = _click_cinema_exit_icon(self_task, step=step)
+                    logger.info(
+                        "Headless CinemaDateTask cinema exit attempt %d via %s",
+                        step,
+                        acted or "none",
+                    )
+                    self_task.sleep(1.5)
+                    if callable(getattr(self_task, "next_frame", None)):
+                        self_task.next_frame()
+                if self_task.is_in_team():
+                    return not bool(getattr(self_task, "fallback_target", False))
+            except Exception as exit_err:
+                logger.debug("CinemaDateTask cloud exit recovery skipped: %s", exit_err)
+            return ret
+
         _patch(CinemaDateTask, "_open_date_invite", _headless_cinema_open_date_invite)
         _patch(CinemaDateTask, "_find_selectable_target", _headless_cinema_find_selectable_target)
+        _patch(CinemaDateTask, "run_cinema_date", _headless_cinema_run_date)
         installed["nte_cinema_dialog_guard"] = True
     except Exception as e:
         logger.debug("Skipping CinemaDateTask dialog guard hook: %s", e)
@@ -3075,11 +3240,16 @@ def install_hooks(
 
         orig_is_main = _ORIGINALS.get((BaseNTETask, "is_main"), BaseNTETask.is_main)
 
-        def _reset_dialog_escape_state(task_obj: Any) -> None:
+        def _reset_dialog_escape_state(task_obj: Any, *, include_cinema: bool = False) -> None:
             task_obj._headless_dialog_stuck_since = None
             task_obj._headless_dialog_last_seen_at = None
             task_obj._headless_dialog_last_escape_at = None
             task_obj._headless_dialog_escape_step = 0
+            if include_cinema:
+                task_obj._headless_cinema_stuck_since = None
+                task_obj._headless_cinema_last_seen_at = None
+                task_obj._headless_cinema_last_escape_at = None
+                task_obj._headless_cinema_escape_step = 0
 
         def _headless_is_main(
             self_task: Any,
@@ -3087,14 +3257,61 @@ def install_hooks(
             in_world: bool = True,
             check_exit: bool = False,
         ) -> Any:
+            cap = _get_active_capture()
+            # Pre-check stuck cinema theater BEFORE orig_is_main presses ESC: inside the cinema
+            # theater, ESC toggles the Phone menu (hiding the top-left exit icon) instead of exiting.
+            if (
+                esc
+                and check_exit
+                and cap is not None
+                and cap.connected()
+                and _is_in_cinema_theater(self_task)
+            ):
+                now_c = _task_now(self_task)
+                c_since = getattr(self_task, "_headless_cinema_stuck_since", None)
+                c_last = getattr(self_task, "_headless_cinema_last_seen_at", None)
+                if (
+                    c_since is None
+                    or c_last is None
+                    or (now_c - float(c_last)) > HEADLESS_DIALOG_STUCK_GAP_RESET_SEC
+                ):
+                    self_task._headless_cinema_stuck_since = now_c
+                    self_task._headless_cinema_last_seen_at = now_c
+                    self_task._headless_cinema_last_escape_at = None
+                    self_task._headless_cinema_escape_step = 0
+                else:
+                    self_task._headless_cinema_last_seen_at = now_c
+                    if (now_c - float(c_since)) >= HEADLESS_CINEMA_IS_MAIN_ESCAPE_DELAY_SEC:
+                        c_last_esc = getattr(self_task, "_headless_cinema_last_escape_at", None)
+                        if (
+                            c_last_esc is None
+                            or (now_c - float(c_last_esc)) >= HEADLESS_DIALOG_ESCAPE_INTERVAL_SEC
+                        ):
+                            c_step = int(getattr(self_task, "_headless_cinema_escape_step", 0) or 0) + 1
+                            self_task._headless_cinema_escape_step = c_step
+                            self_task._headless_cinema_last_escape_at = now_c
+                            acted = _click_cinema_exit_icon(self_task, step=c_step)
+                            if acted:
+                                logger.info(
+                                    "Headless BaseNTETask.is_main escaping stuck cinema theater via %s "
+                                    "(task=%s, stuck=%.1fs, step=%d)",
+                                    acted,
+                                    type(self_task).__name__,
+                                    now_c - float(c_since),
+                                    c_step,
+                                )
+                                sleep_fn = getattr(self_task, "sleep", None)
+                                if callable(sleep_fn):
+                                    sleep_fn(1.0)
+                        return False
+
             ret = orig_is_main(self_task, esc=esc, in_world=in_world, check_exit=check_exit)
             if ret:
-                _reset_dialog_escape_state(self_task)
+                _reset_dialog_escape_state(self_task, include_cinema=True)
                 return ret
 
-            cap = _get_active_capture()
             if not esc or cap is None or not cap.connected():
-                _reset_dialog_escape_state(self_task)
+                _reset_dialog_escape_state(self_task, include_cinema=True)
                 return ret
 
             in_npc_dialog = _is_in_npc_dialog(self_task)

@@ -8444,6 +8444,142 @@ def test_daily_claim_succeeds_when_partial_activity_all_reachable_rewards_claime
     assert DailyClaimTask.claim_activity_rewards is _fake_orig
 
 
+def test_cinema_date_exit_recovery_and_is_main_cinema_escape(monkeypatch: pytest.MonkeyPatch):
+    """Hook #13 recovers CinemaDateTask when upstream 30s wait leaves player in cinema theater,
+    and Hook #14 escapes stuck cinema theater in BaseNTETask.is_main before ESC toggles Phone menu.
+    """
+    from src.tasks.BaseNTETask import BaseNTETask
+    from src.tasks.daily.CinemaDateTask import CinemaDateTask
+
+    uninstall_hooks()
+
+    class _FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class _FakeClock:
+        def __init__(self) -> None:
+            self.t = 100.0
+
+        def now(self) -> float:
+            return self.t
+
+    class _FakeInteraction:
+        def __init__(self) -> None:
+            self.moves: list[tuple[int, int]] = []
+
+        def move(self, x: int, y: int) -> None:
+            self.moves.append((x, y))
+
+    class _FakeCinemaTask:
+        def __init__(self) -> None:
+            self.clock = _FakeClock()
+            self.width = 1920
+            self.height = 1080
+            self.fallback_target = False
+            self.in_team = False
+            self.exit_clicks = 0
+            self.events: list[Any] = []
+            self.esc_count = 0
+            self.interaction = _FakeInteraction()
+            self.executor = type(
+                "E",
+                (),
+                {"device_manager": type("DM", (), {"interaction": self.interaction})()},
+            )()
+
+        def is_in_team(self) -> bool:
+            return self.in_team
+
+        def find_exit(self):
+            if self.in_team:
+                return None
+            return type("ExitBox", (), {"x": 30, "y": 26, "width": 58, "height": 52})()
+
+        def find_one(self, *_a, **_kw):
+            return None
+
+        def ocr(self, *_a, **_kw):
+            return []
+
+        def box_of_screen(self, *_a, **_kw):
+            return object()
+
+        def next_frame(self):
+            return None
+
+        def sleep(self, sec: float) -> None:
+            self.clock.t += float(sec)
+
+        def operate(self, fn, block: bool = True):
+            _ = block
+            return fn()
+
+        def send_key_down(self, key: str) -> None:
+            self.events.append(("down", key))
+
+        def send_key_up(self, key: str) -> None:
+            self.events.append(("up", key))
+
+        def click(self, target, *args, **kw) -> None:
+            self.events.append(("click", getattr(target, "x", target), kw.get("down_time")))
+            self.exit_clicks += 1
+            if self.exit_clicks >= 2:
+                self.in_team = True
+
+        def operate_click(self, *args, **kw) -> None:
+            self.events.append(("operate_click", args, kw.get("down_time")))
+            self.exit_clicks += 1
+            self.in_team = True
+
+    def _fake_orig_run_date(self_task, target=""):
+        _ = (self_task, target)
+        return False
+
+    def _fake_orig_is_main(self_task, esc=True, in_world=True, check_exit=False):
+        _ = (in_world, check_exit)
+        if self_task.is_in_team():
+            return True
+        if esc:
+            self_task.esc_count += 1
+        return False
+
+    monkeypatch.setattr(CinemaDateTask, "run_cinema_date", _fake_orig_run_date)
+    monkeypatch.setattr(BaseNTETask, "is_main", _fake_orig_is_main)
+    try:
+        installed = install_hooks(capture_getter=lambda: _FakeCap())
+        assert installed["nte_cinema_dialog_guard"] is True
+        assert installed["nte_main_dialog_escape"] is True
+
+        # 1. Hook #13 recovers CinemaDateTask.run_cinema_date from stuck theater
+        t1 = _FakeCinemaTask()
+        assert CinemaDateTask.run_cinema_date(t1, "") is True
+        assert t1.in_team is True
+        assert t1.exit_clicks == 2
+        assert ("down", "lalt") in t1.events and ("up", "lalt") in t1.events
+        assert (59, 52) in t1.interaction.moves
+
+        # 2. Hook #14 escapes stuck cinema theater in BaseNTETask.is_main before ESC opens Phone menu
+        t2 = _FakeCinemaTask()
+        # First call records cinema_stuck_since
+        assert BaseNTETask.is_main(t2, esc=True, in_world=False, check_exit=True) is False
+        # Advance 2.5s -> triggers _click_cinema_exit_icon BEFORE orig_is_main presses ESC
+        t2.clock.t += 2.5
+        assert BaseNTETask.is_main(t2, esc=True, in_world=False, check_exit=True) is False
+        assert t2.exit_clicks == 1
+        assert t2.esc_count == 1  # only the very first pre-delay probe called orig_is_main
+        # Advance another 3.0s -> 2nd click exits theater!
+        t2.clock.t += 3.0
+        assert BaseNTETask.is_main(t2, esc=True, in_world=False, check_exit=True) is False
+        assert t2.in_team is True
+        assert BaseNTETask.is_main(t2, esc=True, in_world=False, check_exit=True) is True
+    finally:
+        uninstall_hooks()
+
+    assert CinemaDateTask.run_cinema_date is _fake_orig_run_date
+    assert BaseNTETask.is_main is _fake_orig_is_main
+
+
 def test_check_login_clicks_hot_update_restart_modal(monkeypatch: pytest.MonkeyPatch):
     """Hook #18 detects NTE's '需要重启应用 / 重启' hot-update modal inside check_login() and clicks 重启."""
     import numpy as np
