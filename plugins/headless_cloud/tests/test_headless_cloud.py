@@ -8324,6 +8324,126 @@ def test_daily_claim_reopens_f1_activity_panel_when_blank_clicks_do_not_clear_ov
     assert DailyClaimTask.claim_activity_rewards is _fake_orig
 
 
+def test_daily_claim_succeeds_when_partial_activity_all_reachable_rewards_claimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Hook #19: when daily activity is 20..99 (e.g. 160 stamina -> 90 or 40 activity) and all
+    reachable missions & reward boxes are already claimed, do not falsely fail on box_f1_activity_100;
+    still fail when activity=100 is unclaimed, activity<20, or no claimed milestone is visible.
+    """
+    import numpy as np
+    from src.Labels import Labels
+    from src.tasks.daily.DailyClaimTask import DailyClaimTask
+
+    uninstall_hooks()
+
+    class _FakeCap:
+        def connected(self) -> bool:
+            return True
+
+    class _FakePartialClaimTask:
+        def __init__(
+            self,
+            *,
+            activity: int | None,
+            popup_open: bool = False,
+            has_claimed_badge: bool = True,
+            has_claimed_100: bool = False,
+            has_unclaimed_box: bool = False,
+            has_unclaimed_mission: bool = False,
+        ) -> None:
+            self.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            self.activity = activity
+            self.popup_open = popup_open
+            self.has_claimed_badge = has_claimed_badge
+            self.has_claimed_100 = has_claimed_100
+            self.has_unclaimed_box = has_unclaimed_box
+            self.has_unclaimed_mission = has_unclaimed_mission
+            self.failure_reason: Any = "100 activity reward not confirmed"
+            self.logs: list[str] = []
+            self.clicks: list[Any] = []
+
+        def next_frame(self):
+            return self.frame
+
+        def sleep(self, _sec: float) -> None:
+            pass
+
+        def log_info(self, msg: str) -> None:
+            self.logs.append(msg)
+
+        def set_daily_failure_reason(self, reason: Any) -> None:
+            self.failure_reason = reason
+
+        def operate_click(self, *args: Any, **_kw: Any) -> None:
+            self.clicks.append(args)
+            if len(args) >= 2 and (round(float(args[0]), 2), round(float(args[1]), 2)) == (0.5, 0.85):
+                self.popup_open = False
+
+        def find_one(self, label: Any, box: Any = None):
+            if label == Labels.f1_activity_panel:
+                return object()
+            if label == Labels.f1_activity_claimed:
+                if box == Labels.box_f1_activity_100:
+                    return object() if (self.has_claimed_100 and not self.popup_open) else None
+                if box == Labels.box_f1_activity_reward:
+                    return object() if (self.has_claimed_badge and not self.popup_open) else None
+            if label == Labels.f1_activity_mission:
+                return object() if (self.has_unclaimed_mission and not self.popup_open) else None
+            return None
+
+        def ocr_daily_activity(self):
+            return None if self.popup_open else self.activity
+
+        def get_activity_reward_box(self):
+            return "reward_box" if (self.has_unclaimed_box and not self.popup_open) else None
+
+        def ensure_main(self, check_exit: bool = True) -> None:
+            _ = check_exit
+
+        def open_f1_activity(self) -> None:
+            self.popup_open = False
+
+    def _fake_orig(self_task):
+        self_task.set_daily_failure_reason("100 activity reward not confirmed")
+        return False
+
+    monkeypatch.setattr(DailyClaimTask, "claim_activity_rewards", _fake_orig)
+    try:
+        installed = install_hooks(capture_getter=lambda: _FakeCap(), logs_dir=tmp_path)
+        assert installed["nte_daily_claim_retry_guard"] is True
+
+        # Case 1: 90 activity (160/180 stamina + Cafe), 20/40/60/80 already claimed -> True
+        t90 = _FakePartialClaimTask(activity=90, popup_open=False, has_claimed_badge=True)
+        assert DailyClaimTask.claim_activity_rewards(t90) is True
+        assert t90.failure_reason is None
+        assert any("90" in m and "已达标" in m for m in t90.logs)
+
+        # Case 2: 40 activity (160/180 stamina, Anomaly only), reward popup still open -> dismisses & returns True
+        t40 = _FakePartialClaimTask(activity=40, popup_open=True, has_claimed_badge=True)
+        assert DailyClaimTask.claim_activity_rewards(t40) is True
+        assert t40.popup_open is False
+        assert t40.failure_reason is None
+        assert any("40" in m and "已达标" in m for m in t40.logs)
+
+        # Case 3: 100 activity with 100-checkmark NOT confirmed -> must STILL fail (False)!
+        t100_unclaimed = _FakePartialClaimTask(activity=100, has_claimed_badge=True, has_claimed_100=False)
+        assert DailyClaimTask.claim_activity_rewards(t100_unclaimed) is False
+        assert t100_unclaimed.failure_reason == "100 activity reward not confirmed"
+
+        # Case 4: 0 activity -> must STILL fail (False)
+        t0 = _FakePartialClaimTask(activity=0, has_claimed_badge=True)
+        assert DailyClaimTask.claim_activity_rewards(t0) is False
+
+        # Case 5: 40 activity with NO claimed milestone badge visible -> must STILL fail (False)
+        t40_no_badge = _FakePartialClaimTask(activity=40, has_claimed_badge=False)
+        assert DailyClaimTask.claim_activity_rewards(t40_no_badge) is False
+    finally:
+        uninstall_hooks()
+
+    assert DailyClaimTask.claim_activity_rewards is _fake_orig
+
+
 def test_check_login_clicks_hot_update_restart_modal(monkeypatch: pytest.MonkeyPatch):
     """Hook #18 detects NTE's '需要重启应用 / 重启' hot-update modal inside check_login() and clicks 重启."""
     import numpy as np

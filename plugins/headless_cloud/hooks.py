@@ -3922,6 +3922,16 @@ def install_hooks(
                 out_path = shot_dir / f"activity_claim_{tag}_{ts}.jpg"
                 _cv2.imwrite(str(out_path), frame, [_cv2.IMWRITE_JPEG_QUALITY, 85])
                 logger.info("DailyClaimTask: saved diagnostic screenshot to %s", out_path.name)
+                existing = sorted(
+                    shot_dir.glob(f"activity_claim_{tag}_*.jpg"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for stale in existing[10:]:
+                    try:
+                        stale.unlink()
+                    except Exception:
+                        pass
             except Exception as diag_err:
                 logger.debug("DailyClaimTask: diagnostic screenshot save skipped: %s", diag_err)
 
@@ -3935,6 +3945,50 @@ def install_hooks(
             if box_all is not None and self_task.find_one(_NteLabels.f1_activity_claimed, box=box_all):
                 return True
             return False
+
+        def _all_reachable_activity_rewards_claimed(self_task: Any) -> tuple[bool, int | None]:
+            """Return (True, activity) when 100-activity is claimed OR 20<=activity<100 with all
+            reachable daily missions and milestone reward boxes already claimed.
+
+            Upstream DailyClaimTask.claim_activity_rewards() unconditionally asserts the 100-point
+            checkmark, which falsely fails the routine when an account legitimately has < 100 daily
+            activity (e.g. starting with 160 stamina so the 180-stamina +60 mission stops at 160/180,
+            or only enabling Anomaly Zone + Daily Claim).
+            """
+            if _activity_100_claimed(self_task):
+                return True, 100
+            activity = self_task.ocr_daily_activity()
+            if activity is None or activity < 20 or activity >= 100:
+                return False, activity
+            claim_box = getattr(_NteLabels, "box_f1_activity_claim", None)
+            mission = (
+                self_task.find_one(_NteLabels.f1_activity_mission, box=claim_box)
+                if claim_box is not None
+                else self_task.find_one(_NteLabels.f1_activity_mission)
+            )
+            if mission:
+                return False, activity
+            if self_task.get_activity_reward_box():
+                return False, activity
+            box_all = getattr(_NteLabels, "box_f1_activity_reward", None)
+            if box_all is not None and not self_task.find_one(
+                _NteLabels.f1_activity_claimed, box=box_all
+            ):
+                return False, activity
+            return True, activity
+
+        def _confirm_activity_claimed(self_task: Any) -> bool:
+            ok, activity = _all_reachable_activity_rewards_claimed(self_task)
+            if not ok:
+                return False
+            _clear_daily_failure_reason(self_task)
+            if activity == 100:
+                self_task.log_info("活跃度奖励已领取")
+            else:
+                self_task.log_info(
+                    f"当前活跃度 {activity} (< 100)，所有已达标活跃度奖励已领取"
+                )
+            return True
 
         def _dismiss_activity_reward_popup_if_dimmed(self_task: Any) -> bool:
             """Dismiss semi-transparent '获得物品' reward popup over the F1 activity panel.
@@ -4010,9 +4064,7 @@ def install_hooks(
                 # Phase 1: Dismiss any lingering semi-transparent reward popup left open by upstream
                 if self_task.find_one(_NteLabels.f1_activity_panel):
                     _dismiss_activity_reward_popup_if_dimmed(self_task)
-                    if _activity_100_claimed(self_task):
-                        _clear_daily_failure_reason(self_task)
-                        self_task.log_info("活跃度奖励已领取")
+                    if _confirm_activity_claimed(self_task):
                         return True
 
                 # Phase 1b: If F1 panel is still obscured (ocr_daily_activity=None or panel gone),
@@ -4025,9 +4077,7 @@ def install_hooks(
                 if panel_still_obscured:
                     if not _reopen_f1_activity_panel_cleanly(self_task):
                         return res
-                    if _activity_100_claimed(self_task):
-                        _clear_daily_failure_reason(self_task)
-                        self_task.log_info("活跃度奖励已领取")
+                    if _confirm_activity_claimed(self_task):
                         return True
 
                 # Phase 2: Retry swallowed mission '领取' click and/or reward-box claim cleanly
@@ -4071,16 +4121,14 @@ def install_hooks(
                             or self_task.ocr_daily_activity() is None
                         ):
                             _reopen_f1_activity_panel_cleanly(self_task)
-                        if _activity_100_claimed(self_task) or (
+                        if _confirm_activity_claimed(self_task) or (
                             self_task.ocr_daily_activity() is not None
                             and not self_task.get_activity_reward_box()
                         ):
                             _clear_daily_failure_reason(self_task)
                             self_task.log_info("活跃度奖励已领取")
                             return True
-                    elif _activity_100_claimed(self_task):
-                        _clear_daily_failure_reason(self_task)
-                        self_task.log_info("活跃度奖励已领取")
+                    elif _confirm_activity_claimed(self_task):
                         return True
                     elif not mission:
                         break
