@@ -94,12 +94,15 @@ class BaseNTETask(
         """Log and notify locally and through the enabled external providers."""
         self.log_info(BotNotificationMessage(message), notify=True, **kwargs)
 
-    def set_daily_failure_reason(self, reason: str | tuple[str, str] | None) -> None:
-        """Record a localized plain-text failure reason in task info for daily reports."""
+    def set_daily_failure_reason(
+        self, reason: str | tuple[str, str] | None, *, retryable: bool = True
+    ) -> None:
+        """Record the report reason and whether another daily run should retry this failure."""
         if isinstance(reason, tuple):
             chinese, english = reason
             reason = chinese if self.is_chinese() else english
         text = str(reason).strip() if reason is not None else ""
+        self.daily_failure_retryable = retryable or not text
         if text:
             self.info_set(self.INFO_DAILY_FAILURE_REASON, text)
         elif isinstance(self.info, dict):
@@ -920,7 +923,7 @@ class BaseNTETask(
         box = self.box_of_screen(0.2645, 0.6167, 0.7352, 0.6785, name="reward_area")
         return self.find_feature(Labels.claim_icon, box=box)
 
-    def get_stamina(self):
+    def get_stamina(self, info_set=True):
         def fix_stamina_ocr_slash(text):
             if len(text) < 4:
                 return text
@@ -941,7 +944,8 @@ class BaseNTETask(
         for box in boxes:
             if match := stamina_re.fullmatch(fix_stamina_ocr_slash(box.name.strip())):
                 current = int(match.group(1))
-                self.info_set("当前体力", current)
+                if info_set:
+                    self.info_set("当前体力", current)
                 return current
         return -1
 

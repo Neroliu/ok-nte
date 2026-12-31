@@ -1,0 +1,105 @@
+name: Build upstream Git and HTTP packages
+description: Package both profiles and keep the China ZIP compatible with frozen 1.2.10.
+inputs:
+  version:
+    description: Upstream PyAppify tag
+    required: true
+  app_version:
+    description: Application version for the synchronized tag or local test snapshot
+    required: true
+  use_git_url:
+    description: Build from the synchronized repositories instead of the current checkout
+    default: 'true'
+  target:
+    description: ChinaZIP, China or Global for releases, all for local-source test workflows
+    default: all
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - shell: pwsh
+      run: python -m pip install PyYAML==6.0.3
+
+    - name: Prepare package configuration
+      env:
+        TARGET: ${{ inputs.target }}
+        USE_GIT_URL: ${{ inputs.use_git_url }}
+      shell: python
+      run: |
+        import os
+        from pathlib import Path
+        import yaml
+
+        target = os.environ["TARGET"]
+        path = Path("pyappify.yml")
+        config = yaml.safe_load(path.read_bytes())
+        profiles = {p["name"]: p for p in config["profiles"]}
+        china = profiles["China"]
+        if target == "Global":
+            # Resolve the settings Global inherits from the first profile before splitting.
+            config["profiles"] = [{**china, **profiles["Global"]}]
+        else:
+            config["profiles"] = [china]
+        if target in ("ChinaZIP", "all"):
+            # Frozen 1.2.10 requires a single China profile and one MirrorChyan source.
+            sources = china["update"]["sources"]
+            china["update"]["sources"] = [s for s in sources if s["type"] == "mirrorchyan"]
+            if os.environ["USE_GIT_URL"] == "true":
+                china["extra_files"] = ["pyappify.yml"]
+        path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    - name: Build China ZIP and index with the same launcher
+      if: inputs.target == 'ChinaZIP' || inputs.target == 'all'
+      uses: ok-oldking/pyappify-action@d1fd1b478b97208e800bf0251057188020271ea0
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      with:
+        version: ${{ inputs.version }}
+        app_version: ${{ inputs.app_version }}
+        use_git_url: ${{ inputs.use_git_url }}
+        build_setup: false
+        package_update: true
+
+    # Test workflows run both builds on one runner. Upstream clears pyappify_dist.
+    - name: Restore both profiles for local-source tests
+      if: inputs.target == 'all'
+      shell: pwsh
+      run: |
+        git restore -- pyappify.yml
+        Move-Item -LiteralPath pyappify_dist -Destination "$env:RUNNER_TEMP/china_http"
+
+    - name: Build Git, online and HTTP installers and update packages
+      if: inputs.target != 'ChinaZIP'
+      uses: ok-oldking/pyappify-action@d1fd1b478b97208e800bf0251057188020271ea0
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      with:
+        version: ${{ inputs.version }}
+        app_version: ${{ inputs.app_version }}
+        use_git_url: ${{ inputs.use_git_url }}
+        build_setup: true
+        add_version_name: true
+        package_update: true
+
+    - name: Collect only the remaining release assets
+      if: inputs.target != 'ChinaZIP'
+      shell: pwsh
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        Move-Item -LiteralPath pyappify_dist -Destination setup_assets
+        New-Item -ItemType Directory pyappify_dist | Out-Null
+        # Online setup uses the launcher's embedded profiles. Keep only the China job's copy.
+        if ($env:TARGET -eq 'Global') {
+          Move-Item -Path setup_assets/*-Global-*.exe -Destination pyappify_dist
+        } else {
+          Move-Item -Path setup_assets/*.exe -Destination pyappify_dist
+        }
+        if ($env:TARGET -ne 'China') {
+          Move-Item -Path setup_assets/*-Global-*.zip,setup_assets/*-Global-*.json -Destination pyappify_dist
+        }
+        if ($env:TARGET -eq 'all') {
+          Move-Item -Path "$env:RUNNER_TEMP/china_http/*.zip","$env:RUNNER_TEMP/china_http/*.json" -Destination pyappify_dist
+        }
