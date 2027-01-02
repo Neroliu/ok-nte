@@ -156,6 +156,8 @@ config = {
         "url": "https://yh.wanmei.com/cloud/",
         "resolution": (1920, 1080),
         "channels": ["msedge", "chrome", "chromium"],
+        # Decode the cloud game's WebRTC video directly instead of capturing the browser window.
+        "capture": "webrtc",
         "navigation_timeout": 120,
         # Keep SDR video in the compositor; direct video overlays clip WGC colors on HDR displays.
         "args": [
@@ -267,10 +269,12 @@ config = {
         ["src.tasks.daily.GiftTask", "GiftTask"],
         ["src.tasks.daily.CoffeeTask", "CoffeeTask"],
         ["src.tasks.daily.FountainTask", "FountainTask"],
+        ["src.tasks.daily.EventClaimTask", "EventClaimTask"],
         ["src.tasks.daily.FurnitureTask", "FurnitureTask"],
         ["src.tasks.daily.CinemaDateTask", "CinemaDateTask"],
         ["src.tasks.daily.DailyNightsTask", "DailyNightsTask"],
         ["src.tasks.daily.StoreTask", "StoreTask"],
+        ["src.tasks.daily.ElymsIdleTask", "ElymsIdleTask"],
     ],
     "trigger_tasks": [  # 不断执行的触发式任务
         ["src.tasks.trigger.AutoCombatTask", "AutoCombatTask"],
@@ -291,6 +295,6 @@ config = {
     "update_pyappify": {
         "to_version": "2.0.1",
         "zip_url": "https://github.com/BnanZ0/ok-nte/releases/download/v1.6.9/ok-nte-win32.zip",
-        "sha256": "3ae34e7904a57ec2362d862929e01c88e2105909d53ee6d348626a66c4c06fd9"
+        "sha256": "3ae34e7904a57ec2362d862929e01c88e2105909d53ee6d348626a66c4c06fd9",
     },
 }
